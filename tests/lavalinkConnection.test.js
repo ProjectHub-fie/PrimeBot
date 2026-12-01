@@ -31,12 +31,12 @@ const ENV_KEYS = [
 
 const PASSWORD = 'super-secret-pw';
 
-const CLOUDEWAVE = {
-    NODE_URL: 'lavalink.cloudewave.in',
-    NODE_PORT: '2336',
+const AUTHORIZED_NODE = {
+    NODE_URL: 'lava-v4.millohost.my.id',
+    NODE_PORT: '443',
     NODE_AUTH: PASSWORD,
-    LAVALINK_NAME: 'cloudewave',
-    NODE_SECURE: 'false',
+    LAVALINK_NAME: 'LNODE',
+    NODE_SECURE: 'true',
 };
 
 // ── fake libraries ───────────────────────────────────────────────────────
@@ -161,9 +161,9 @@ function loadPlayerManagerWithMocks({ reconnectDelays } = {}) {
     return { manager, client };
 }
 
-/** A manager + node registered, inside a mocked scope, under the CLOUDEWAVE env. */
+/** A manager + node registered, inside a mocked scope, under the AUTHORIZED_NODE env. */
 function withRegisteredNode(options, fn) {
-    return withEnv(CLOUDEWAVE, () => withMockedLibraries(async () => {
+    return withEnv(AUTHORIZED_NODE, () => withMockedLibraries(async () => {
         const { manager, client } = loadPlayerManagerWithMocks(options);
         manager.startNodes();
         return fn({ manager, client, node: [...manager.shoukaku.nodes.values()][0] });
@@ -187,7 +187,7 @@ test('a missing password is reported as a configuration problem (never a value)'
     const { resolveNodeConfig } = require('../music/config');
     const { describeNode, buildBootReport } = require('../music/nodeDiagnostics');
 
-    await withEnv({ NODE_URL: 'lavalink.cloudewave.in', NODE_PORT: '2336', LAVALINK_NAME: 'cloudewave' }, async () => {
+    await withEnv({ NODE_URL: 'lava-v4.millohost.my.id', NODE_PORT: '443', LAVALINK_NAME: 'LNODE' }, async () => {
         const { nodes, problems } = resolveNodeConfig();
         assert.equal(nodes.length, 1);
         assert.equal(nodes[0].auth, '');
@@ -196,7 +196,7 @@ test('a missing password is reported as a configuration problem (never a value)'
 
         const described = describeNode(nodes[0]);
         assert.equal(described.hasAuth, false);
-        assert.equal(described.endpoint, 'ws://lavalink.cloudewave.in:2336/v4/websocket');
+        assert.equal(described.endpoint, 'ws://lava-v4.millohost.my.id:443/v4/websocket');
         assert.equal(described.authSource, 'none');
 
         const report = buildBootReport(nodes);
@@ -204,7 +204,7 @@ test('a missing password is reported as a configuration problem (never a value)'
         assert.match(report.line, /auth missing from none/);
     });
 
-    await withEnv(CLOUDEWAVE, async () => {
+    await withEnv(AUTHORIZED_NODE, async () => {
         const { nodes } = resolveNodeConfig();
         const described = describeNode(nodes[0]);
         assert.equal(described.hasAuth, true);
@@ -229,23 +229,32 @@ test('the documented LAVALINK_NODES host/port/password shape resolves to a real 
     const { resolveNodeConfig } = require('../music/config');
     await withEnv({
         LAVALINK_NODES: JSON.stringify([
-            { name: 'cloudewave', host: 'lavalink.cloudewave.in', port: 2336, password: PASSWORD, secure: false },
+            { name: 'LNODE', host: 'lava-v4.millohost.my.id', port: 443, password: PASSWORD, secure: true },
         ]),
     }, async () => {
         const node = resolveNodeConfig().nodes[0];
-        assert.equal(node.url, 'lavalink.cloudewave.in:2336');
+        assert.equal(node.url, 'lava-v4.millohost.my.id:443');
         assert.equal(node.auth, PASSWORD);
-        assert.equal(node.secure, false);
-        assert.equal(node.name, 'cloudewave');
+        assert.equal(node.secure, true);
+        assert.equal(node.name, 'LNODE');
+    });
+});
+
+test('a bare host + NODE_PORT with NODE_SECURE unset stays plaintext (Shoukaku default)', async () => {
+    const { resolveNodeConfig } = require('../music/config');
+    await withEnv({ NODE_URL: 'lava-v4.millohost.my.id', NODE_PORT: '443' }, async () => {
+        const node = resolveNodeConfig().nodes[0];
+        assert.equal(node.url, 'lava-v4.millohost.my.id:443');
+        assert.equal(node.secure, false, 'secure defaults to false — set NODE_SECURE=true for a wss:// node');
     });
 });
 
 // ── 2. connection timeout ────────────────────────────────────────────────
 test('the timeout diagnostic prints the real endpoint (no ":undefined") and the sanitized state', async () => {
-    await withEnv(CLOUDEWAVE, async () => {
+    await withEnv(AUTHORIZED_NODE, async () => {
         const { startConnectDiagnostic } = require('../music');
         const client = {
-            manager: { shoukaku: { nodes: new Map([['cloudewave', { name: 'cloudewave', state: 0 }]]) } },
+            manager: { shoukaku: { nodes: new Map([['LNODE', { name: 'LNODE', state: 0 }]]) } },
             __musicState: { enabled: true, connected: false },
         };
         startConnectDiagnostic(client, 5, { extraDelays: [] });
@@ -254,7 +263,7 @@ test('the timeout diagnostic prints the real endpoint (no ":undefined") and the 
         assert.equal(warnings.length, 1, 'exactly one diagnostic line');
         const line = warnings[0];
         assert.match(line, /is not connected after 1s/);
-        assert.match(line, /ws:\/\/lavalink\.cloudewave\.in:2336\/v4\/websocket/);
+        assert.match(line, /wss:\/\/lava-v4\.millohost\.my\.id:443\/v4\/websocket/);
         assert.doesNotMatch(line, /undefined/, 'the endpoint must never contain ":undefined"');
         assert.match(line, /node state: CONNECTING/);
         assert.match(line, /auth set \(\d+ chars\) from NODE_AUTH/);
@@ -266,14 +275,14 @@ test('the timeout diagnostic prints the real endpoint (no ":undefined") and the 
 
 test('the timeout diagnostic names an explicit error instead of guessing', () => {
     const { buildConnectDiagnostic } = require('../music/nodeDiagnostics');
-    const node = { name: 'cloudewave', url: 'host:2336', auth: PASSWORD, secure: true, authSource: 'NODE_AUTH' };
+    const node = { name: 'LNODE', url: 'host:443', auth: PASSWORD, secure: true, authSource: 'NODE_AUTH' };
     const line = buildConnectDiagnostic({
         node,
         status: { state: 3, registered: 1 },
         elapsedMs: 20000,
         lastError: `Unexpected server response: 401 (${PASSWORD})`,
     });
-    assert.match(line, /wss:\/\/host:2336\/v4\/websocket/);
+    assert.match(line, /wss:\/\/host:443\/v4\/websocket/);
     assert.match(line, /node state: DISCONNECTED/);
     assert.match(line, /last error: Unexpected server response: 401 \(\[redacted\]\)/);
     assert.match(line, /NODE_AUTH does not match the node password/);
@@ -282,16 +291,16 @@ test('the timeout diagnostic names an explicit error instead of guessing', () =>
 
 // ── 3. successful connection ─────────────────────────────────────────────
 test('a connected node reports connected/usable and suppresses the timeout diagnostic', async () => {
-    await withEnv(CLOUDEWAVE, async () => {
+    await withEnv(AUTHORIZED_NODE, async () => {
         const { musicNodeStatus, hasUsableNode, startConnectDiagnostic } = require('../music');
         const client = {
-            manager: { shoukaku: { nodes: new Map([['cloudewave', { name: 'cloudewave', state: 1 }]]) } },
+            manager: { shoukaku: { nodes: new Map([['LNODE', { name: 'LNODE', state: 1 }]]) } },
             __musicState: { enabled: true, connected: true },
         };
         const status = musicNodeStatus(client);
         assert.equal(status.connected, true);
         assert.equal(status.stateName, 'CONNECTED');
-        assert.equal(status.endpoint, 'ws://lavalink.cloudewave.in:2336/v4/websocket');
+        assert.equal(status.endpoint, 'wss://lava-v4.millohost.my.id:443/v4/websocket');
         assert.equal(status.hasAuth, true);
         assert.equal(hasUsableNode(client), true);
 
@@ -303,7 +312,7 @@ test('a connected node reports connected/usable and suppresses the timeout diagn
 
 test('the node ready handler clears the recorded error and the diagnostic', async () => {
     const ready = require('../music/events/Node/ready');
-    await withEnv(CLOUDEWAVE, async () => {
+    await withEnv(AUTHORIZED_NODE, async () => {
         const client = {
             __musicState: { enabled: true, connected: false, lastError: 'boom', lastErrorAt: 1, connectDiagnostic: 'x' },
             logger: { log() {} },
@@ -311,7 +320,7 @@ test('the node ready handler clears the recorded error and the diagnostic', asyn
         const originalLog = console.log;
         console.log = () => {};
         try {
-            await ready.run(client, 'cloudewave');
+            await ready.run(client, 'LNODE');
         } finally {
             console.log = originalLog;
         }
@@ -324,7 +333,7 @@ test('the node ready handler clears the recorded error and the diagnostic', asyn
 
 // ── 4. reconnect ─────────────────────────────────────────────────────────
 test('registration is deferred until startNodes() so an immediate failure cannot crash', () =>
-    withEnv(CLOUDEWAVE, () => withMockedLibraries(async () => {
+    withEnv(AUTHORIZED_NODE, () => withMockedLibraries(async () => {
         const { manager } = loadPlayerManagerWithMocks();
         assert.equal(manager.shoukaku.nodes.size, 0, 'loadPlayerManager does not register by itself');
         assert.equal(manager.startNodes(), true);
@@ -338,7 +347,7 @@ test('registration is deferred until startNodes() so an immediate failure cannot
     })));
 
 test('a node error during registration is recorded, not thrown (no unhandled-error crash)', () =>
-    withEnv(CLOUDEWAVE, () => withMockedLibraries(async () => {
+    withEnv(AUTHORIZED_NODE, () => withMockedLibraries(async () => {
         const { manager, client } = loadPlayerManagerWithMocks();
         let delivered = false;
         manager.shoukaku.once('error', () => { delivered = true; });
@@ -347,7 +356,7 @@ test('a node error during registration is recorded, not thrown (no unhandled-err
         // the real `loadNodes` handler has not been bound yet. Before the fix
         // this emit threw ERR_UNHANDLED_ERROR and killed the process.
         assert.doesNotThrow(() => {
-            manager.shoukaku.emit('error', 'cloudewave', new Error(`401 bad auth (${PASSWORD})`));
+            manager.shoukaku.emit('error', 'LNODE', new Error(`401 bad auth (${PASSWORD})`));
         });
         assert.equal(delivered, true, 'the error is delivered to listeners');
         assert.match(client.__musicState.lastError, /401 bad auth/);
@@ -355,7 +364,7 @@ test('a node error during registration is recorded, not thrown (no unhandled-err
     })));
 
 test('a dropped node is re-registered once after the backoff, never duplicated', () =>
-    withEnv(CLOUDEWAVE, () => withMockedLibraries(async () => {
+    withEnv(AUTHORIZED_NODE, () => withMockedLibraries(async () => {
         const created = [];
         const { manager } = loadPlayerManagerWithMocks({ reconnectDelays: [5, 5] });
         const originalAdd = manager.shoukaku.addNode.bind(manager.shoukaku);
@@ -369,7 +378,7 @@ test('a dropped node is re-registered once after the backoff, never duplicated',
         assert.equal(created.length, 1);
 
         // Shoukaku gives up: the node leaves the pool and emits `disconnect`.
-        manager.shoukaku.nodes.delete('cloudewave');
+        manager.shoukaku.nodes.delete('LNODE');
         created[0].emit('disconnect');
         created[0].emit('disconnect'); // duplicate signal → still ONE timer
         await new Promise(r => setTimeout(r, 80));
@@ -379,21 +388,21 @@ test('a dropped node is re-registered once after the backoff, never duplicated',
     })));
 
 test('reconnect backoff is bounded and resets on a successful connect', () =>
-    withEnv(CLOUDEWAVE, () => withMockedLibraries(async () => {
+    withEnv(AUTHORIZED_NODE, () => withMockedLibraries(async () => {
         const { manager, client } = loadPlayerManagerWithMocks({ reconnectDelays: [5] });
         manager.startNodes();
 
-        manager.shoukaku.nodes.delete('cloudewave');
+        manager.shoukaku.nodes.delete('LNODE');
         manager.scheduleNodeReconnect('test drop');
         await new Promise(r => setTimeout(r, 40));
 
         // Second drop with the budget exhausted: give up instead of storming.
-        manager.shoukaku.nodes.delete('cloudewave');
+        manager.shoukaku.nodes.delete('LNODE');
         assert.equal(manager.scheduleNodeReconnect('again'), null);
         assert.ok(client.logger.lines.some(l => /gave up/.test(l.line)));
 
         // A ready event resets the budget.
-        manager.shoukaku.emit('ready', 'cloudewave');
+        manager.shoukaku.emit('ready', 'LNODE');
         assert.notEqual(manager.scheduleNodeReconnect('after ready'), null);
     })));
 
@@ -425,7 +434,7 @@ test('createPlayer works as soon as a node is CONNECTED', () =>
 test('the prefix runner replies with the friendly message and logs sanitized diagnostics', async () => {
     const { runPrefixCommand } = require('../music/prefixRunner');
 
-    await withEnv(CLOUDEWAVE, async () => {
+    await withEnv(AUTHORIZED_NODE, async () => {
         const sent = [];
         const errors = [];
         const originalError = console.error;
@@ -439,7 +448,7 @@ test('the prefix runner replies with the friendly message and logs sanitized dia
                     throw require('../music/nodeAvailability').nodeUnavailableError(client);
                 },
             }]]),
-            manager: { players: new Map(), shoukaku: { nodes: new Map([['cloudewave', { name: 'cloudewave', state: 0 }]]) } },
+            manager: { players: new Map(), shoukaku: { nodes: new Map([['LNODE', { name: 'LNODE', state: 0 }]]) } },
             __musicState: { enabled: true, connected: false },
             emoji: {},
             color: 0,
@@ -460,9 +469,9 @@ test('the prefix runner replies with the friendly message and logs sanitized dia
 
         assert.equal(sent.length, 1);
         assert.match(String(sent[0]), /Music is temporarily unavailable/);
-        assert.match(String(sent[0]), /`cloudewave` isn't connected yet/);
+        assert.match(String(sent[0]), /`LNODE` isn't connected yet/);
         assert.ok(errors.some(e => /no usable Lavalink node/.test(e)
-            && /ws:\/\/lavalink\.cloudewave\.in:2336\/v4\/websocket/.test(e)));
+            && /wss:\/\/lava-v4\.millohost\.my\.id:443\/v4\/websocket/.test(e)));
         assert.ok(!errors.join(' ').includes(PASSWORD));
     });
 });
@@ -484,7 +493,7 @@ test('node/player event handlers are bound before the first node is registered',
 });
 
 test('initMusic is idempotent — a second call never re-registers or re-binds', () =>
-    withEnv(CLOUDEWAVE, () => withMockedLibraries(async () => {
+    withEnv(AUTHORIZED_NODE, () => withMockedLibraries(async () => {
         const { initMusic } = require('../music');
         const client = {
             user: { id: 'bot-id' },

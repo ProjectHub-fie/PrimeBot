@@ -1641,11 +1641,14 @@ add its customId there too** — `tests/musicLinixReplacement.test.js` scans
   `write EPROTO ... wrong version number` in the boot log (the SAME error as the
   missing-port case, but for the opposite reason). The default is now
   `parseBoolean(node.secure, false)`, matching Shoukaku's `NodeDefaults.secure:
-  false` and the authorized plaintext CloudWave node. Authorized config:
-  `NODE_URL=lavalink.cloudewave.in`, `NODE_PORT=2336`,
-  `NODE_AUTH=cloudewave.in`, `NODE_SECURE=false` (or omit the flag — plaintext
-  is the default). Verified live: the resolved config dials
-  `ws://lavalink.cloudewave.in:2336/v4/websocket` and returns `{"op":"ready"}`.
+  false`. Authorized node (verified live — `npm run lavalink:probe` prints the
+  sanitized result): `NODE_URL=lava-v4.millohost.my.id`, `NODE_PORT=443`,
+  `NODE_SECURE=true` (TLS), `NODE_AUTH` = the node password from the provider
+  panel (env only — never committed). The resolved config dials
+  `wss://lava-v4.millohost.my.id:443/v4/websocket` and returns `{"op":"ready"}`
+  (CloudWave's `lavalink.cloudewave.in:2336` was replaced because it is not
+  reachable from the bot hosts: `EHOSTUNREACH`). Set the same four values on
+  EVERY cluster host.
 - **Permission-flag tolerance.** Linix's music commands declare `botPrams`/
   `userPrams` with SCREAMING_SNAKE names (`["EMBED_LINKS"]`, `["Connect",
   "Speak"]`) as written for an older discord.js. The installed discord.js v14
@@ -1724,8 +1727,8 @@ surface in `music/clientBridge.js`):
   (typo). `music/interactions.js` and `music/prefixRunner.js` read both spellings,
   so the permission gates actually run.
 - **Tests:** `tests/musicEnvConfig.test.js` — Unicode defaults coverage, env
-  overrides, node scheme unwrap, `NODE_PORT` for a bare host (CloudeWave-style
-  `lavalink.cloudewave.in` + `NODE_PORT=2336`), the real `ws://…/v4/websocket`
+  overrides, node scheme unwrap, `NODE_PORT` for a bare host (a bare host +
+  `NODE_PORT`), the real `ws://…/v4/websocket`
   connection string, `resolvePerms` (SCREAMING_SNAKE never throws), playlist menu
   config, and a static audit that no Linix custom-emoji ids / owner id / CDN asset
   URLs / Arrkiii branding survive in `music/commands`, `slashCommands`, `events`,
@@ -1823,11 +1826,14 @@ Never rebuild it from parts in a log line.
   `undefined`), successful connection, deferred registration + no unhandled
   error, one re-registration after a drop, bounded backoff reset, createPlayer
   refusal, friendly prefix reply, init-once ordering.
-- **Provider-side unknown (cannot be verified from the repo):** whether
-  `lavalink.cloudewave.in:2336` is reachable from the bot host and whether it
-  speaks plaintext `ws://` (NODE_SECURE=false) or TLS `wss://`. The sandbox gets
-  `EHOSTUNREACH`, so the scheme/password must be confirmed against the provider's
-  panel. The diagnostic now says which of the two it is.
+- **Provider-side status:** CloudWave (`lavalink.cloudewave.in:2336`) is NOT
+  reachable from these hosts (`EHOSTUNREACH`), and it is no longer the authorized
+  node. The authorized node `lava-v4.millohost.my.id:443` was probed from this
+  repo and answered Lavalink `ready` in ~1.5s over `wss://` (TLS cert
+  `CN=millohost.my.id`, valid) — use `npm run lavalink:probe` to re-check any node
+  (prints only the URL, the auth *length* and the session prefix). The only
+  remaining deployment step is setting `NODE_URL` / `NODE_PORT=443` /
+  `NODE_SECURE=true` / `NODE_AUTH` on **every** cluster host.
 
 ## Voice defense — the bot is always self-deafened (default)
 
