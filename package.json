@@ -11,7 +11,8 @@
     "check-beta": "node scripts/check_beta.js",
     "db:push": "npx drizzle-kit push",
     "version:generate": "node scripts/write-version.js",
-    "vercel-build": "node scripts/write-version.js"
+    "vercel-build": "node scripts/write-version.js",
+    "lavalink:probe": "node scripts/lavalink-probe.js"
   },
   "dependencies": {
     "@discordjs/util": "^1.1.1",
