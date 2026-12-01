@@ -14,6 +14,22 @@ const { emoji } = require('./emoji');
 const { HELP_CATEGORY_EMOJI, EMOJI_FALLBACKS } = require('../shared/emojiCatalog');
 const { scheduleComponentExpiry } = require('./stabilityUtils');
 const { linixEmbed } = require('./linixEmbed');
+const musicCatalog = require('../music/catalog');
+
+/**
+ * Music entries come from the real command tree (music/catalog.js). A failure
+ * to read the tree must never break the help menu, so fall back to the one
+ * command the bot itself always has.
+ */
+function musicEntries() {
+    try {
+        const entries = musicCatalog.helpEntries();
+        if (Array.isArray(entries) && entries.length) return entries;
+    } catch (err) {
+        console.warn('[HELP] Could not read the music command tree:', err.message);
+    }
+    return [{ names: ['music'], desc: 'Music overview card' }];
+}
 
 // ───────────────────────────────────────────────────────────────────────────
 // Prefix command catalog — single source of truth for `$help` / `$commands`
@@ -302,31 +318,11 @@ const CATALOG = {
         label: 'Music',
         title: 'Music',
         color: config.colors.primary,
-        commands: [
-            { names: ['music'], args: 'play <song or URL>', desc: 'Play a song or add it to the queue (`$play`/`$p` also work)' },
-            { names: ['music'], args: 'search <query>', desc: 'Search and pick a result to play' },
-            { names: ['music'], args: 'pause', desc: 'Pause playback' },
-            { names: ['music'], args: 'resume', desc: 'Resume playback' },
-            { names: ['music'], args: 'skip', desc: 'Skip the current track' },
-            { names: ['music'], args: 'stop', desc: 'Stop playback and clear the queue' },
-            { names: ['music'], args: 'seek <timestamp>', desc: 'Jump to a position (e.g. 1:30)' },
-            { names: ['music'], args: 'skipto <position>', desc: 'Skip directly to a queue position' },
-            { names: ['music'], args: 'queue', desc: 'Show the queue' },
-            { names: ['music'], args: 'remove <position>', desc: 'Remove a track from the queue' },
-            { names: ['music'], args: 'clear', desc: 'Clear the queue' },
-            { names: ['music'], args: 'shuffle', desc: 'Shuffle the queue' },
-            { names: ['music'], args: 'loop <off|track|queue>', desc: 'Set the repeat mode' },
-            { names: ['music'], args: 'autoplay', desc: 'Keep music playing when the queue ends' },
-            { names: ['music'], args: 'filter <preset>', desc: 'Apply an audio filter (bassboost/nightcore/8d/…)' },
-            { names: ['music'], args: 'nowplaying', desc: 'Show what is playing' },
-            { names: ['music'], args: 'lyrics [song]', desc: 'Show the lyrics of the current song' },
-            { names: ['music'], args: 'grab', desc: 'DM yourself the current track' },
-            { names: ['music'], args: 'volume <1-100>', desc: 'Set the volume' },
-            { names: ['music'], args: 'join', desc: 'Join your voice channel' },
-            { names: ['music'], args: 'leave', desc: 'Leave the voice channel' },
-            { names: ['music'], args: '247 <enable|disable|status>', desc: 'Persistent 24/7 voice connection, Admin' },
-            { names: ['music'], args: 'playlist <create|delete|info|list|load|rename|share>', desc: 'Manage your playlists' },
-        ],
+        // Derived from the real Linix command tree (music/catalog.js), so the
+        // list can never drift from the commands that exist. The old hardcoded
+        // list advertised `$music play` / `$music skip` / … which are NOT
+        // commands — the real ones are `$play`, `$skip`, `$queue`, …
+        commands: musicEntries(),
     },
 
     welcome: {
@@ -429,8 +425,11 @@ function categoryCommandNames(category, options = {}) {
     if (!commandNames.length) {
         const seen = new Set();
         for (const c of cat.commands) {
-            let name = c.display || c.names[0];
-            if (!c.display && name === 'music' && c.args) name = `music ${c.args.split(' ')[0]}`;
+            // `display` exists only for commands that share one name with
+            // several subcommands (ai, antinuke, …). Never synthesise a name:
+            // the catalog holds real commands, so `names[0]` is what a user can
+            // actually type (the old `music <sub>` rewrite listed phantoms).
+            const name = c.display || c.names[0];
             if (!seen.has(name)) {
                 seen.add(name);
                 const beta = (c.beta || isBeta(c.names)) ? ` ${BETA_TAG}` : '';

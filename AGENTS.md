@@ -1989,6 +1989,39 @@ Every help surface starts with a three-line block built by `utils/prefixHelp.js`
 - `mainMenuText(options)` renders the block, a blank line, then the category list; `categoryText(category, options)` renders it above that category's command list. Both accept `{ prefix, client, servers }`; `servers` falls back to `client.guilds.cache.size` and the line is omitted entirely when neither is available (never a fake 0).
 - Call sites pass real values: `/help` + `/categories` → `{ prefix: '/', client: interaction.client }`; `$help` → `{ prefix, client: message.client }`; Sash buttons → `config.prefix`; slash help buttons → `'/'`. Tests: `tests/helpStatsLine.test.js`.
 
+### Music help category — derived from the music tree (no `$music <sub>` phantoms)
+
+The **Music** category used to be a hardcoded list of 23 `music <sub>` rows
+(`music play`, `music skip`, …). Those are **not commands** — `$music` only shows
+the overview card and ignores its arguments; the real commands are the vendored
+tree (`$play`, `$skip`, `$queue`, `$plload`, …). Worse, `/docs` already read the
+tree, so the two surfaces disagreed and the help menu was missing `forceskip`,
+`removetrack` and the whole `pl*` family.
+
+- **Single source of truth:** `music/catalog.js` — `prefixCommands()` (reads
+  `music/commands/<Category>/*.js`), `slashCommands()` (reads
+  `music/slashCommands/**`), `helpEntries()` (CATALOG shape, alphabetical, with
+  the `$music` overview card first), `commandNames()`, `reset()`. Memoized per
+  process; a module that fails to load is skipped with a warning, never a throw.
+- `utils/prefixHelp.js` `CATALOG.music.commands` is `musicEntries()`, which wraps
+  `musicCatalog.helpEntries()` in try/catch and degrades to the single `music`
+  entry, so a broken tree can never break the help menu.
+- `dashboard/commandDocs.js` `extractMusicCommands()` maps the same catalog, so
+  `/docs` and every help surface can never drift apart. `METADATA.music.usage` is
+  `['music']` (it is the overview card, not a dispatcher).
+- **Never synthesise a name in `categoryCommandNames()`.** The old
+  `if (name === 'music' && c.args) name = \`music ${...}\`` rewrite is gone;
+  `names[0]` is what a user can actually type. Subcommand-style rows still use
+  `display` (ai, antinuke, …).
+- To add a music command: add the module under `music/commands/` (or
+  `music/slashCommands/`) — help, `/docs`, the Sash menu and the `$music` card all
+  pick it up with no list to edit.
+- Tests: `tests/musicHelpCatalog.test.js` (9) — real-commands-only, full
+  coverage, no phantom `$music <sub>` in the rendered page, no duplicate rows,
+  `/docs` ≡ help, aliases documented (`p`/`q`/`fs`), and the fallback guard.
+  `tests/musicLinixReplacement.test.js` pins the same invariant (its old
+  assertion that every entry must be named `music` was the bug).
+
 ### Server info — `/si` + `$si`
 
 `/si` (`commands/serverinfo.js`, guild-only) and the prefix `$si` / `$serverinfo` / `$server` (`events/messageCreate.js`) both render `utils/serverInfoEmbed.js` `buildServerInfoEmbed(guild)`: owner, member count, roles, channel split (text/voice/categories), boosts + tier, verification level, creation date, vanity URL and emoji/sticker counts, with the guild id in the footer. The builder tolerates plain Map caches and a missing `iconURL`/`createdTimestamp`. It is listed in the **Information** help category (`names: ['si', 'serverinfo', 'server']`) and in `/docs` (`dashboard/commandDocs.js` `METADATA.si`). Tests: `tests/serverInfoCommand.test.js`.
