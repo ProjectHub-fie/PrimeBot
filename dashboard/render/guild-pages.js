@@ -554,6 +554,16 @@ function youtubePage({ guild, user }) {
     return render({ title, body, active: 'servers', scripts, user });
 }
 
+// ── Integration Hub ─────────────────────────────────────────────────────────
+// Official providers, custom APIs, webhooks and owner-approved shell commands.
+// The heavy markup lives in render/integrations-page.js; the route supplies the
+// data as `guild._integrations`.
+
+function integrationsPage({ guild, user }) {
+    const { body, scripts, title } = require('./integrations-page').integrationsPageHTML({ guild, user });
+    return render({ title, body, active: 'servers', scripts, user });
+}
+
 // ── Logging ─────────────────────────────────────────────────────────────────
 
 function loggingPanelHTML(logging, channels) {
@@ -1843,6 +1853,7 @@ module.exports = {
     invitesPage,
     aiPage,
     youtubePage,
+    integrationsPage,
     eventWizardPage, eventManagePage,
     livePollsPage, liveGiveawaysPage,
     ticketEmbedBuilderHTML,

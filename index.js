@@ -255,6 +255,13 @@ client.betaManager = betaManager;
         sendTestAnnouncement: async () => { throw new Error('YouTube notifications are not available right now.'); },
         stop: noop,
     };
+    // Integration Hub — turns Discord events into outgoing webhook deliveries.
+    // The stub keeps every event handler safe before the real manager exists.
+    client.integrationManager = {
+        start: noop,
+        stop: noop,
+        emitEvent: async () => ({ dispatched: 0 }),
+    };
     // Music + 24/7 Radio (Linix system) — the real subsystem is attached to the
     // client by music/index.js on ready. `client.manager` is the Kazagumo
     // player manager; `client.commands` / `client.slashCommands` hold the
@@ -465,6 +472,23 @@ async function initializeManagers() {
             status: { active: false }, waitForReady: async () => {},
             sendTestAnnouncement: async () => { throw new Error('YouTube notifications are unavailable.'); },
             stop: () => {},
+        };
+    }
+
+    // Integration Hub: subscribes to the ticket log bus (ticket.created /
+    // ticket.closed) and dispatches every emitted event to outgoing webhooks.
+    // Configuration is always read from Postgres, and the event claim table
+    // makes delivery cluster-safe.
+    try {
+        const { IntegrationManager } = require('./utils/integrations/integrationManager');
+        client.integrationManager = new IntegrationManager(client);
+        client.integrationManager.start();
+        console.log('[MANAGERS] IntegrationManager loaded.');
+    } catch (err) {
+        console.error('[MANAGERS] Failed to load IntegrationManager:', err.message);
+        client.integrationManager = {
+            start: () => {}, stop: () => {},
+            emitEvent: async () => ({ dispatched: 0 }),
         };
     }
 

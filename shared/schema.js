@@ -1055,6 +1055,187 @@ const youtubeAnnouncementsRelations = relations(youtubeAnnouncements, ({ one }) 
 }));
 
 // Exports
+
+// ── Integration Hub (INTEGRATION_DATABASE_URL) ─────────────────────────────
+// Mirrors server/integrationDb.js DDL. The runtime self-creates these tables,
+// so this is the drizzle view for tooling, not a hard requirement.
+
+const integrations = pgTable('integrations', {
+  id: serial('id').primaryKey(),
+  guildId: varchar('guild_id', { length: 50 }),
+  kind: varchar('kind', { length: 20 }).notNull().default('custom'),
+  provider: varchar('provider', { length: 40 }),
+  name: varchar('name', { length: 120 }).notNull(),
+  baseUrl: text('base_url'),
+  enabled: boolean('enabled').notNull().default(true),
+  config: jsonb('config').notNull().default({}),
+  createdBy: varchar('created_by', { length: 50 }),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+const integrationCredentials = pgTable('integration_credentials', {
+  id: serial('id').primaryKey(),
+  integrationId: integer('integration_id').notNull(),
+  guildId: varchar('guild_id', { length: 50 }),
+  name: varchar('name', { length: 80 }).notNull(),
+  secretCiphertext: text('secret_ciphertext').notNull(),
+  mask: varchar('mask', { length: 120 }).notNull().default('••••'),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+const integrationEndpoints = pgTable('integration_endpoints', {
+  id: serial('id').primaryKey(),
+  integrationId: integer('integration_id').notNull(),
+  guildId: varchar('guild_id', { length: 50 }),
+  name: varchar('name', { length: 120 }).notNull(),
+  method: varchar('method', { length: 10 }).notNull().default('GET'),
+  path: text('path').notNull().default(''),
+  headers: jsonb('headers').notNull().default({}),
+  query: jsonb('query').notNull().default({}),
+  body: text('body'),
+  authType: varchar('auth_type', { length: 20 }).notNull().default('inherit'),
+  timeoutMs: integer('timeout_ms'),
+  expectedFormat: varchar('expected_format', { length: 10 }).notNull().default('json'),
+  enabled: boolean('enabled').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+const integrationPermissions = pgTable('integration_permissions', {
+  guildId: varchar('guild_id', { length: 50 }).notNull(),
+  permission: varchar('permission', { length: 40 }).notNull(),
+  enabled: boolean('enabled').notNull().default(true),
+  updatedAt: timestamp('updated_at').defaultNow(),
+}, (t) => ({ pk: primaryKey({ columns: [t.guildId, t.permission] }) }));
+
+const integrationWebhooks = pgTable('integration_webhooks', {
+  id: serial('id').primaryKey(),
+  guildId: varchar('guild_id', { length: 50 }).notNull(),
+  integrationId: integer('integration_id'),
+  direction: varchar('direction', { length: 10 }).notNull(),
+  name: varchar('name', { length: 120 }).notNull(),
+  eventType: varchar('event_type', { length: 60 }),
+  url: text('url'),
+  token: varchar('token', { length: 80 }),
+  secretCiphertext: text('secret_ciphertext'),
+  mask: varchar('mask', { length: 120 }),
+  headers: jsonb('headers').notNull().default({}),
+  template: jsonb('template').notNull().default({}),
+  action: varchar('action', { length: 30 }).notNull().default('store'),
+  channelId: varchar('channel_id', { length: 50 }),
+  enabled: boolean('enabled').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+const integrationEvents = pgTable('integration_events', {
+  id: serial('id').primaryKey(),
+  guildId: varchar('guild_id', { length: 50 }),
+  direction: varchar('direction', { length: 10 }).notNull().default('outgoing'),
+  eventType: varchar('event_type', { length: 60 }).notNull(),
+  webhookId: integer('webhook_id'),
+  dedupeKey: varchar('dedupe_key', { length: 200 }).notNull(),
+  payload: jsonb('payload').notNull().default({}),
+  status: varchar('status', { length: 20 }).notNull().default('pending'),
+  attempts: integer('attempts').notNull().default(0),
+  lastError: text('last_error'),
+  createdAt: timestamp('created_at').defaultNow(),
+  processedAt: timestamp('processed_at'),
+});
+
+const integrationLogs = pgTable('integration_logs', {
+  id: serial('id').primaryKey(),
+  guildId: varchar('guild_id', { length: 50 }),
+  integrationId: integer('integration_id'),
+  kind: varchar('kind', { length: 30 }).notNull().default('request'),
+  level: varchar('level', { length: 10 }).notNull().default('info'),
+  message: text('message').notNull(),
+  detail: jsonb('detail').notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+const integrationUsage = pgTable('integration_usage', {
+  guildId: varchar('guild_id', { length: 50 }).notNull(),
+  day: timestamp('day').notNull(),
+  requests: integer('requests').notNull().default(0),
+  executions: integer('executions').notNull().default(0),
+  webhookDeliveries: integer('webhook_deliveries').notNull().default(0),
+  errors: integer('errors').notNull().default(0),
+}, (t) => ({ pk: primaryKey({ columns: [t.guildId, t.day] }) }));
+
+const integrationSecrets = pgTable('integration_secrets', {
+  id: serial('id').primaryKey(),
+  guildId: varchar('guild_id', { length: 50 }),
+  name: varchar('name', { length: 80 }).notNull(),
+  secretCiphertext: text('secret_ciphertext').notNull(),
+  mask: varchar('mask', { length: 120 }).notNull().default('••••'),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+const integrationCommandTemplates = pgTable('integration_command_templates', {
+  id: serial('id').primaryKey(),
+  name: varchar('name', { length: 80 }).notNull(),
+  description: text('description'),
+  executable: text('executable').notNull(),
+  args: jsonb('args').notNull().default([]),
+  allowedArgs: jsonb('allowed_args').notNull().default([]),
+  allowedGuilds: jsonb('allowed_guilds').notNull().default([]),
+  maxTimeoutMs: integer('max_timeout_ms').notNull().default(10000),
+  maxOutputBytes: integer('max_output_bytes').notNull().default(65536),
+  environment: varchar('environment', { length: 40 }).notNull().default('restricted'),
+  permissionLevel: varchar('permission_level', { length: 20 }).notNull().default('owner'),
+  sensitive: boolean('sensitive').notNull().default(true),
+  enabled: boolean('enabled').notNull().default(false),
+  createdBy: varchar('created_by', { length: 50 }),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+const integrationCommandExecutions = pgTable('integration_command_executions', {
+  id: serial('id').primaryKey(),
+  guildId: varchar('guild_id', { length: 50 }).notNull(),
+  templateId: integer('template_id').notNull(),
+  templateName: varchar('template_name', { length: 80 }).notNull(),
+  actorId: varchar('actor_id', { length: 50 }),
+  actorName: varchar('actor_name', { length: 120 }),
+  args: jsonb('args').notNull().default({}),
+  status: varchar('status', { length: 20 }).notNull().default('running'),
+  exitCode: integer('exit_code'),
+  stdout: text('stdout'),
+  stderr: text('stderr'),
+  durationMs: integer('duration_ms'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+const integrationSettings = pgTable('integration_settings', {
+  key: varchar('key', { length: 60 }).primaryKey(),
+  value: jsonb('value').notNull().default(null),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+const integrationRateLimits = pgTable('integration_rate_limits', {
+  guildId: varchar('guild_id', { length: 50 }).notNull(),
+  bucket: varchar('bucket', { length: 40 }).notNull(),
+  windowStart: timestamp('window_start').notNull(),
+  count: integer('count').notNull().default(0),
+}, (t) => ({ pk: primaryKey({ columns: [t.guildId, t.bucket, t.windowStart] }) }));
+
+const integrationsRelations = relations(integrations, ({ many }) => ({
+  credentials: many(integrationCredentials),
+  endpoints: many(integrationEndpoints),
+}));
+
+const integrationCredentialsRelations = relations(integrationCredentials, ({ one }) => ({
+  integration: one(integrations, { fields: [integrationCredentials.integrationId], references: [integrations.id] }),
+}));
+
+const integrationEndpointsRelations = relations(integrationEndpoints, ({ one }) => ({
+  integration: one(integrations, { fields: [integrationEndpoints.integrationId], references: [integrations.id] }),
+}));
+
 module.exports = {
   livePolls,
   livePollOptions,
@@ -1138,4 +1319,20 @@ module.exports = {
   youtubeAnnouncementsRelations,
   radioSessions,
   radioStations,
+  integrations,
+  integrationCredentials,
+  integrationEndpoints,
+  integrationPermissions,
+  integrationWebhooks,
+  integrationEvents,
+  integrationLogs,
+  integrationUsage,
+  integrationSecrets,
+  integrationCommandTemplates,
+  integrationCommandExecutions,
+  integrationSettings,
+  integrationRateLimits,
+  integrationsRelations,
+  integrationCredentialsRelations,
+  integrationEndpointsRelations,
 };

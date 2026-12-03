@@ -23,6 +23,18 @@ module.exports = {
                 cid: null,
             }).catch(() => {});
 
+            // Integration Hub: moderation.ban
+            if (client.integrationManager && client.integrationManager.emitEvent) {
+                client.integrationManager.emitEvent(ban.guild.id, 'moderation.ban', {
+                    userId: user.id,
+                    username: user.username,
+                    moderator: null,
+                    reason: ban.reason || null,
+                }, {
+                    dedupeKey: `${ban.guild.id}:moderation.ban:${user.id}:${Math.floor(Date.now() / 10000)}`,
+                }).catch(() => {});
+            }
+
             logEvent(client, ban.guild.id, {
                 type: 'memberBan',
                 title: 'Member Banned',
