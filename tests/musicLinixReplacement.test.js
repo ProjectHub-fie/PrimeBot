@@ -381,19 +381,25 @@ test('the dashboard no longer exposes a music/radio surface', () => {
     assert.doesNotMatch(tabs, /key: 'radio'/);
 });
 
-test('the help catalog describes the Linix command set', () => {
+test('the help catalog is derived from the Linix command tree (no phantom subcommands)', () => {
     const { CATALOG } = require('../utils/prefixHelp');
+    const musicCatalog = require('../music/catalog');
     const music = CATALOG.music;
     assert.ok(music, 'the music help category must exist');
-    const text = JSON.stringify(music);
-    for (const needle of ['247', 'filter', 'autoplay', 'playlist', 'play']) {
-        assert.ok(text.includes(needle), `help must mention ${needle}`);
-    }
-    // Entries must be documented under the `music` command so the Sash drift
-    // test keeps passing.
+
+    const real = new Set(['music', ...musicCatalog.commandNames()]);
     for (const cmd of music.commands) {
-        assert.deepStrictEqual(cmd.names, ['music'], `unexpected help name ${cmd.names}`);
+        assert.ok(real.has(cmd.names[0]),
+            `help lists "${cmd.names.join('/')}" which is not an actual command`);
     }
+    // Every real command (and alias) must be documented — the old hardcoded
+    // list was missing forceskip, removetrack and the pl* playlist family.
+    const documented = new Set(music.commands.flatMap(c => c.names));
+    for (const name of real) assert.ok(documented.has(name), `help is missing $${name}`);
+
+    // The tree list must not be re-expressed as `$music <sub>` phantoms.
+    const text = JSON.stringify(music.commands);
+    assert.ok(!/"args":"play /.test(text), '`$music play` is not a command');
 });
 
 test('$music renders the overview card from the loaded tree', () => {

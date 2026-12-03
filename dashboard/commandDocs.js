@@ -12,6 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const musicCatalog = require('../music/catalog');
 
 const EVENT_SOURCE = path.join(__dirname, '..', 'events', 'messageCreate.js');
 
@@ -295,15 +296,8 @@ const METADATA = {
     },
     music: {
         category: 'Music',
-        description: 'Music and 24/7 radio powered by Lavalink (Kazagumo/Shoukaku). Resolves YouTube, SoundCloud, Spotify and direct URLs, with filters, autoplay, lyrics, playlists, queue controls, radio and 24/7 mode.',
-        usage: ['music play <song or URL>', 'music search <query>', 'music pause', 'music resume',
-                'music skip', 'music forceskip', 'music stop', 'music seek <timestamp>',
-                'music skipto <position>', 'music queue', 'music remove <position>',
-                'music clear', 'music shuffle', 'music loop <off|track|queue>',
-                'music autoplay', 'music filter <preset>', 'music nowplaying',
-                'music lyrics [song]', 'music grab', 'music volume <1-100>',
-                'music join', 'music leave', 'music 247 <enable|disable|status>',
-                'music playlist <create|delete|info|list|load|rename|share>'],
+        description: 'Music and 24/7 radio powered by Lavalink (Kazagumo/Shoukaku). This card lists every music command and the audio-node status; the commands themselves (play, search, queue, filter, playlist, 247, …) are separate — see the other Music entries.',
+        usage: ['music'],
         note: 'Playback requires an authorized Lavalink node (NODE_URL / NODE_AUTH / NODE_SECURE). The audio node is identified as LNODE (override with LAVALINK_NAME) — it is separate from the shard clusters. 24/7 mode keeps a station playing in a voice channel and requires Manage Server.',
     },
     thelp: {
@@ -611,41 +605,22 @@ const CATEGORY_LOOKUP = new Map(CATEGORIES.map((c) => [c.name, c]));
 const DOCS_VERSION_ID = '_primebotCommandDocs'; // cache marker for test visibility
 
 /**
- * The vendored Linix music tree lives outside the `switch (commandName)`, so its
- * prefix commands are read from the command modules themselves. Linix's own
- * `description` / `usage` / `aliases` / `userPrams` are used verbatim, which
- * keeps `/docs` in step with the tree instead of listing a single `music` entry.
+ * The vendored Linix music tree lives outside the `switch (commandName)`. Its
+ * prefix commands are read from `music/catalog.js` — the same source `$help`,
+ * `/help` and the Sash menu use — so `/docs` and the help menu can never
+ * disagree about which music commands exist.
  */
 function extractMusicCommands() {
-    const root = path.join(__dirname, '..', 'music', 'commands');
-    if (!fs.existsSync(root)) return [];
-
-    const out = [];
-    for (const dir of fs.readdirSync(root)) {
-        const dirPath = path.join(root, dir);
-        if (!fs.statSync(dirPath).isDirectory()) continue;
-        for (const file of fs.readdirSync(dirPath).filter((f) => f.endsWith('.js'))) {
-            let command;
-            try {
-                command = require(path.join(dirPath, file));
-            } catch (err) {
-                console.warn(`[DOCS] Could not load music command ${file}:`, err.message);
-                continue;
-            }
-            if (!command || !command.name) continue;
-            out.push({
-                name: command.name,
-                aliases: command.aliases || [],
-                category: 'Music',
-                icon: 'music',
-                description: command.description || `Run the ${command.name} music command.`,
-                usage: command.usage ? [`${command.name} ${command.usage}`.trim()] : [command.name],
-                permission: (command.userPrams || []).length ? command.userPrams.join(', ') : null,
-                note: command.usage ? null : 'Also available as a slash command.',
-            });
-        }
-    }
-    return out;
+    return musicCatalog.prefixCommands().map((command) => ({
+        name: command.name,
+        aliases: command.aliases,
+        category: 'Music',
+        icon: 'music',
+        description: command.description || `Run the ${command.name} music command.`,
+        usage: command.usage ? [`${command.name} ${command.usage}`.trim()] : [command.name],
+        permission: (command.userPerms || []).length ? command.userPerms.join(', ') : null,
+        note: command.usage ? null : 'Also available as a slash command.',
+    }));
 }
 
 let _cache = null;
