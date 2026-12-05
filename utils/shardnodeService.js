@@ -1,3 +1,5 @@
+const config = require('../config');
+
 const packageInfo = (() => {
   try {
     return require('../package.json');
@@ -31,7 +33,9 @@ function buildHeartbeatPayload(input = {}) {
       tag: client.user?.tag || null,
       username: client.user?.username || null,
       id: client.user?.id || null,
-      version: packageInfo.version || null,
+      // config.version is the single user-facing version; the package version
+      // is only a fallback so a heartbeat can never disagree with the bot.
+      version: config.version || packageInfo.version || null,
     },
   };
 

@@ -1,7 +1,10 @@
 {
   "name": "primebot",
-  "version": "1.0.0",
+  "version": "3.2.0",
   "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node start-bot.js",
     "dev": "node start-bot.js",
@@ -13,7 +16,7 @@
     "version:generate": "node scripts/write-version.js",
     "vercel-build": "node scripts/write-version.js",
     "lavalink:probe": "node scripts/lavalink-probe.js",
-    "giveaway:emoji": "node scripts/giveaway-emoji-check.js"
+    "giveaway:emoji": "node scripts/giveaway-emoji-check.js",
     "integrations:keygen": "node scripts/integration-keygen.js"
   },
   "dependencies": {
