@@ -2478,6 +2478,57 @@ instead of defaulting to `sn1`: a typo used to make two hosts serve the same
 shards (every command running twice). An unknown role now owns nothing in the
 static plan and logs why.
 
+## Giveaway upgrade — animated application emojis, DB-backed entries, exactly-once ending
+
+Both giveaway systems (static `$gstart`/`/giveaway` and live `$lgiveway`/`/lgiveway`) now share one emoji resolver, one embed design and one persistence/ending contract.
+
+### Root cause of the false "No one entered"
+
+1. **Entry matching was hardcoded to the Unicode `🎉`** (`reaction.emoji.name === '🎉'`). A custom/animated emoji reaction — the required `giveaway` application emoji — never matched, so `addParticipant` was never called and the giveaway ended with zero entries.
+2. **Ending used only the in-memory `participants` Set.** A restart or a cluster that did not observe the reactions announced "no one entered" even though `giveaway_participants` held the entries.
+3. Entries had **no unique constraint**, so concurrent reaction events across clusters could duplicate rows; winners were never written to `giveaway_winners`.
+
+### Animated application emojis (`utils/giveawayEmoji.js`)
+
+- Discovers `gift` and `giveaway` from `client.application.emojis.fetch()` (the application emoji API) at runtime — **IDs are never hardcoded**. Optional `GIVEAWAY_GIFT_EMOJI_ID` / `GIVEAWAY_ENTRY_EMOJI_ID` pin them (still re-validated).
+- Requires `animated === true` for both. A missing/static emoji is **never substituted** with Unicode or another server emoji: the resolver returns `null` plus an exact reason (`gift_missing`, `entry_not_animated`, …), and creation fails with `GIVEAWAY_EMOJI_UNAVAILABLE` rather than posting an unenterable giveaway.
+- Cached `GIVEAWAY_EMOJI_CACHE_TTL_MS` (10 min) + single-flight. `verifyUsable()` checks `UseExternalEmojis`; the actual `message.react()` is authoritative.
+- `npm run giveaway:emoji` (`scripts/giveaway-emoji-check.js`) prints the real IDs + animated flag (never the token).
+
+### Embed (`utils/giveawayEmbeds.js`)
+
+- Title is exactly one line: `<a:gift:ID><a:gift:ID> PRIZE <a:gift:ID><a:gift:ID>` (no manual line breaks; Discord may visually wrap a long title). No gift emoji → the prize alone, never a fake.
+- Fields: Host, Winners, Entries, Ends, Status (🟢 Active / 🔴 Ended), How to Enter with the animated `<a:giveaway:ID>`; ended embeds add the winner list. Same builder drives static + live.
+
+### Entry tracking (`utils/giveawayManager.js`)
+
+- `handleReactionAdd` / `handleReactionRemove` are the single source of truth (the event files only resolve partials and route). Matching is **by custom emoji ID**; the legacy `🎉` is accepted only for rows without `entry_emoji` (backward compatibility).
+- Rejects bots, unrelated emojis, ended/expired giveaways, missing required roles, and duplicates — each with a `[GIVEAWAY] Entry rejected: …` log.
+- DB-first writes: insert with `ON CONFLICT DO NOTHING` (unique `(giveaway_id, user_id)`); removal deletes the row before memory. A transient DB error keeps the entry in memory (never discards a valid entry) and logs; a failed delete keeps the row.
+- `_fetchGiveawayFromDb` lets any cluster accept a reaction for a giveaway it did not create.
+
+### Ending (`endGiveaway`)
+
+- Re-reads **all** persisted entries and merges them with memory (`Total valid entrants: N`).
+- Atomic cross-cluster claim: `UPDATE giveaways SET is_active=false, ended=true WHERE message_id=$1 AND ended=false` — only the first caller announces; everyone else logs "already claimed".
+- A cluster that does not serve the guild (and cannot fetch the channel) skips **without claiming**, so the owning node announces.
+- Winners are persisted to `giveaway_winners`; the embed edit and announcement are independent failures (results survive an announcement failure).
+- `loadGiveaways` restores `entryEmojiId` + entrants; `saveGiveaways` never rewrites a finalised giveaway.
+
+### Live giveaways
+
+- `LiveGiveawayManager.attachToMessage()` persists the message ids + `guild_id`, then adds the animated entry reaction (both slash and prefix paths). `createGiveaway` fails before posting if the entry emoji is unavailable.
+- Reactions join/leave via `handleReactionAdd` / `handleReactionRemove` (message_id → giveaway), alongside the existing Join button (button emoji = the animated `giveaway` emoji).
+- `_finalize` re-reads `live_giveaway_participants`, claims with `UPDATE … WHERE ended=false RETURNING id`, persists winners (`live_giveaway_winners` unique index) and announces once. `checkExpiredGiveaways` uses the same path.
+- `$lgiveway create|join|results|end|list` prefix helpers now exist (`utils/liveGiveawayCommands.js`) — they previously referenced undefined functions and always failed.
+
+### Database
+
+- `migrations/0039_giveaway_emoji_upgrade.sql` (mirrored in `shared/schema.js`): `giveaways.entry_emoji`, `giveaways.winners_announced`, `live_giveaways.entry_emoji`, `live_giveaways.guild_id`, unique `giveaway_participants (giveaway_id, user_id)` (dedupes first), unique `live_giveaway_winners (giveaway_id, user_id)`. `_ensureTables` / `CREATE_TABLE_SQL` self-create the same, so fresh DBs work without migrations.
+
+### Tests
+
+`tests/giveawayEmojiUpgrade.test.js` (27) — animated resolution + static rejection + caching, single-line title, ID-based matching + legacy 🎉, accepted/duplicate/unrelated/bot/expired entries, removal + re-add, DB insert/delete failure behaviour, ending from persisted entries (multi-cluster), no-entrant announcement, duplicate-claim suppression, non-serving-cluster skip, claim failure, load restore, live embed/reaction/finalize/claim, partial reaction routing, migration audit. `tests/giveawayWinnerFix.test.js` and `tests/liveGiveaways.test.js` updated to the new embed titles.
 ## Integration Hub (official providers, custom APIs, webhooks, restricted shell)
 
 A per-server `/guild/:guildId/integrations` page (sidebar **Integrations**, top-level `/integrations` redirects to the first manageable server) plus `/api/guilds/:guildId/integrations/*`. **The tab is `upcoming: true`** — ordinary users get the blurred "Coming Soon……" overlay (SOON badge in the sidebar, `public/js/integrations.js` early-returns so nothing runs behind it); developer/owner bot roles (`guild._bypassUpcoming`, set by `guildPage({ betaGates: true })`) get the real console. The API is not gated by `requireUpcoming` — the page is the discoverable surface. Core features are free for everyone; limits are abuse-prevention, not a paid tier. Full reference: `docs/INTEGRATIONS.md`.

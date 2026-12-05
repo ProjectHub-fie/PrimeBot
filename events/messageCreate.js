@@ -19,6 +19,13 @@ const {
     buildBroadcastPayloadFromEmbed,
     resolveBroadcastChannel,
 } = require("../utils/broadcastPayload");
+const {
+    handleLiveGiveawayCreate,
+    handleLiveGiveawayJoin,
+    handleLiveGiveawayResults,
+    handleLiveGiveawayEnd,
+    handleLiveGiveawayList,
+} = require("../utils/liveGiveawayCommands");
 
 // Measures TCP connection time (ms) to a host:port within a 3s timeout.
 // Returns null if unreachable or timed out.

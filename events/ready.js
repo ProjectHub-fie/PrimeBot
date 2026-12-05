@@ -26,6 +26,19 @@ module.exports = {
                 });
         }
 
+        // Giveaway application emojis: resolve the animated `gift` + `giveaway`
+        // emojis at boot (verifies animated=true) so the first giveaway is not
+        // delayed and a missing/static emoji is visible in the logs.
+        try {
+            const giveawayEmoji = require('../utils/giveawayEmoji');
+            giveawayEmoji.resolve(client).then((r) => {
+                if (!r.ok) console.warn(`[GIVEAWAY] Application emoji check: ${r.reasons.join(', ')}`);
+            }).catch(() => {});
+            if (client.liveGiveawayManager && typeof client.liveGiveawayManager.ensureEmojis === 'function') {
+                client.liveGiveawayManager.ensureEmojis(client).catch(() => {});
+            }
+        } catch (_) { /* never block ready */ }
+
         // Giveaway checking will be started automatically by GiveawayManager after database initialization
 
         // Debug: List all registered slash commands

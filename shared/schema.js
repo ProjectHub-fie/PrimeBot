@@ -14,6 +14,8 @@ const livePolls = pgTable('live_polls', {
   expiresAt: timestamp('expires_at'),
   messageId: varchar('message_id', { length: 50 }),
   channelId: varchar('channel_id', { length: 50 }),
+  guildId: varchar('guild_id', { length: 50 }),
+  entryEmoji: varchar('entry_emoji', { length: 120 }),
 });
 
 // Live poll options table
@@ -119,6 +121,8 @@ const giveaways = pgTable('giveaways', {
   hostId: varchar('host_id', { length: 50 }).notNull(),
   isActive: boolean('is_active').default(true),
   ended: boolean('ended').default(false),
+  entryEmoji: varchar('entry_emoji', { length: 120 }),
+  winnersAnnounced: boolean('winners_announced').default(false),
   createdAt: timestamp('created_at').defaultNow(),
   endsAt: timestamp('ends_at').notNull(),
 });

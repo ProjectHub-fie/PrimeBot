@@ -138,9 +138,7 @@ module.exports = {
             const votingEmbed = interaction.client.liveGiveawayManager.createGiveawayEmbed(giveaway, 0);
             const buttons = interaction.client.liveGiveawayManager.createJoinButton(result.giveawayId);
             const votingMessage = await interaction.followUp({ embeds: [votingEmbed], components: [buttons], ephemeral: false });
-            await interaction.client.liveGiveawayManager.updateGiveawayMessage(
-                result.giveawayId, votingMessage.id, interaction.channel.id
-            );
+            await interaction.client.liveGiveawayManager.attachToMessage(result.giveawayId, votingMessage);
         }
     },
 
@@ -156,6 +154,7 @@ module.exports = {
         if (giveaway.endsAt && new Date() > new Date(giveaway.endsAt)) {
             return interaction.reply({ content: 'This giveaway has ended.', ephemeral: true });
         }
+        await interaction.client.liveGiveawayManager.ensureEmojis();
         const embed = interaction.client.liveGiveawayManager.createGiveawayEmbed(giveaway, giveaway.participants.size);
         const buttons = interaction.client.liveGiveawayManager.createJoinButton(giveaway.giveawayId);
         await interaction.reply({ embeds: [embed], components: [buttons], ephemeral: false });
@@ -167,6 +166,7 @@ module.exports = {
         if (!results) {
             return interaction.reply({ content: 'Giveaway not found. Please check the Giveaway ID or Pass Code.', ephemeral: true });
         }
+        await interaction.client.liveGiveawayManager.ensureEmojis();
         const embed = interaction.client.liveGiveawayManager.createGiveawayEmbed(
             results.giveaway, results.participants.length, results.winners, !results.giveaway.isActive
         );
@@ -179,6 +179,7 @@ module.exports = {
         if (!result.success) {
             return interaction.reply({ content: result.message, ephemeral: true });
         }
+        await interaction.client.liveGiveawayManager.ensureEmojis();
         if (result.winners && result.winners.length > 0) {
             const winnersEmbed = interaction.client.liveGiveawayManager.createGiveawayEmbed(
                 result.giveaway, result.participants.length, result.winners, true

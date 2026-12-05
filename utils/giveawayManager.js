@@ -1,4 +1,6 @@
 const { EmbedBuilder, ButtonBuilder, ButtonStyle, ActionRowBuilder } = require('discord.js');
+const giveawayEmoji = require('./giveawayEmoji');
+const { buildActiveEmbed, buildEndedEmbed } = require('./giveawayEmbeds');
 const { eq, and, lt } = require('drizzle-orm');
 const config = require('../config');
 const { communityDb, communityPool } = require('../server/communityDb');
@@ -9,6 +11,7 @@ class GiveawayManager {
         this.client = client;
         this.giveaways = new Map(); // Store active giveaways
         this._savedSignatures = new Map(); // messageId -> last persisted state (skips no-op writes)
+        this._ending = new Set(); // in-process completion guard
         this.checkInterval = null;
         this.db = null;
         this.schema = null;
@@ -92,6 +95,19 @@ class GiveawayManager {
                     user_id varchar(50) NOT NULL,
                     selected_at timestamp DEFAULT now()
                 );
+                ALTER TABLE giveaways ADD COLUMN IF NOT EXISTS entry_emoji varchar(120);
+                ALTER TABLE giveaways ADD COLUMN IF NOT EXISTS winners_announced boolean DEFAULT false;
+                -- Duplicate protection across clusters/restarts. Dedupe first so
+                -- the unique index can be created on an existing database.
+                DELETE FROM giveaway_participants a
+                    USING giveaway_participants b
+                    WHERE a.id > b.id
+                      AND a.giveaway_id = b.giveaway_id
+                      AND a.user_id = b.user_id;
+                CREATE UNIQUE INDEX IF NOT EXISTS giveaway_participants_unique
+                    ON giveaway_participants (giveaway_id, user_id);
+                CREATE INDEX IF NOT EXISTS giveaway_participants_giveaway_idx
+                    ON giveaway_participants (giveaway_id);
             `);
         } catch (err) {
             console.error('[GIVEAWAY] _ensureTables failed:', err.message);
@@ -144,6 +160,7 @@ class GiveawayManager {
                         hostId: giveaway.hostId,
                         endTime,
                         participants: new Set(participants.map(p => p.userId)),
+                        entryEmojiId: giveaway.entryEmoji || null,
                         active: true,
                         ended: false
                     };
@@ -169,11 +186,15 @@ class GiveawayManager {
                     hostId: giveaway.hostId,
                     endTime: endTime,
                     participants: new Set(participants.map(p => p.userId)),
+                    entryEmojiId: giveaway.entryEmoji || null,
                     active: true,
                     ended: false
                 };
 
                 this.giveaways.set(giveaway.messageId, giveawayData);
+                if (participants.length) {
+                    console.log(`[GIVEAWAY] Loaded ${participants.length} entrant(s) for ${giveaway.messageId}`);
+                }
                 loadedCount++;
             }
 
@@ -212,6 +233,10 @@ class GiveawayManager {
                     invalidCount++;
                     continue;
                 }
+
+                // A finalised giveaway is written exactly once by the atomic
+                // completion claim; re-saving it could resurrect it as active.
+                if (giveaway.ended) continue;
 
                 // Only write giveaways whose persisted state actually changed.
                 // This sweep runs every 30s; previously it re-UPDATEd every
@@ -330,242 +355,188 @@ class GiveawayManager {
      * @returns {Promise<Object>} The created giveaway object
      */
     async startGiveaway({ channelId, duration, prize, winnerCount, thumbnail = null, description = null, requiredRoleId = null }) {
-        try {
-            const channel = await this.client.channels.fetch(channelId);
-            if (!channel) throw new Error(`Channel with ID ${channelId} not found`);
-            
-            const endTime = Date.now() + duration;
-            
-            // Create giveaway embed
-            const giveawayEmbed = new EmbedBuilder()
-                .setColor(config.colors.primary)
-                .setTitle('🎉 GIVEAWAY 🎉')
-                .setDescription(`**Prize**: ${prize}`)
-                .addFields(
-                    { name: '🏆 Winners', value: `${winnerCount}`, inline: true },
-                    { name: '⏱️ Ends', value: `<t:${Math.floor(endTime / 1000)}:R>`, inline: true }
-                );
-                
-            // Add description if provided
-            if (description) {
-                giveawayEmbed.addFields(
-                    { name: '\u200B', value: '\u200B' },
-                    { name: '📋 Description', value: description }
-                );
-            }
-            
-            // Add required role info if specified
-            if (requiredRoleId) {
-                const role = channel.guild.roles.cache.get(requiredRoleId);
-                if (role) {
-                    giveawayEmbed.addFields(
-                        { name: '🎭 Required Role', value: `${role}`, inline: true }
-                    );
-                }
-            }
-            
-            // Add entry instructions
-            let entryInstructions = 'React with 🎉 to enter the giveaway!';
-            if (requiredRoleId) {
-                entryInstructions += '\n**Note:** You must have the required role to participate.';
-            }
-            
-            giveawayEmbed.addFields(
-                { name: '\u200B', value: '\u200B' },
-                { name: '📝 How to Enter', value: entryInstructions }
-            );
-            
-            // Add thumbnail or image
-            if (thumbnail) {
-                giveawayEmbed.setThumbnail(thumbnail);
-            }
-            
-            // Always set the banner image
-         //   giveawayEmbed.setImage('https://i.imgur.com/4MfQzYa.png');
-            
-            // Set footer
-            giveawayEmbed.setFooter({ text: 'Good luck! • Powered by ProjectHub' })
-                         .setTimestamp();
-            
-            // Send giveaway message
-            const giveawayMessage = await channel.send({
-                embeds: [giveawayEmbed]
-            });
-            
-            // Add the reaction emoji for entering
-            await giveawayMessage.react('🎉');
-            
-            // Store giveaway data in database first
-            if (this.dbReady) {
-                try {
-                    await this.db.insert(this.schema.giveaways)
-                        .values({
-                            messageId: giveawayMessage.id,
-                            channelId: channelId,
-                            guildId: channel.guild.id,
-                            prize: prize,
-                            description: description,
-                            winnerCount: winnerCount,
-                            hostId: this.client.user.id,
-                            isActive: true,
-                            ended: false,
-                            endsAt: new Date(endTime)
-                        });
-                    console.log(`[GIVEAWAY] Created giveaway ${giveawayMessage.id} in database`);
-                } catch (dbError) {
-                    console.error('[GIVEAWAY] Error saving giveaway to database:', dbError);
-                    // Still continue with in-memory storage as fallback
-                }
-            }
+        const channel = await this.client.channels.fetch(channelId);
+        if (!channel) throw new Error(`Channel with ID ${channelId} not found`);
 
-            // Store giveaway data in memory
-            const giveaway = {
-                messageId: giveawayMessage.id,
-                channelId,
-                guildId: channel.guild.id,
-                prize,
-                winnerCount,
-                endTime,
-                ended: false,
-                description,
-                thumbnail,
-                requiredRoleId,
-                participants: new Set(),
-                active: true
-            };
-            
-            this.giveaways.set(giveawayMessage.id, giveaway);
-            console.log(`[GIVEAWAY] Started giveaway in channel ${channelId} with ID ${giveawayMessage.id}`);
-
-            // A new giveaway is due at `endTime`; nudge the poller so the fast
-            // interval resumes and it is ended promptly.
-            this._checkPoller?.notifyActivity();
-
-            return giveaway;
-        } catch (error) {
-            console.error('Error starting giveaway:', error);
-            throw error;
+        // Resolve the animated application emojis BEFORE sending. Without the
+        // entry emoji the giveaway would be unenterable, so creation fails
+        // loudly instead of substituting a Unicode/static emoji.
+        const emojis = await giveawayEmoji.resolve(this.client);
+        if (!emojis.entry) {
+            const err = new Error(`Giveaway entry emoji unavailable (${emojis.reasons.join(', ') || 'unknown'})`);
+            err.code = 'GIVEAWAY_EMOJI_UNAVAILABLE';
+            err.reasons = emojis.reasons;
+            throw err;
         }
-    }
-    
+        if (!emojis.gift) {
+            console.warn(`[GIVEAWAY] Gift emoji unavailable - the title will show the prize only (${emojis.reasons.join(', ')})`);
+        }
 
-    
+        const endTime = Date.now() + duration;
+        const giveawayEmbed = buildActiveEmbed({
+            prize,
+            hostId: this.client.user.id,
+            winnerCount,
+            endTime,
+            description,
+            requiredRoleId,
+            entryEmoji: emojis.entry,
+            giftEmoji: emojis.gift,
+            participantCount: 0,
+            thumbnail,
+        });
+
+        const giveawayMessage = await channel.send({ embeds: [giveawayEmbed] });
+
+        const usable = giveawayEmoji.verifyUsable(channel, emojis.entry);
+        if (!usable.ok) console.error(`[GIVEAWAY] Entry emoji may not be usable in #${channel.id}: ${usable.reason}`);
+        try {
+            await giveawayMessage.react(emojis.entry.raw);
+            console.log(`[GIVEAWAY] Entry reaction initialized: ${emojis.entry.name}:${emojis.entry.id} (animated=${emojis.entry.animated})`);
+        } catch (err) {
+            console.error(`[GIVEAWAY] Failed to add the entry reaction: ${err.message}`);
+            await channel.send({ content: `The giveaway for **${prize}** could not start: the entry emoji could not be added. Please check the bot's \`Use External Emojis\` permission.` }).catch(() => {});
+            await giveawayMessage.delete().catch(() => {});
+            const fail = new Error('Could not add the giveaway entry reaction');
+            fail.code = 'GIVEAWAY_REACTION_FAILED';
+            throw fail;
+        }
+
+        if (this.dbReady) {
+            try {
+                await this.db.insert(this.schema.giveaways)
+                    .values({
+                        messageId: giveawayMessage.id,
+                        channelId: channelId,
+                        guildId: channel.guild.id,
+                        prize: prize,
+                        description: description,
+                        winnerCount: winnerCount,
+                        hostId: this.client.user.id,
+                        isActive: true,
+                        ended: false,
+                        endsAt: new Date(endTime),
+                        entryEmoji: emojis.entry.id,
+                    });
+                console.log(`[GIVEAWAY] Created giveaway ${giveawayMessage.id} in database`);
+            } catch (dbError) {
+                console.error('[GIVEAWAY] Error saving giveaway to database:', dbError.message);
+            }
+        }
+
+        const giveaway = {
+            messageId: giveawayMessage.id,
+            channelId,
+            guildId: channel.guild.id,
+            prize,
+            winnerCount,
+            endTime,
+            ended: false,
+            description,
+            thumbnail,
+            requiredRoleId,
+            participants: new Set(),
+            entryEmojiId: emojis.entry.id,
+            entryEmojiName: emojis.entry.name,
+            active: true,
+        };
+
+        this.giveaways.set(giveawayMessage.id, giveaway);
+        console.log(`[GIVEAWAY] Started giveaway ${giveawayMessage.id} for "${prize}" (${winnerCount} winner(s), ends ${new Date(endTime).toISOString()})`);
+        this._checkPoller?.notifyActivity();
+        return giveaway;
+    }
+
     /**
      * End a giveaway and select winners
      * @param {string} messageId - The message ID of the giveaway
      * @returns {Promise<boolean>} Whether the giveaway was successfully ended
      */
     async endGiveaway(messageId) {
+        this._ending = this._ending || new Set();
+        if (this._ending.has(messageId)) return false;
+        this._ending.add(messageId);
         try {
-            const giveaway = this.giveaways.get(messageId);
+            const giveaway = this.giveaways.get(messageId) || await this._fetchGiveawayFromDb(messageId);
             if (!giveaway || giveaway.ended) return false;
-            
-            // Mark as ended. ALSO clear the active flag: updateGiveawayInDatabase
-            // persists `ended: !giveaway.active`, so leaving `active` true meant
-            // the DB row was re-written with ended=false and the giveaway was
-            // treated as still-running after a restart (the "winner never
-            // declared" bug — winners were re-picked or silently discarded).
-            giveaway.ended = true;
-            giveaway.active = false;
-            console.log(`[GIVEAWAY] Marked giveaway ${messageId} as ended. Updating in storage.`);
-            
-            // Get channel and message
-            let channel, message;
+
+            const ownsGuild = !this.client?.guilds?.cache || this.client.guilds.cache.has(giveaway.guildId);
+            let channel = null;
             try {
                 channel = await this.client.channels.fetch(giveaway.channelId);
-                if (!channel) throw new Error(`Channel with ID ${giveaway.channelId} not found`);
-                
-                message = await channel.messages.fetch(messageId);
-                if (!message) throw new Error(`Message with ID ${messageId} not found`);
-            } catch (fetchError) {
-                console.log(`[GIVEAWAY] Could not fetch message/channel for giveaway ${messageId}: ${fetchError.message}`);
-                
-                // If we can't fetch the message, still announce winners in a fallback way
-                if (channel) {
-                    const participants = Array.from(giveaway.participants);
-                    const winners = this.selectWinners(participants, giveaway.winnerCount);
-                    
-                    if (winners.length > 0) {
-                        const winnersText = winners.map(id => `<@${id}>`).join(', ');
-                        await channel.send({
-                            content: `🎉 **GIVEAWAY ENDED** 🎉\nCongratulations ${winnersText}! You won the **${giveaway.prize}**!\n*(Original giveaway message was deleted)*`,
-                            allowedMentions: { users: winners }
-                        });
-                    } else {
-                        await channel.send(`🎉 **GIVEAWAY ENDED** 🎉\nThe giveaway for **${giveaway.prize}** has ended, but no one entered!\n*(Original giveaway message was deleted)*`);
-                    }
-                }
-                
-                // Save and return
-                await this.saveGiveaways();
-                console.log(`[GIVEAWAY] Giveaway ${messageId} ended with deleted message.`);
-                return true;
+            } catch (err) {
+                console.warn(`[GIVEAWAY] Channel ${giveaway.channelId} unavailable: ${err.message}`);
             }
-            
-            // Select winners
-            const participants = Array.from(giveaway.participants);
+            if (!channel && !ownsGuild) {
+                // This cluster does not serve the guild - leave the completion
+                // to the node that can actually announce it.
+                console.log(`[GIVEAWAY] Skipping completion of ${messageId}: guild not served by this cluster`);
+                return false;
+            }
+
+            // Database is the source of truth: merge every persisted entry.
+            // A restart or another cluster may have accepted reactions this
+            // process never saw - using only the in-memory Set caused the
+            // false "no one entered" announcement.
+            const persisted = await this._readParticipantsFromDb(messageId);
+            for (const id of persisted) giveaway.participants.add(id);
+            const participants = [...new Set(giveaway.participants)];
+            console.log(`[GIVEAWAY] Total valid entrants for ${messageId}: ${participants.length}`);
+
+            // Atomic cross-cluster claim: exactly one node may finalise it.
+            const claimed = await this._claimCompletion(messageId);
+            if (!claimed) {
+                console.log(`[GIVEAWAY] Completion of ${messageId} already claimed by another cluster`);
+                return false;
+            }
+
+            giveaway.ended = true;
+            giveaway.active = false;
             const winners = this.selectWinners(participants, giveaway.winnerCount);
-            
-            // Create winners text
-            let winnersText = 'No one entered the giveaway!';
-            if (winners.length > 0) {
-                winnersText = winners.map(id => `<@${id}>`).join(', ');
-            }
-            
-            // Update giveaway embed
-            const endedEmbed = new EmbedBuilder()
-                .setColor(config.colors.success)
-                .setTitle('🎉 GIVEAWAY ENDED 🎉')
-                .setDescription(`**Prize**: ${giveaway.prize}`)
-                .addFields(
-                    { name: '🏆 Winner(s)', value: winnersText, inline: false },
-                    { name: '⏱️ Ended', value: `<t:${Math.floor(Date.now() / 1000)}:R>`, inline: true },
-                    { name: '📊 Entries', value: `${participants.length}`, inline: true },
-                );
-                
-            // Add description if it exists
-            if (giveaway.description) {
-                endedEmbed.addFields(
-                    { name: '\u200B', value: '\u200B' },
-                    { name: '📋 Description', value: giveaway.description }
-                );
-            }
-            
-            // Add thumbnail if it exists
-            if (giveaway.thumbnail) {
-                endedEmbed.setThumbnail(giveaway.thumbnail);
-            }
-            
-            // Set banner for ended giveaways
-           endedEmbed.setFooter({ text: 'Thanks for participating! • Powered by ProjectHub' })
-                      .setTimestamp();
-            
-            // Update giveaway message
-            await message.edit({
-                embeds: [endedEmbed]
+            await this._persistWinners(messageId, winners);
+            console.log(`[GIVEAWAY] Winner selection completed for ${messageId}: ${winners.length} winner(s)`);
+
+            const gift = (await giveawayEmoji.resolve(this.client)).gift;
+            const endedEmbed = buildEndedEmbed({
+                prize: giveaway.prize,
+                winners,
+                participantCount: participants.length,
+                description: giveaway.description,
+                giftEmoji: gift,
             });
-            
-            // Announce winners
-            if (winners.length > 0) {
-                await channel.send({
-                    content: `Congratulations ${winnersText}! You won the **${giveaway.prize}**!`,
-                    allowedMentions: { users: winners }
-                });
+
+            if (channel) {
+                let message = null;
+                try { message = await channel.messages.fetch(messageId); } catch (_) { message = null; }
+                if (message) {
+                    await message.edit({ embeds: [endedEmbed] }).catch((err) => {
+                        console.error(`[GIVEAWAY] Could not edit the giveaway message: ${err.message}`);
+                    });
+                }
+                if (winners.length > 0) {
+                    const winnersText = winners.map((id) => `<@${id}>`).join(', ');
+                    await channel.send({
+                        content: `Congratulations ${winnersText}! You won the **${giveaway.prize}**!`,
+                        allowedMentions: { users: winners },
+                    }).catch((err) => console.error(`[GIVEAWAY] Winner announcement failed: ${err.message}`));
+                } else {
+                    await channel.send('No one entered the giveaway, so there are no winners!')
+                        .catch((err) => console.error(`[GIVEAWAY] Announcement failed: ${err.message}`));
+                }
             } else {
-                await channel.send('No one entered the giveaway, so there are no winners!');
+                console.error(`[GIVEAWAY] Giveaway ${messageId} completed without an announcement (channel unavailable); results are stored.`);
             }
-            
-            // Save the updated giveaway with ended=true
-            await this.saveGiveaways();
-            console.log(`[GIVEAWAY] Giveaway ${messageId} successfully ended and saved.`);
-            
+
+            console.log(`[GIVEAWAY] Giveaway ${messageId} completed: ${participants.length} entrant(s), ${winners.length} winner(s)`);
             return true;
         } catch (error) {
             console.error(`Error ending giveaway ${messageId}:`, error);
             return false;
+        } finally {
+            this._ending.delete(messageId);
         }
     }
-    
+
     /**
      * Reroll winners for a giveaway
      * @param {string} messageId - The message ID of the giveaway
@@ -573,40 +544,33 @@ class GiveawayManager {
      */
     async rerollGiveaway(messageId) {
         try {
-            const giveaway = this.giveaways.get(messageId);
+            const giveaway = this.giveaways.get(messageId) || await this._fetchGiveawayFromDb(messageId);
             if (!giveaway || !giveaway.ended) return false;
-            
-            // Get channel
+
             const channel = await this.client.channels.fetch(giveaway.channelId);
             if (!channel) throw new Error(`Channel with ID ${giveaway.channelId} not found`);
-            
-            // Select new winners
-            const participants = Array.from(giveaway.participants);
+
+            const persisted = await this._readParticipantsFromDb(messageId);
+            for (const id of persisted) giveaway.participants.add(id);
+            const participants = [...new Set(giveaway.participants)];
             const winners = this.selectWinners(participants, giveaway.winnerCount);
-            
-            // Create winners text
-            let winnersText = 'No one entered the giveaway!';
-            if (winners.length > 0) {
-                winnersText = winners.map(id => `<@${id}>`).join(', ');
-            }
-            
-            // Announce rerolled winners
+            await this._persistWinners(messageId, winners);
+
             if (winners.length > 0) {
                 await channel.send({
-                    content: `🎉 **GIVEAWAY REROLLED!** 🎉\nNew winner(s) for the **${giveaway.prize}**: ${winnersText}`,
-                    allowedMentions: { users: winners }
+                    content: `GIVEAWAY REROLLED! New winner(s) for the **${giveaway.prize}**: ${winners.map((id) => `<@${id}>`).join(', ')}`,
+                    allowedMentions: { users: winners },
                 });
             } else {
                 await channel.send(`Could not reroll the giveaway for **${giveaway.prize}** because no one entered.`);
             }
-            
             return true;
         } catch (error) {
             console.error(`Error rerolling giveaway ${messageId}:`, error);
             return false;
         }
     }
-    
+
     /**
      * Select random winners from participants
      * @param {Array<string>} participants - Array of participant user IDs
@@ -644,32 +608,26 @@ class GiveawayManager {
         try {
             const giveaway = this.giveaways.get(messageId);
             if (!giveaway || giveaway.ended) return false;
+            if (giveaway.participants.has(userId)) return false;
 
-            // Check if user is already participating
-            if (giveaway.participants.has(userId)) {
-                return false; // Already participating
-            }
-
-            // Add to memory
-            giveaway.participants.add(userId);
-
-            // Add to database
             if (this.dbReady) {
                 try {
-                    await this.db.insert(this.schema.giveawayParticipants)
-                        .values({
-                            giveawayId: messageId,
-                            userId: userId
-                        });
+                    const q = this.db.insert(this.schema.giveawayParticipants)
+                        .values({ giveawayId: messageId, userId });
+                    // Unique (giveaway_id, user_id) makes concurrent reactions
+                    // from two clusters idempotent.
+                    if (q && typeof q.onConflictDoNothing === 'function') await q.onConflictDoNothing();
+                    else await q;
                 } catch (dbError) {
-                    console.error(`[GIVEAWAY] Error adding participant ${userId} to database:`, dbError);
-                    // Remove from memory if database operation failed
-                    giveaway.participants.delete(userId);
-                    return false;
+                    // Never discard a valid entry on a transient DB error: keep
+                    // it in memory and let saveGiveaways retry the insert.
+                    console.error(`[GIVEAWAY] Entry persist failed for ${userId} on ${messageId}: ${dbError.message}`);
+                    giveaway._dbDirty = true;
                 }
             }
 
-            console.log(`[GIVEAWAY] Added participant ${userId} to giveaway ${messageId}`);
+            giveaway.participants.add(userId);
+            console.log(`[GIVEAWAY] Entry persisted: user=${userId} giveaway=${messageId} total=${giveaway.participants.size}`);
             return true;
         } catch (error) {
             console.error(`Error adding participant ${userId} to giveaway ${messageId}:`, error);
@@ -677,48 +635,187 @@ class GiveawayManager {
         }
     }
 
-    /**
-     * Remove a participant from a giveaway
-     * @param {string} messageId - The message ID of the giveaway
-     * @param {string} userId - The user ID to remove
-     * @returns {Promise<boolean>} Whether the participant was successfully removed
-     */
     async removeParticipant(messageId, userId) {
         try {
             const giveaway = this.giveaways.get(messageId);
             if (!giveaway || giveaway.ended) return false;
+            if (!giveaway.participants.has(userId)) return false;
 
-            // Check if user is participating
-            if (!giveaway.participants.has(userId)) {
-                return false; // Not participating
-            }
-
-            // Remove from memory
-            giveaway.participants.delete(userId);
-
-            // Remove from database
             if (this.dbReady) {
                 try {
                     await this.db.delete(this.schema.giveawayParticipants)
                         .where(and(
                             eq(this.schema.giveawayParticipants.giveawayId, messageId),
-                            eq(this.schema.giveawayParticipants.userId, userId)
+                            eq(this.schema.giveawayParticipants.userId, userId),
                         ));
                 } catch (dbError) {
-                    console.error(`[GIVEAWAY] Error removing participant ${userId} from database:`, dbError);
-                    // Re-add to memory if database operation failed
-                    giveaway.participants.add(userId);
+                    // Keep the entry: the DB remains the source of truth, so a
+                    // failed delete must not silently drop a stored entrant.
+                    console.error(`[GIVEAWAY] Entry removal failed for ${userId} on ${messageId}: ${dbError.message}`);
                     return false;
                 }
             }
 
-            console.log(`[GIVEAWAY] Removed participant ${userId} from giveaway ${messageId}`);
+            giveaway.participants.delete(userId);
+            console.log(`[GIVEAWAY] Entry removed: user=${userId} giveaway=${messageId} total=${giveaway.participants.size}`);
             return true;
         } catch (error) {
             console.error(`Error removing participant ${userId} from giveaway ${messageId}:`, error);
             return false;
         }
     }
+
+    /**
+     * Reaction entry (called by events/messageReactionAdd). Returns true when
+     * the reaction belongs to a static giveaway (even if rejected), so the
+     * live handler does not process it twice.
+     */
+    async handleReactionAdd(reaction, user) {
+        if (!user || user.bot) return false;
+        const messageId = reaction.message && reaction.message.id;
+        if (!messageId) return false;
+
+        let giveaway = this.giveaways.get(messageId);
+        if (!giveaway) giveaway = await this._fetchGiveawayFromDb(messageId);
+        if (!giveaway) return false;
+
+        console.log('[GIVEAWAY] Entry reaction received');
+        if (!giveawayEmoji.matchesEntry(reaction.emoji, giveaway)) {
+            console.log(`[GIVEAWAY] Entry rejected: unrelated emoji ${reaction.emoji?.id || reaction.emoji?.name || 'unknown'}`);
+            return true;
+        }
+        console.log('[GIVEAWAY] Emoji ID validated');
+
+        if (giveaway.ended || !giveaway.active) {
+            console.log('[GIVEAWAY] Entry rejected: giveaway already ended');
+            return true;
+        }
+        if (giveaway.endTime && giveaway.endTime <= Date.now()) {
+            console.log('[GIVEAWAY] Entry rejected: giveaway expired');
+            return true;
+        }
+
+        if (giveaway.requiredRoleId) {
+            const guild = reaction.message.guild;
+            const member = await guild.members.fetch(user.id).catch(() => null);
+            if (!member || !member.roles.cache.has(giveaway.requiredRoleId)) {
+                const role = guild.roles.cache.get(giveaway.requiredRoleId);
+                await reaction.users.remove(user.id).catch(() => {});
+                await user.send(`You need the **${role ? role.name : 'required role'}** role to enter this giveaway.`).catch(() => {});
+                console.log('[GIVEAWAY] Entry rejected: missing required role');
+                return true;
+            }
+        }
+
+        const added = await this.addParticipant(messageId, user.id);
+        if (added) {
+            console.log('[GIVEAWAY] User entry accepted');
+            await user.send(`You have entered the giveaway for **${giveaway.prize}**! Good luck!`).catch(() => {});
+        } else {
+            console.log('[GIVEAWAY] Entry rejected: duplicate entry');
+        }
+        return true;
+    }
+
+    /** Reaction removal (called by events/messageReactionRemove). */
+    async handleReactionRemove(reaction, user) {
+        if (!user || user.bot) return false;
+        const messageId = reaction.message && reaction.message.id;
+        if (!messageId) return false;
+
+        let giveaway = this.giveaways.get(messageId);
+        if (!giveaway) giveaway = await this._fetchGiveawayFromDb(messageId);
+        if (!giveaway) return false;
+        if (!giveawayEmoji.matchesEntry(reaction.emoji, giveaway)) return true;
+
+        const removed = await this.removeParticipant(messageId, user.id);
+        console.log(removed
+            ? `[GIVEAWAY] Entry removed by reaction: user=${user.id}`
+            : `[GIVEAWAY] Reaction removal ignored: user=${user.id} was not entered`);
+        return true;
+    }
+
+    /** Load a giveaway + its entries from the database (restart/other cluster). */
+    async _fetchGiveawayFromDb(messageId) {
+        if (!this.dbReady) return null;
+        try {
+            const rows = await this.db.select()
+                .from(this.schema.giveaways)
+                .where(eq(this.schema.giveaways.messageId, messageId));
+            const row = rows && rows[0];
+            if (!row) return null;
+            const participants = await this._readParticipantsFromDb(messageId);
+            const giveaway = {
+                messageId: row.messageId,
+                channelId: row.channelId,
+                guildId: row.guildId,
+                prize: row.prize,
+                description: row.description || '',
+                winnerCount: row.winnerCount,
+                hostId: row.hostId,
+                endTime: new Date(row.endsAt).getTime(),
+                participants: new Set(participants),
+                entryEmojiId: row.entryEmoji || null,
+                active: row.isActive !== false,
+                ended: row.ended === true,
+            };
+            this.giveaways.set(messageId, giveaway);
+            return giveaway;
+        } catch (err) {
+            console.error(`[GIVEAWAY] Could not load giveaway ${messageId} from the database:`, err.message);
+            return null;
+        }
+    }
+
+    async _readParticipantsFromDb(messageId) {
+        if (!this.dbReady) return [];
+        try {
+            const rows = await this.db.select()
+                .from(this.schema.giveawayParticipants)
+                .where(eq(this.schema.giveawayParticipants.giveawayId, messageId));
+            return (rows || []).map((r) => r.userId).filter(Boolean);
+        } catch (err) {
+            console.error(`[GIVEAWAY] Could not read entries for ${messageId}:`, err.message);
+            return [];
+        }
+    }
+
+    /**
+     * Atomically finalise a giveaway. Only the first caller (across clusters)
+     * flips `ended`, so winners are announced exactly once.
+     */
+    async _claimCompletion(messageId) {
+        if (!this.dbReady) return true;
+        try {
+            if (communityPool && typeof communityPool.query === 'function') {
+                const res = await communityPool.query(
+                    `UPDATE giveaways SET is_active = false, ended = true WHERE message_id = $1 AND ended = false`,
+                    [messageId],
+                );
+                return (res.rowCount || 0) > 0;
+            }
+            await this.db.update(this.schema.giveaways)
+                .set({ isActive: false, ended: true })
+                .where(eq(this.schema.giveaways.messageId, messageId));
+            return true;
+        } catch (err) {
+            console.error(`[GIVEAWAY] Completion claim failed for ${messageId}:`, err.message);
+            return false;
+        }
+    }
+
+    async _persistWinners(messageId, winners) {
+        if (!this.dbReady || !winners || !winners.length) return;
+        try {
+            for (const userId of new Set(winners)) {
+                await this.db.insert(this.schema.giveawayWinners)
+                    .values({ giveawayId: messageId, userId });
+            }
+        } catch (err) {
+            console.error(`[GIVEAWAY] Could not persist winners for ${messageId}:`, err.message);
+        }
+    }
+
 }
 
 module.exports = GiveawayManager;

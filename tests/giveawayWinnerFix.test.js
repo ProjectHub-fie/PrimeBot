@@ -174,6 +174,7 @@ function makeManager({ client = makeClient(), fakeDb } = {}) {
     mgr.client = client;
     mgr.giveaways = new Map();
     mgr._savedSignatures = new Map();
+    mgr._ending = new Set();
     mgr.dbReady = true;
     mgr.db = fakeDb;
     mgr.schema = {
@@ -220,7 +221,8 @@ test('endGiveaway clears active so the DB persists ended=true (winner declared o
 
     // The embed was updated + the winner announced exactly once.
     assert.equal(client._edited.length, 1, 'giveaway embed should be edited to the ended state');
-    assert.ok(client._edited[0].embeds[0].data.title.includes('GIVEAWAY ENDED'));
+    assert.ok(client._edited[0].embeds[0].data.title.includes('Nitro'));
+    assert.ok(!client._edited[0].embeds[0].data.title.includes('\n'));
     assert.equal(client._sent.length, 1, 'winner announcement sent once');
     assert.match(client._sent[0].content, /You won the \*\*Nitro\*\*/);
 });
@@ -245,7 +247,7 @@ test('loadGiveaways declares winners for a giveaway that ended while the bot was
 
     // Winner was declared: the embed edited + announcement sent.
     assert.equal(client._edited.length, 1, 'startup recovery must update the giveaway embed');
-    assert.ok(client._edited[0].embeds[0].data.title.includes('GIVEAWAY ENDED'));
+    assert.ok(client._edited[0].embeds[0].data.title.includes('Steam Game'));
     assert.equal(client._sent.length, 1, 'startup recovery must announce the winner');
     assert.match(client._sent[0].content, /You won the \*\*Steam Game\*\*/);
 
