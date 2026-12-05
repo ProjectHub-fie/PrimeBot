@@ -407,3 +407,13 @@ test('the page renders for an authenticated admin', async () => {
     assert.match(r.body, /ih-sections/);
     assert.match(r.body, /<svg class="ico"/);
 });
+
+test('the integrations page is gated as a coming-soon feature for ordinary admins', () => {
+    const { integrationsPage } = require('../dashboard/render/guild-pages');
+    const guild = { id: GUILD, name: 'Test', icon: null, _channels: [], _roles: [], _integrations: {} };
+    const locked = integrationsPage({ guild, user: { username: 'admin' } });
+    assert.match(locked, /upcoming-locked-wrap locked/);
+    assert.match(locked, /Integration Hub……/);
+    const bypass = integrationsPage({ guild: { ...guild, _bypassUpcoming: true }, user: { username: 'dev' } });
+    assert.ok(!bypass.includes('upcoming-locked-wrap locked'));
+});

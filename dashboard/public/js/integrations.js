@@ -8,6 +8,8 @@
  * only adds interaction: section switching, create/test/delete/execute.
  */
 (function () {
+    // Coming-soon gate: never run API calls or bindings behind the overlay.
+    if (document.querySelector('.upcoming-locked-wrap.locked')) return;
     'use strict';
 
     const CFG = window.__IH__ || {};

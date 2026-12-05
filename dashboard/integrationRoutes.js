@@ -179,7 +179,7 @@ function register(app) {
     // ── Page ────────────────────────────────────────────────────────────────
     app.get('/guild/:guildId/integrations',
         requireAuth,
-        guildPage({ config: [], selectors: true }),
+        guildPage({ config: [], selectors: true, betaGates: true }),
         async (req, res) => {
             try {
                 const perms = await repo.getGuildPermissions(req.guild.id).catch(() => ({ ...DEFAULT_PERMISSIONS }));

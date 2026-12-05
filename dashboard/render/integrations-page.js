@@ -565,9 +565,7 @@ function integrationsPageHTML({ guild, user }) {
         channels: [],
         ...raw,
     };
-    const body = `
-    ${guildHeaderHTML(guild)}
-    ${tabNavHTML(guild.id, 'integrations')}
+    const panel = `
     <div class="card ih-hero">
       <div class="card-title"><span><span class="icon">${svgIcon('layers')}</span> Integration Hub</span>
         <span class="embed-builder-badge">${svgIcon('sparkles')} Free feature</span></div>
@@ -601,6 +599,17 @@ function integrationsPageHTML({ guild, user }) {
         templates: data.templates || [],
         limits: data.limits || {},
     })};</script>`;
+
+    // Coming-soon gate: the whole panel is blurred + inert for ordinary users.
+    // Developer/owner bot roles bypass it (guild._bypassUpcoming).
+    const lockedPanel = guild._bypassUpcoming
+        ? panel
+        : require('./guild-pages').upcomingOverlayWrap(panel, { icon: 'layers', title: 'Integration Hub' });
+
+    const body = `
+    ${guildHeaderHTML(guild)}
+    ${tabNavHTML(guild.id, 'integrations')}
+    ${lockedPanel}`;
 
     return {
         body,
