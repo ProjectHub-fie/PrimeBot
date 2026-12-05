@@ -1,4 +1,6 @@
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
+const giveawayEmoji = require('./giveawayEmoji');
+const { buildLiveActiveEmbed, buildLiveEndedEmbed } = require('./giveawayEmbeds');
 const config = require('../config');
 const { livePool } = require('../server/liveDb');
 
@@ -56,6 +58,9 @@ const CREATE_TABLE_SQL = `
     ALTER TABLE live_giveaways        ALTER COLUMN ends_at     TYPE TIMESTAMPTZ USING ends_at AT TIME ZONE 'UTC';
     ALTER TABLE live_giveaway_participants ALTER COLUMN joined_at   TYPE TIMESTAMPTZ;
     ALTER TABLE live_giveaway_winners      ALTER COLUMN selected_at TYPE TIMESTAMPTZ;
+    ALTER TABLE live_giveaways ADD COLUMN IF NOT EXISTS entry_emoji VARCHAR(120);
+    ALTER TABLE live_giveaways ADD COLUMN IF NOT EXISTS guild_id VARCHAR(50);
+    CREATE UNIQUE INDEX IF NOT EXISTS live_giveaway_winners_unique ON live_giveaway_winners (giveaway_id, user_id);
 `;
 
 class LiveGiveawayManager {
@@ -111,6 +116,8 @@ class LiveGiveawayManager {
             endsAt: row.ends_at ? new Date(row.ends_at) : null,
             messageId: row.message_id || null,
             channelId: row.channel_id || null,
+            guildId: row.guild_id || null,
+            entryEmojiId: row.entry_emoji || null,
             participants,
         };
     }
@@ -125,6 +132,14 @@ class LiveGiveawayManager {
 
     async createGiveaway({ prize, description = null, creatorId, winnerCount = 1, duration = null }) {
         await this._initPromise;
+        // Fail before anything is posted: a live giveaway without the animated
+        // entry emoji would be unenterable.
+        const emojis = await this.ensureEmojis();
+        if (!emojis.entry) {
+            const err = new Error(`Live giveaway entry emoji unavailable (${emojis.reasons.join(', ') || 'unknown'})`);
+            err.code = 'GIVEAWAY_EMOJI_UNAVAILABLE';
+            throw err;
+        }
         const giveawayId = this.generateGiveawayId();
         const passCode = this.generatePassCode();
         const endsAt = duration ? new Date(Date.now() + duration) : null;
@@ -150,15 +165,103 @@ class LiveGiveawayManager {
         return { giveawayId, passCode, giveaway };
     }
 
-    async updateGiveawayMessage(giveawayId, messageId, channelId) {
+    async updateGiveawayMessage(giveawayId, messageId, channelId, guildId = null) {
         const g = this.giveaways.get(giveawayId);
-        if (g) { g.messageId = messageId; g.channelId = channelId; }
+        if (g) { g.messageId = messageId; g.channelId = channelId; if (guildId) g.guildId = guildId; }
         if (this.dbReady) {
             await livePool.query(
-                `UPDATE live_giveaways SET message_id = $2, channel_id = $3 WHERE giveaway_id = $1`,
-                [giveawayId, messageId, channelId]
+                `UPDATE live_giveaways SET message_id = $2, channel_id = $3, guild_id = COALESCE($4, guild_id) WHERE giveaway_id = $1`,
+                [giveawayId, messageId, channelId, guildId]
             ).catch(err => console.error('[LIVE GIVEAWAY] updateGiveawayMessage:', err.message));
         }
+    }
+
+    /** Resolve + cache the animated application emojis. */
+    async ensureEmojis(client = this.client) {
+        if (!this._emojis || !this._emojis.entry) this._emojis = await giveawayEmoji.resolve(client);
+        return this._emojis;
+    }
+
+    /**
+     * Bind a freshly posted giveaway message: persist its ids, then add the
+     * animated entry reaction. Called by both the slash and prefix create paths.
+     */
+    async attachToMessage(giveawayId, message) {
+        const giveaway = this.giveaways.get(giveawayId);
+        if (!giveaway || !message) return;
+        const channelId = message.channelId || (message.channel && message.channel.id);
+        const guildId = message.guildId || (message.guild && message.guild.id) || null;
+        await this.updateGiveawayMessage(giveawayId, message.id, channelId, guildId);
+        const emojis = await this.ensureEmojis();
+        const entry = emojis.entry;
+        if (!entry) {
+            console.error('[LIVE GIVEAWAY] Entry emoji unavailable:', emojis.reasons.join(', '));
+            return;
+        }
+        giveaway.entryEmojiId = entry.id;
+        try {
+            await message.react(entry.raw);
+            if (this.dbReady) {
+                await livePool.query(
+                    `UPDATE live_giveaways SET entry_emoji = $2 WHERE giveaway_id = $1`,
+                    [giveawayId, entry.id]
+                ).catch(() => {});
+            }
+            console.log(`[LIVE GIVEAWAY] Entry reaction initialized: ${entry.name}:${entry.id} (animated=${entry.animated})`);
+        } catch (err) {
+            console.error('[LIVE GIVEAWAY] Failed to add the entry reaction:', err.message);
+        }
+    }
+
+    /** Reaction entry for a live giveaway (routed by messageReactionAdd). */
+    async handleReactionAdd(reaction, user) {
+        if (!user || user.bot) return false;
+        const messageId = reaction.message && reaction.message.id;
+        if (!messageId) return false;
+
+        let giveaway = [...this.giveaways.values()].find((g) => g.messageId === messageId) || null;
+        if (!giveaway && this.dbReady) {
+            const res = await livePool.query(
+                `SELECT * FROM live_giveaways WHERE message_id = $1 LIMIT 1`, [messageId]
+            ).catch(() => ({ rows: [] }));
+            if (res.rows[0]) {
+                const pRes = await livePool.query(
+                    `SELECT user_id FROM live_giveaway_participants WHERE giveaway_id = $1`, [res.rows[0].giveaway_id]
+                ).catch(() => ({ rows: [] }));
+                giveaway = this._rowToGiveaway(res.rows[0], new Set(pRes.rows.map((r) => r.user_id)));
+                this.giveaways.set(giveaway.giveawayId, giveaway);
+            }
+        }
+        if (!giveaway) return false;
+
+        if (!giveawayEmoji.matchesEntry(reaction.emoji, giveaway)) {
+            console.log(`[LIVE GIVEAWAY] Entry rejected: unrelated emoji ${reaction.emoji?.id || reaction.emoji?.name || 'unknown'}`);
+            return true;
+        }
+        const result = await this.joinGiveaway(giveaway.giveawayId, user.id);
+        console.log(result.success
+            ? `[LIVE GIVEAWAY] User entry accepted: user=${user.id} giveaway=${giveaway.giveawayId}`
+            : `[LIVE GIVEAWAY] Entry rejected: ${result.message}`);
+        return true;
+    }
+
+    /** Reaction removal for a live giveaway. */
+    async handleReactionRemove(reaction, user) {
+        if (!user || user.bot) return false;
+        const messageId = reaction.message && reaction.message.id;
+        if (!messageId) return false;
+        const giveaway = [...this.giveaways.values()].find((g) => g.messageId === messageId);
+        if (!giveaway) return false;
+        if (!giveawayEmoji.matchesEntry(reaction.emoji, giveaway)) return true;
+        giveaway.participants.delete(user.id);
+        if (this.dbReady) {
+            await livePool.query(
+                `DELETE FROM live_giveaway_participants WHERE giveaway_id = $1 AND user_id = $2`,
+                [giveaway.giveawayId, user.id]
+            ).catch((err) => console.error('[LIVE GIVEAWAY] Entry removal failed:', err.message));
+        }
+        console.log(`[LIVE GIVEAWAY] Entry removed: user=${user.id} giveaway=${giveaway.giveawayId}`);
+        return true;
     }
 
     async getGiveaway(identifier) {
@@ -223,38 +326,75 @@ class LiveGiveawayManager {
     async endGiveaway(identifier, userId) {
         const giveaway = await this.getGiveaway(identifier);
         if (!giveaway) return { success: false, message: 'Giveaway not found' };
-        const resolvedId = giveaway.giveawayId;
         if (giveaway.creatorId !== userId) return { success: false, message: 'Only the giveaway creator can end this giveaway' };
+        return this._finalize(giveaway);
+    }
 
-        const participants = Array.from(giveaway.participants);
-        const winners = this.selectWinners(participants, giveaway.winnerCount);
+    /**
+     * Finalise a live giveaway. The DB claim (`ended = false` guard) makes it
+     * exactly-once across clusters, and the entries are re-read from the DB so
+     * a restart or another cluster can never produce a false "no one entered".
+     */
+    async _finalize(giveaway) {
+        const resolvedId = giveaway.giveawayId;
+
+        if (this.client && this.client.guilds && this.client.guilds.cache && giveaway.guildId) {
+            if (!this.client.guilds.cache.has(giveaway.guildId)) {
+                console.log(`[LIVE GIVEAWAY] Skipping completion of ${resolvedId}: guild not served by this cluster`);
+                return { success: false, message: 'This cluster does not serve the giveaway guild.' };
+            }
+        }
+
+        if (this.dbReady) {
+            const pRes = await livePool.query(
+                `SELECT user_id FROM live_giveaway_participants WHERE giveaway_id = $1`, [resolvedId]
+            ).catch(() => ({ rows: [] }));
+            for (const r of pRes.rows) giveaway.participants.add(r.user_id);
+
+            const claim = await livePool.query(
+                `UPDATE live_giveaways SET is_active = false, ended = true WHERE giveaway_id = $1 AND ended = false RETURNING id`,
+                [resolvedId]
+            ).catch(() => ({ rows: [] }));
+            if (!claim.rows || claim.rows.length === 0) {
+                return { success: false, message: 'This giveaway has already ended.' };
+            }
+        }
 
         giveaway.ended = true;
         giveaway.isActive = false;
+        const participants = [...new Set(giveaway.participants)];
+        const winners = this.selectWinners(participants, giveaway.winnerCount);
+        console.log(`[LIVE GIVEAWAY] Total valid entrants for ${resolvedId}: ${participants.length}`);
+
         if (this.dbReady) {
-            await livePool.query(
-                `UPDATE live_giveaways SET is_active = false, ended = true WHERE giveaway_id = $1`, [resolvedId]
-            );
             for (const w of winners) {
                 await livePool.query(
-                    `INSERT INTO live_giveaway_winners (giveaway_id, user_id) VALUES ($1,$2)`, [resolvedId, w]
+                    `INSERT INTO live_giveaway_winners (giveaway_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
+                    [resolvedId, w]
                 ).catch(() => {});
             }
         }
 
-        // Edit the original message to show ended state.
         try {
             if (giveaway.messageId && giveaway.channelId && this.client) {
                 const channel = await this.client.channels.fetch(giveaway.channelId).catch(() => null);
                 if (channel) {
                     const message = await channel.messages.fetch(giveaway.messageId).catch(() => null);
                     if (message) {
-                        await message.edit({ embeds: [this.createGiveawayEmbed(giveaway, participants.length, winners, true)], components: [] });
+                        await message.edit({
+                            embeds: [this.createGiveawayEmbed(giveaway, participants.length, winners, true)],
+                            components: [],
+                        }).catch(() => {});
+                    }
+                    if (winners.length > 0) {
+                        await channel.send(`Live giveaway ended! Congratulations ${winners.map((id) => `<@${id}>`).join(', ')}! You won **${giveaway.prize}**!`).catch(() => {});
+                    } else {
+                        await channel.send(`The live giveaway for **${giveaway.prize}** ended, but no one entered!`).catch(() => {});
                     }
                 }
             }
         } catch (err) {
-            console.error('[LIVE GIVEAWAY] Could not update Discord message for ended giveaway:', err.message);
+            console.error('[LIVE GIVEAWAY] Could not update/announce:', err.message);
         }
 
         this.giveaways.delete(resolvedId);
@@ -310,101 +450,45 @@ class LiveGiveawayManager {
     }
 
     createGiveawayEmbed(giveaway, participantCount = 0, winners = [], isEnded = false) {
+        const gift = this._emojis && this._emojis.gift;
         if (isEnded) {
-            const winnersText = winners.length > 0
-                ? winners.map(id => `<@${id}>`).join(', ')
-                : 'No one joined — no winners.';
-            return new EmbedBuilder()
-                .setColor(config.colors.success)
-                .setTitle('🎉 LIVE GIVEAWAY ENDED 🎉')
-                .setDescription(`**Prize**: ${giveaway.prize}`)
-                .addFields(
-                    { name: '🏆 Winner(s)', value: winnersText, inline: false },
-                    { name: '📊 Entries', value: `${participantCount}`, inline: true },
-                    { name: '🆔 ID', value: `\`${giveaway.giveawayId}\``, inline: true },
-                )
-                .setFooter({ text: 'Thanks for participating! • Powered by ProjectHub' })
-                .setTimestamp();
+            return buildLiveEndedEmbed({ giveaway, winners, participantCount, giftEmoji: gift });
         }
-        const embed = new EmbedBuilder()
-            .setColor(config.colors.primary)
-            .setTitle('🎉 LIVE GIVEAWAY 🎉')
-            .setDescription(`**Prize**: ${giveaway.prize}`)
-            .addFields(
-                { name: '🏆 Winners', value: `${giveaway.winnerCount}`, inline: true },
-                { name: '🆔 Giveaway ID', value: `\`${giveaway.giveawayId}\``, inline: true },
-                { name: '🔑 Pass Code', value: `\`${giveaway.passCode}\``, inline: true },
-                { name: '👥 Entries', value: `${participantCount}`, inline: true },
-            );
-        if (giveaway.description) {
-            embed.addFields({ name: '📋 Description', value: giveaway.description });
-        }
-        if (giveaway.endsAt) {
-            embed.addFields({ name: '⏱️ Ends', value: `<t:${Math.floor(new Date(giveaway.endsAt).getTime() / 1000)}:R>`, inline: true });
-        } else {
-            embed.addFields({ name: '⏱️ Ends', value: 'Permanent (until manually ended)', inline: true });
-        }
-        embed.addFields(
-            { name: '\u200B', value: '\u200B' },
-            { name: '📝 How to Enter', value: `Use \`${config.prefix}lgiveway join ${giveaway.passCode}\` or click a **Join** button!` }
-        );
-        embed.setFooter({ text: 'Good luck! • Powered by ProjectHub' }).setTimestamp();
-        return embed;
+        return buildLiveActiveEmbed({
+            giveaway,
+            participantCount,
+            entryEmoji: this._emojis && this._emojis.entry,
+            giftEmoji: gift,
+        });
     }
 
     createJoinButton(giveawayId) {
-        return new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-                .setCustomId(`lgive_${giveawayId}`)
-                .setLabel('Join Giveaway')
-                .setStyle(ButtonStyle.Success)
-                .setEmoji('🎉')
-        );
+        const button = new ButtonBuilder()
+            .setCustomId(`lgive_${giveawayId}`)
+            .setLabel('Join Giveaway')
+            .setStyle(ButtonStyle.Success);
+        const entry = this._emojis && this._emojis.entry;
+        if (entry && entry.id) button.setEmoji({ id: entry.id, name: entry.name, animated: entry.animated });
+        return new ActionRowBuilder().addComponents(button);
     }
 
     async checkExpiredGiveaways() {
-        if (!this.dbReady) return;
+        if (!this.dbReady) return false;
         const { rows } = await livePool.query(
             `SELECT * FROM live_giveaways WHERE is_active = true AND ends_at IS NOT NULL AND ends_at <= NOW()`
         ).catch(() => ({ rows: [] }));
+        let endedAny = false;
         for (const row of rows) {
-            const giveaway = this._rowToGiveaway(row, this.giveaways.get(row.giveaway_id)?.participants || new Set());
-            if (this.giveaways.has(row.giveaway_id)) {
-                const cached = this.giveaways.get(row.giveaway_id);
-                cached.participants.forEach(u => giveaway.participants.add(u));
-            }
-            try {
-                const participants = Array.from(giveaway.participants);
-                const winners = this.selectWinners(participants, giveaway.winnerCount);
-                await livePool.query(
-                    `UPDATE live_giveaways SET is_active = false, ended = true WHERE giveaway_id = $1`, [giveaway.giveawayId]
-                );
-                for (const w of winners) {
-                    await livePool.query(
-                        `INSERT INTO live_giveaway_winners (giveaway_id, user_id) VALUES ($1,$2)`, [giveaway.giveawayId, w]
-                    ).catch(() => {});
-                }
-                if (giveaway.messageId && giveaway.channelId && this.client) {
-                    const channel = await this.client.channels.fetch(giveaway.channelId).catch(() => null);
-                    if (channel) {
-                        const message = await channel.messages.fetch(giveaway.messageId).catch(() => null);
-                        if (message) {
-                            await message.edit({ embeds: [this.createGiveawayEmbed(giveaway, participants.length, winners, true)], components: [] });
-                        }
-                        if (winners.length > 0) {
-                            await channel.send(`🎉 **Live Giveaway Ended!** 🎉\nCongratulations ${winners.map(id => `<@${id}>`).join(', ')}! You won **${giveaway.prize}**!`).catch(() => {});
-                        } else {
-                            await channel.send(`🎉 **Live Giveaway Ended!** 🎉\nThe giveaway for **${giveaway.prize}** ended, but no one entered!`).catch(() => {});
-                        }
-                    }
-                }
-                this.giveaways.delete(giveaway.giveawayId);
+            const cached = this.giveaways.get(row.giveaway_id);
+            const giveaway = this._rowToGiveaway(row, new Set(cached ? cached.participants : []));
+            this.giveaways.set(giveaway.giveawayId, giveaway);
+            const result = await this._finalize(giveaway);
+            if (result.success) {
+                endedAny = true;
                 console.log(`[LIVE GIVEAWAY] Auto-ended expired giveaway ${giveaway.giveawayId}`);
-            } catch (err) {
-                console.error(`[LIVE GIVEAWAY] Failed to auto-end ${giveaway.giveawayId}:`, err.message);
             }
         }
-        return rows.length > 0;
+        return endedAny;
     }
 }
 

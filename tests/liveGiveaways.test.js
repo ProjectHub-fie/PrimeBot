@@ -14,7 +14,16 @@ livePool.query = async () => ({ rows: [] });
 const LiveGiveawayManager = require('../utils/liveGiveawayManager');
 
 function makeManager() {
-    return new LiveGiveawayManager(null);
+    const mgr = new LiveGiveawayManager(null);
+    // The animated application emojis are resolved at runtime; tests inject the
+    // resolved objects (never a Unicode/static substitute).
+    mgr._emojis = {
+        entry: { id: '111111111111111111', name: 'giveaway', animated: true, raw: '<a:giveaway:111111111111111111>' },
+        gift: { id: '222222222222222222', name: 'gift', animated: true, raw: '<a:gift:222222222222222222>' },
+        ok: true,
+        reasons: [],
+    };
+    return mgr;
 }
 
 test('generateGiveawayId / generatePassCode produce plausible unique values', () => {
@@ -56,8 +65,10 @@ test('createGiveawayEmbed renders an active embed with join instructions', () =>
     };
     const embed = mgr.createGiveawayEmbed(g, 0, [], false);
     const e = embed.toJSON ? embed.toJSON() : embed;
-    assert.ok(e.title.includes('LIVE GIVEAWAY'));
-    assert.equal(e.description, '**Prize**: Nitro');
+    assert.ok(e.title.includes('Nitro'));
+    assert.ok(e.title.startsWith('<a:gift:222222222222222222><a:gift:222222222222222222>'));
+    assert.ok(!e.title.includes('\n'), 'title must stay a single line');
+    assert.equal(e.description, '**Prize**: Nitro\n\ndesc');
     const flat = JSON.stringify(e);
     assert.ok(flat.includes('ABC123'));
     assert.ok(flat.includes('lg123'));
@@ -71,8 +82,9 @@ test('createGiveawayEmbed ended shows winners text', () => {
     };
     const embed = mgr.createGiveawayEmbed(g, 2, ['42'], true);
     const e = embed.toJSON ? embed.toJSON() : embed;
-    assert.ok(e.title.includes('ENDED'));
+    assert.ok(e.title.includes('Nitro'));
     assert.ok(JSON.stringify(e).includes('<@42>'));
+    assert.ok(JSON.stringify(e).includes('Ended'));
 });
 
 test('createJoinButton builds a single ActionRow with one Join button', () => {
@@ -86,6 +98,7 @@ test('createJoinButton builds a single ActionRow with one Join button', () => {
 
 test('createGiveaway in fallback (memory) mode stores the giveaway', async () => {
     const mgr = makeManager();
+    await mgr.waitForReady();
     mgr.dbReady = false; // force memory mode
     const res = await mgr.createGiveaway({ prize: 'Nitro', creatorId: 'u1', winnerCount: 2, duration: null });
     assert.ok(res.giveawayId && res.passCode);
@@ -95,6 +108,7 @@ test('createGiveaway in fallback (memory) mode stores the giveaway', async () =>
 
 test('joinGiveaway dedupes participants in memory mode', async () => {
     const mgr = makeManager();
+    await mgr.waitForReady();
     mgr.dbReady = false;
     const { giveawayId } = await mgr.createGiveaway({ prize: 'X', creatorId: 'u1', winnerCount: 1, duration: null });
     const r1 = await mgr.joinGiveaway(giveawayId, 'userA');
@@ -107,6 +121,7 @@ test('joinGiveaway dedupes participants in memory mode', async () => {
 
 test('endGiveaway rejects non-creators and ends for creators', async () => {
     const mgr = makeManager();
+    await mgr.waitForReady();
     mgr.dbReady = false;
     const { giveawayId } = await mgr.createGiveaway({ prize: 'X', creatorId: 'creator1', winnerCount: 1, duration: null });
     const blocked = await mgr.endGiveaway(giveawayId, 'someoneElse');

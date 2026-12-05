@@ -12,7 +12,8 @@
     "db:push": "npx drizzle-kit push",
     "version:generate": "node scripts/write-version.js",
     "vercel-build": "node scripts/write-version.js",
-    "lavalink:probe": "node scripts/lavalink-probe.js"
+    "lavalink:probe": "node scripts/lavalink-probe.js",
+    "giveaway:emoji": "node scripts/giveaway-emoji-check.js"
   },
   "dependencies": {
     "@discordjs/util": "^1.1.1",

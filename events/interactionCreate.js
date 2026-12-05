@@ -369,6 +369,7 @@ module.exports = {
                         if (result && result.success) {
                             const giveaway = await client.liveGiveawayManager.getGiveaway(giveawayId);
                             if (giveaway) {
+                                await client.liveGiveawayManager.ensureEmojis();
                                 const embed = client.liveGiveawayManager.createGiveawayEmbed(giveaway, giveaway.participants.size);
                                 const buttons = client.liveGiveawayManager.createJoinButton(giveaway.giveawayId);
                                 await interaction.editReply({ embeds: [embed], components: [buttons] });
