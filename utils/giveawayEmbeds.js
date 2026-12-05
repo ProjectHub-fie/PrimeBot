@@ -96,6 +96,7 @@ function buildEndedEmbed({
         .setDescription(baseDescription(prize, description))
         .addFields(
             { name: '🏆 Winner(s)', value: winnersText, inline: false },
+            { name: '📊 Entries', value: `${participantCount}`, inline: true },
             { name: '⏱️ Ended', value: relative(endedAt), inline: true },
             { name: '📊 Status', value: '🔴 Ended', inline: true },
         );
@@ -148,6 +149,7 @@ function buildLiveEndedEmbed({ giveaway, winners = [], participantCount = 0, gif
         .setDescription(baseDescription(giveaway.prize, giveaway.description))
         .addFields(
             { name: '🏆 Winner(s)', value: winnersText, inline: false },
+            { name: '📊 Entries', value: `${participantCount}`, inline: true },
             { name: '🆔 ID', value: `\`${giveaway.giveawayId}\``, inline: true },
             { name: '📊 Status', value: '🔴 Ended', inline: true },
         )

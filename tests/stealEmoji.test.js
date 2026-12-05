@@ -201,7 +201,24 @@ test('the prefix handler is wired with permission, cooldown and image resolution
     assert.ok(!/case "steal":/.test(messageCreate));
 });
 
-test('the giveaway embeds no longer render an Entries field', () => {
-    const src = fs.readFileSync('utils/giveawayEmbeds.js', 'utf8');
-    assert.ok(!/Entries/.test(src));
+test('ongoing giveaway embeds have no Entries field; ended embeds keep it', () => {
+    const {
+        buildActiveEmbed, buildEndedEmbed, buildLiveActiveEmbed, buildLiveEndedEmbed,
+    } = require('../utils/giveawayEmbeds');
+    const fields = (embed) => (embed.data.fields || []).map((f) => f.name).join('|');
+
+    const active = buildActiveEmbed({ prize: 'Nitro', hostId: '1', winnerCount: 1, endTime: Date.now() + 60_000, participantCount: 5 });
+    assert.ok(!fields(active).includes('Entries'));
+
+    const liveActive = buildLiveActiveEmbed({
+        giveaway: { prize: 'Nitro', creatorId: '1', winnerCount: 1, giveawayId: 'A1', passCode: 'B2', endsAt: Date.now() + 60_000 },
+        participantCount: 5,
+    });
+    assert.ok(!fields(liveActive).includes('Entries'));
+
+    const ended = buildEndedEmbed({ prize: 'Nitro', winners: ['1'], participantCount: 5 });
+    assert.ok(fields(ended).includes('Entries'));
+
+    const liveEnded = buildLiveEndedEmbed({ giveaway: { prize: 'Nitro', giveawayId: 'A1' }, winners: ['1'], participantCount: 5 });
+    assert.ok(fields(liveEnded).includes('Entries'));
 });
