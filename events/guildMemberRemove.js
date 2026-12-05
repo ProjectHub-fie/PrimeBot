@@ -14,6 +14,18 @@ module.exports = {
                     console.error('[INVITE] leave tracking failed:', err.message));
             }
 
+            // Integration Hub: member.left
+            if (client.integrationManager && client.integrationManager.emitEvent) {
+                client.integrationManager.emitEvent(member.guild.id, 'member.left', {
+                    userId: member.id,
+                    username: member.user.username,
+                    bot: member.user.bot,
+                    joinedTimestamp: member.joinedTimestamp || null,
+                }, {
+                    dedupeKey: `${member.guild.id}:member.left:${member.id}:${Math.floor(Date.now() / 10000)}`,
+                }).catch(() => {});
+            }
+
             logEvent(client, member.guild.id, {
                 type: 'memberLeave',
                 title: 'Member Left',

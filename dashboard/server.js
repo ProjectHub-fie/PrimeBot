@@ -157,7 +157,17 @@ let botSelf = null;
 // ── Middleware ──────────────────────────────────────────────────────────────
 
 app.use(cookieParser());
-app.use(express.json());
+// The raw bytes of an incoming Integration Hub webhook are needed to verify its
+// HMAC signature, so keep them for those routes only (a Buffer copy is cheap and
+// scoped, unlike retaining the body of every request).
+app.use(express.json({
+    limit: '1mb',
+    verify: (req, res, buf) => {
+        if (req.originalUrl && req.originalUrl.startsWith('/api/integrations/hooks/')) {
+            req.rawBody = buf.toString('utf8');
+        }
+    },
+}));
 app.use(express.urlencoded({ extended: true }));
 
 // Static frontend assets. Served BEFORE the session middleware on purpose: the
@@ -4205,6 +4215,11 @@ for (const code of HTTP_ERROR_CODES) {
     app.get(`/error/${code}`, (req, res) => renderHttpError(req, res, code));
     app.get(`/${code}`, (req, res) => renderHttpError(req, res, code));
 }
+
+// ── Integration Hub ─────────────────────────────────────────────────────────
+// Page + JSON API. Registered here (rather than inline above) to keep the
+// 4,000-line server.js readable; the module owns its own guards.
+require('./integrationRoutes').register(app);
 
 // ── 404 / error handlers ────────────────────────────────────────────────────
 

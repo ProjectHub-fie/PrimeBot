@@ -18,6 +18,7 @@ const { esc, guildIconHTML, svgIcon } = require('./layout');
 // are set).
 const TABS = [
   { key: 'prefix',         label: 'General',         icon: 'settings' },
+  { key: 'integrations',   label: 'Integrations',    icon: 'layers', upcoming: true },
   { key: 'welcome',        label: 'Welcome',         icon: 'hand' },
   { key: 'leveling',       label: 'Leveling',        icon: 'trendingUp' },
   { key: 'badges',         label: 'Badges',          icon: 'award',     beta: true },
