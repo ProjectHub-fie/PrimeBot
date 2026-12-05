@@ -15,6 +15,20 @@ module.exports = {
                     console.error('[INVITE] join tracking failed:', err.message));
             }
 
+            // Integration Hub: emit member.joined to this guild's outgoing
+            // webhooks. Fire-and-forget and deduped by the event claim table.
+            if (client.integrationManager && client.integrationManager.emitEvent) {
+                client.integrationManager.emitEvent(member.guild.id, 'member.joined', {
+                    userId: member.id,
+                    username: member.user.username,
+                    displayName: member.user.globalName || member.user.username,
+                    bot: member.user.bot,
+                    memberCount: member.guild.memberCount,
+                }, {
+                    dedupeKey: `${member.guild.id}:member.joined:${member.id}:${member.joinedTimestamp || ''}`,
+                }).catch(() => {});
+            }
+
             // Log the join event (no-op unless logging is enabled for this guild).
             logEvent(client, member.guild.id, {
                 type: 'memberJoin',

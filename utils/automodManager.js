@@ -1452,6 +1452,22 @@ class AutomodManager {
         const count = await this.addWarning(invoker.guild.id, member.id, {
             moderatorId: this._moderatorId(invoker), reason,
         });
+        // Integration Hub: moderation.warning. Fire-and-forget — a webhook
+        // failure must never affect moderation.
+        try {
+            if (this.client && this.client.integrationManager && this.client.integrationManager.emitEvent) {
+                const guildId = invoker.guild.id;
+                this.client.integrationManager.emitEvent(guildId, 'moderation.warning', {
+                    userId: member.id,
+                    username: member.user && member.user.username,
+                    moderatorId: this._moderatorId(invoker),
+                    reason: reason || null,
+                    warningCount: count,
+                }, {
+                    dedupeKey: `${guildId}:moderation.warning:${member.id}:${count}`,
+                }).catch(() => {});
+            }
+        } catch { /* never throw into moderation */ }
         const settings = this.getSettings(invoker.guild.id);
         let escalated = false;
         if (count >= settings.warnThreshold) {

@@ -397,6 +397,25 @@ class LiveGiveawayManager {
             console.error('[LIVE GIVEAWAY] Could not update/announce:', err.message);
         }
 
+        // Integration Hub: giveaway.ended. Live giveaways are cross-server, so
+        // attribute the event to the guild that owns the announcement channel
+        // (when the bot can resolve it).
+        try {
+            const channel = giveaway.channelId && this.client && this.client.channels && this.client.channels.cache
+                ? this.client.channels.cache.get(giveaway.channelId)
+                : null;
+            const guildId = channel && (channel.guildId || (channel.guild && channel.guild.id));
+            if (guildId && this.client.integrationManager && this.client.integrationManager.emitEvent) {
+                this.client.integrationManager.emitEvent(guildId, 'giveaway.ended', {
+                    giveawayId: resolvedId,
+                    prize: giveaway.prize,
+                    winnerCount: giveaway.winnerCount,
+                    winners,
+                    participantCount: participants.length,
+                }, { dedupeKey: `${guildId}:giveaway.ended:${resolvedId}` }).catch(() => {});
+            }
+        } catch { /* never throw into the giveaway flow */ }
+
         this.giveaways.delete(resolvedId);
         return { success: true, message: 'Giveaway ended', winners, participants, giveaway };
     }

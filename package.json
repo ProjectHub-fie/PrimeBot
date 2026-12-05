@@ -14,6 +14,7 @@
     "vercel-build": "node scripts/write-version.js",
     "lavalink:probe": "node scripts/lavalink-probe.js",
     "giveaway:emoji": "node scripts/giveaway-emoji-check.js"
+    "integrations:keygen": "node scripts/integration-keygen.js"
   },
   "dependencies": {
     "@discordjs/util": "^1.1.1",

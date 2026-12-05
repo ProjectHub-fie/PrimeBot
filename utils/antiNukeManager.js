@@ -1004,6 +1004,25 @@ class AntiNukeManager {
             }
         }
 
+        // Integration Hub: server.security_alert. Fire-and-forget.
+        try {
+            if (this.client && this.client.integrationManager && this.client.integrationManager.emitEvent) {
+                const guildId = guild.id;
+                this.client.integrationManager.emitEvent(guildId, 'server.security_alert', {
+                    action: action.key,
+                    label: action.label,
+                    severity: action.severity,
+                    executorId: executorId || null,
+                    executorName: executorName || null,
+                    reason: reason || null,
+                    dryRun: isDry,
+                    status: status || null,
+                }, {
+                    dedupeKey: `${guildId}:server.security_alert:${action.key}:${executorId || 'unknown'}:${Math.floor(Date.now() / 60000)}`,
+                }).catch(() => {});
+            }
+        } catch { /* never throw into alerting */ }
+
         // Owner DM.
         if (wantsOwnerDm) {
             try {
