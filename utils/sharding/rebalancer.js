@@ -47,6 +47,10 @@ const DEFAULTS = Object.freeze({
     renewFenceGraceMs: 60000,
     // Give up on a shard this many times, then park it for a cooldown.
     maxApplyAttempts: 3,
+    // How many dead-cluster shards one node reclaims in a single batch. The
+    // batch becomes ONE gateway reshard (discord.js paces the identifies), so
+    // absorbing a whole dead node takes seconds, not one move per cooldown.
+    failoverMaxMoves: 8,
     // Number of shards a cluster may serve. 0 = derive from the fleet size.
     maxPerNode: 0,
     // Capacity threshold for "a shard moved for capacity reasons".
@@ -91,13 +95,20 @@ class ShardRebalancer {
         const fenceEnv = process.env.SHARD_RENEW_FENCE_GRACE_MS;
         if (fenceEnv != null && String(fenceEnv).trim() !== '') {
             this.options.renewFenceGraceMs = Math.max(0, Number(fenceEnv) || 0);
+        } else if (options.renewFenceGraceMs == null) {
+            // Must stay below the lease so the old owner stops before a survivor
+            // can claim the lapsed lease.
+            this.options.renewFenceGraceMs = Math.max(
+                2 * this.config.heartbeatMs,
+                Math.min(60000, this.config.leaseMs - this.config.heartbeatMs),
+            );
         }
 
         this.health = new HealthTracker({
             confirmations: Number(process.env.SHARD_FAILURE_CONFIRMATIONS || process.env.SHARD_CONFIRMATIONS) || 2,
             recoveryStabilizeMs: Number(process.env.SHARD_RECOVERY_STABILIZE_MS) || 60000,
             staleFactor: Number(process.env.SHARD_STALE_FACTOR) || 3,
-            offlineFactor: Number(process.env.SHARD_OFFLINE_FACTOR) || 6,
+            offlineFactor: Number(process.env.SHARD_OFFLINE_FACTOR) || (config.fastFailover ? 3 : 6),
         });
 
         this.startedAt = this.now();
@@ -255,7 +266,16 @@ class ShardRebalancer {
             return { plan, moves: [], activeTransfers: [...activeTransfers.keys()], reason: plan.reason };
         }
 
-        // 4. Start at most one move per cooldown window.
+        // 4. A dead cluster's shards are reclaimed as ONE batch (a single
+        //    gateway reshard, paced by discord.js's identify throttler) instead
+        //    of one per cooldown window — absorbing a whole dead node must not
+        //    take minutes. Balance moves stay rolling (one per window).
+        const failover = await this._reclaimFailover(plan, transfers, health, now);
+        if (failover.length) {
+            return { plan, moves: failover, activeTransfers: [...activeTransfers.keys()], reason: 'failover' };
+        }
+
+        // 5. Otherwise start at most one balance move per cooldown window.
         const started = await this._initiateMove(plan, activeTransfers, health, now);
         return {
             plan,
@@ -263,6 +283,120 @@ class ShardRebalancer {
             activeTransfers: [...activeTransfers.keys()],
             reason: plan.reason,
         };
+    }
+
+    /**
+     * Reclaim every shard a confirmed-dead cluster owned, in one batch.
+     *
+     * Only the node the planner picks as the destination acts, and it claims
+     * all of its incoming shards before doing ONE `applier.apply(...)`, so a
+     * dead node with four shards costs one reconnect, not four.
+     *
+     * @returns {Promise<Array<object>>} the moves this node started
+     */
+    async _reclaimFailover(plan, transfers, health, now) {
+        if (!this.applier?.apply) return [];
+        const owned = new Set(this.applier.getState ? this.applier.getState().shardIds : []);
+        const cap = Math.max(1, Number(this.options.failoverMaxMoves) || 1);
+        const moves = (plan.allMoves || plan.moves || [])
+            .filter(m => (m.kind === 'failover' || m.kind === 'assign') && m.to === this.role)
+            .filter(m => !owned.has(m.shardId))
+            .filter(m => !(this._failedShards.get(m.shardId) > now))
+            .slice(0, cap);
+        if (!moves.length) return [];
+
+        const transferByShard = new Map((transfers || []).map(t => [t.shardId, t]));
+        const claimed = [];
+        const started = [];
+
+        for (const move of moves) {
+            const existing = transferByShard.get(move.shardId);
+            // The source is alive and still releasing: wait for it.
+            if (existing && existing.phase === TRANSFER_PHASES.PENDING_SOURCE_RELEASE) {
+                const src = move.from && health[move.from];
+                if (src && src.eligible) continue;
+            }
+            const epoch = existing && existing.epoch != null
+                ? existing.epoch
+                : Math.max(1, Number(move.epoch) + 1);
+
+            if (!existing) {
+                const lockKey = 'shard_rebalance';
+                const operationId = `move:${move.kind}:${move.from || 'none'}>${move.to}:${move.shardId}:${epoch}`;
+                const got = await this.coordinator.acquireLock(lockKey, { operationId, ttlMs: this.options.lockTtlMs });
+                if (!got) break;
+                try {
+                    await this.coordinator.beginTransfer({
+                        shardId: move.shardId,
+                        fromRole: move.from,
+                        toRole: move.to,
+                        epoch,
+                        reason: move.kind,
+                    });
+                    this._lastMoveAt = now;
+                    this._lastMoveByShard.set(move.shardId, now);
+                    this.logger.event('failover_started', {
+                        op: operationId, cluster: this.role, shard: move.shardId, epoch,
+                        from: move.from || '-', to: move.to,
+                    });
+                    await this._record(operationId, 'failover_started', {
+                        cluster: move.to, shardId: move.shardId, epoch,
+                        detail: { from: move.from, to: move.to, reason: move.kind },
+                    });
+                    started.push(move);
+                } finally {
+                    await this.coordinator.releaseLock(lockKey).catch(() => {});
+                }
+            }
+
+            const res = await this.coordinator.claimWithEpoch(move.shardId, epoch);
+            if (!res.ok) continue;
+            this.applier?.setEpoch?.(move.shardId, res.epoch);
+            claimed.push({ shardId: move.shardId, epoch: res.epoch });
+            await this.store.setTransferPhase(move.shardId, TRANSFER_PHASES.PENDING_TARGET_READY).catch(() => {});
+        }
+
+        if (!claimed.length) return started;
+
+        this._setBusy(true);
+        try {
+            const state = this.applier.getState ? this.applier.getState() : { shardIds: [] };
+            const next = [...new Set([...state.shardIds, ...claimed.map(c => c.shardId)])].sort((a, b) => a - b);
+            const applied = await this.applier.apply(next, {
+                reason: 'failover',
+                shardIds: claimed.map(c => c.shardId),
+            });
+            if (applied && applied.ok) {
+                for (const c of claimed) {
+                    this._applyAttempts.delete(c.shardId);
+                    await this.store.setTransferPhase(c.shardId, TRANSFER_PHASES.DONE).catch(() => {});
+                    await this.store.deleteTransfer(c.shardId).catch(() => {});
+                    this.logger.event('new_shard_owner_ready', {
+                        op: `transfer:${c.shardId}`, cluster: this.role, shard: c.shardId, epoch: c.epoch,
+                    });
+                    await this._record(`ready:${c.shardId}:${c.epoch}`, 'new_shard_owner_ready', {
+                        cluster: this.role, shardId: c.shardId, epoch: c.epoch,
+                    });
+                }
+            } else {
+                for (const c of claimed) {
+                    const attempts = (this._applyAttempts.get(c.shardId) || 0) + 1;
+                    this._applyAttempts.set(c.shardId, attempts);
+                    if (attempts >= this.options.maxApplyAttempts) {
+                        this._failedShards.set(c.shardId, now + this.options.shardCooldownMs);
+                        this._applyAttempts.delete(c.shardId);
+                    }
+                    await this.coordinator.releaseShards([c.shardId], { [c.shardId]: c.epoch }).catch(() => {});
+                    this.applier?.removeEpoch?.(c.shardId);
+                }
+            }
+        } finally {
+            this._setBusy(false);
+        }
+
+        return started.length
+            ? started
+            : claimed.map(c => ({ kind: 'failover', to: this.role, shardId: c.shardId, epoch: c.epoch }));
     }
 
     _classify(nodes, clusterStates, now) {

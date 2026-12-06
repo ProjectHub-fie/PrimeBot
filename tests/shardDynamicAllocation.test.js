@@ -823,3 +823,82 @@ test('self-fencing can be disabled explicitly', async () => {
     }
     assert.equal(applied.length, 0, 'renewFenceGraceMs=0 keeps the legacy behaviour');
 });
+
+// ── batched failover (a dead node's shards move as one reshard) ───────────
+
+test("a dead cluster's shards are reclaimed in one batch, not one per cooldown", async () => {
+    const now = { value: START };
+    const store = new MemoryShardStore({ now: () => now.value });
+    const config = resolveShardConfig(
+        { SHARD_COUNT: '4', SHARD_NODES: 'sn1,sn2', NODE_ROLE: 'sn1', SHARD_MODE: 'auto' },
+        { role: 'sn1' },
+    );
+    const claimOpts = { nodeName: 'n', staleAfterMs: config.staleAfterMs, epoch: 1 };
+    await store.claimWithEpoch(0, { ...claimOpts, role: 'sn1' });
+    await store.claimWithEpoch(1, { ...claimOpts, role: 'sn1' });
+    await store.claimWithEpoch(2, { ...claimOpts, role: 'sn2' });
+    await store.claimWithEpoch(3, { ...claimOpts, role: 'sn2' });
+    now.value = START + 200000; // sn2's leases have lapsed
+
+    const coordinator = new ShardCoordinator({ store, role: 'sn1', nodeName: 'NR0008', config });
+    const applied = [];
+    const applier = {
+        getEpochs: () => ({ 0: 1, 1: 1 }),
+        getState: () => ({ shardIds: [0, 1], ready: 2, total: 2, connected: true }),
+        apply: async (ids) => { applied.push([...ids]); return { ok: true, ready: ids.length, total: ids.length }; },
+        setEpoch: () => {},
+        removeEpoch: () => {},
+    };
+    const rb = new ShardRebalancer({ store, coordinator, config, role: 'sn1', applier, logger: SILENT, now: () => now.value });
+
+    const plan = planShards({
+        shardCount: 4,
+        nodes: [{ role: 'sn1', eligible: true, shardReady: 2, shardTotal: 2 }, { role: 'sn2', eligible: false }],
+        current: await store.listAssignments(),
+        options: { maxMovesPerRound: 1 },
+    });
+    assert.equal(plan.allMoves.filter(m => m.kind === 'failover').length, 2, 'two shards are orphaned');
+
+    const moves = await rb._reclaimFailover(plan, [], { sn2: { eligible: false } }, now.value);
+
+    assert.equal(moves.length, 2, 'both shards are reclaimed in this tick');
+    assert.equal(applied.length, 1, 'one gateway reshard for the whole batch');
+    assert.deepEqual(applied[0], [0, 1, 2, 3], 'the survivor now serves all four shards');
+    const rows = await store.listAssignments();
+    assert.deepEqual(rows.map(r => r.ownerRole), ['sn1', 'sn1', 'sn1', 'sn1']);
+});
+
+test('SHARD_FAST_FAILOVER shortens detection and an explicit value still wins', () => {
+    const normal = resolveShardConfig({ SHARD_COUNT: '3' }, { role: 'sn1' });
+    const fast = resolveShardConfig({ SHARD_COUNT: '3', SHARD_FAST_FAILOVER: 'true' }, { role: 'sn1' });
+    assert.equal(normal.fastFailover, false);
+    assert.equal(fast.fastFailover, true);
+    assert.equal(fast.heartbeatMs, 15000);
+    assert.equal(fast.leaseMs, 45000);
+
+    const explicit = resolveShardConfig(
+        { SHARD_COUNT: '3', SHARD_FAST_FAILOVER: 'true', SHARD_HEARTBEAT_INTERVAL_MS: '20000' },
+        { role: 'sn1' },
+    );
+    assert.equal(explicit.heartbeatMs, 20000, 'an explicit env value overrides the profile');
+});
+
+test('the self-fence grace is derived below the lease in both profiles', () => {
+    const make = (env) => {
+        const config = resolveShardConfig(env, { role: 'sn1' });
+        return new ShardRebalancer({
+            store: new MemoryShardStore({ now: () => START }),
+            coordinator: {},
+            config,
+            role: 'sn1',
+            logger: SILENT,
+            now: () => START,
+        });
+    };
+    const normal = make({ SHARD_COUNT: '3' });
+    const fast = make({ SHARD_COUNT: '3', SHARD_FAST_FAILOVER: 'true' });
+    assert.equal(normal.options.renewFenceGraceMs, 60000);
+    assert.ok(normal.options.renewFenceGraceMs < normal.config.leaseMs);
+    assert.equal(fast.options.renewFenceGraceMs, 30000);
+    assert.ok(fast.options.renewFenceGraceMs < fast.config.leaseMs);
+});

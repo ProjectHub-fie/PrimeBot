@@ -2600,10 +2600,29 @@ rejoins gradually. Nothing changes unless `SHARD_COUNT` is set.
   (`nodeFailover.startShardHeartbeatLoop({ onTick })`, 30s). There is no second
   timer. A bounded 3s follow-up (`SHARD_HANDOFF_TICK_MS`) is armed ONLY while a
   transfer is in flight and disarms itself, so a steady fleet never runs it.
-- **Rolling reassignment.** At most `SHARD_REBALANCE_MAX_MOVES` (1) shard per
-  round, a per-cluster cooldown (`SHARD_REBALANCE_COOLDOWN_MS`, 60s) and a
-  per-shard cooldown (`SHARD_SHARD_COOLDOWN_MS`, 300s). A capacity-limited fleet
-  reports `capacity_limit_reached` ONCE per episode instead of looping.
+- **Rolling reassignment (balance only).** At most `SHARD_REBALANCE_MAX_MOVES`
+  (1) balance move per round, a per-cluster cooldown
+  (`SHARD_REBALANCE_COOLDOWN_MS`, 60s) and a per-shard cooldown
+  (`SHARD_SHARD_COOLDOWN_MS`, 300s). A capacity-limited fleet reports
+  `capacity_limit_reached` ONCE per episode instead of looping.
+- **Failover is batched, not rolling.** `_reclaimFailover` collects every shard
+  a confirmed-dead cluster owned that the planner gives THIS node (up to
+  `SHARD_FAILOVER_MAX_MOVES`, default 8), claims them all, and does ONE
+  `applier.apply()` — one gateway reshard, with discord.js pacing the
+  identifies. Failover therefore does not wait one cooldown per shard. Balance
+  moves keep the rolling cooldown so a flapping host cannot ping-pong shards.
+- **Shard-count sizing is the only way to spread a dead node's SERVERS.** A
+  guild belongs to exactly one shard (`(guild_id >> 22) % SHARD_COUNT`), so a
+  dead node's shard(s) move as a unit. With `SHARD_COUNT == node count` each
+  node owns one shard and a failure lands entirely on a single survivor. Set
+  `SHARD_COUNT >= nodes * 2` (ideally `nodes * 4`) and the dead node's shards
+  are distributed across the survivors. `resolveShardConfig` warns at boot when
+  the count is too low.
+- **Fast-failover profile.** `SHARD_FAST_FAILOVER=true` → 15s heartbeat, 45s
+  lease, 3× offline factor (≈60s to confirm, ≈2 min to serving instead of ≈4).
+  Explicit `SHARD_HEARTBEAT_INTERVAL_MS` / `SHARD_LEASE_MS` /
+  `SHARD_OFFLINE_FACTOR` still win. It costs ~2× the heartbeat writes (Neon
+  wake-ups), which is why it is opt-in.
 - **Cheap tick.** ~5 small queries per 30s per node; no per-message work, no
   polling of Discord.
 

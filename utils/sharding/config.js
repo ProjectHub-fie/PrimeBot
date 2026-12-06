@@ -60,8 +60,11 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
     const strategy = String(env.SHARD_STRATEGY || DEFAULTS.strategy).trim().toLowerCase();
     const rawMode = String(env.SHARD_MODE || DEFAULTS.mode).trim().toLowerCase();
     const mode = MODES.includes(rawMode) ? rawMode : DEFAULTS.mode;
-    const leaseMs = toInt(env.SHARD_LEASE_MS, DEFAULTS.leaseMs);
-    const heartbeatMs = toInt(env.SHARD_HEARTBEAT_INTERVAL_MS, DEFAULTS.heartbeatMs);
+    // Fast-failover profile: shorter heartbeat + lease + offline window. It
+    // costs more heartbeat writes (Neon wake-ups), so it is opt-in.
+    const fastFailover = String(env.SHARD_FAST_FAILOVER || '').trim().toLowerCase() === 'true';
+    const leaseMs = toInt(env.SHARD_LEASE_MS, fastFailover ? 45000 : DEFAULTS.leaseMs);
+    const heartbeatMs = toInt(env.SHARD_HEARTBEAT_INTERVAL_MS, fastFailover ? 15000 : DEFAULTS.heartbeatMs);
     const explicitMax = toInt(env.SHARD_MAX_PER_NODE, DEFAULTS.maxPerNode);
     const liveNodes = Math.max(1, nodes.length);
     const maxPerNode = explicitMax > 0 ? explicitMax : Math.max(1, Math.ceil(shardCount / liveNodes) + 1);
@@ -70,6 +73,17 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
     // plan and compute a DIFFERENT split than its peers, which makes two nodes
     // fight over the same shard. That only happens with more than three hosts,
     // so say so instead of guessing.
+    // A failure can only be spread across survivors if a node owns more than
+    // one shard. Say so once, at boot, instead of letting an operator assume a
+    // dead node's servers will be split.
+    if (env === process.env && shardCount > 0 && nodes.length > 0 && shardCount < nodes.length * 2) {
+        console.warn(
+            `[SHARD] SHARD_COUNT=${shardCount} across ${nodes.length} clusters: a failed cluster's shard(s) cannot be spread across the survivors `
+            + `(each shard moves as a whole). Set SHARD_COUNT to at least ${nodes.length * 2} — ideally ${nodes.length * 4} — `
+            + 'so a dead node\'s servers are distributed across the remaining clusters.',
+        );
+    }
+
     if (role && !explicitNodes && !parseNodeList(env.SHARD_NODES).includes(String(role).toLowerCase())) {
         console.warn(`[SHARD] NODE_ROLE=${role} is not in the default node list (sn1,sn2,sn3) — set SHARD_NODES on EVERY host (e.g. SHARD_NODES=sn1,sn2,sn3,${String(role).toLowerCase()}) so all hosts agree on the same plan.`);
     }
@@ -80,6 +94,7 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
         nodes: role && !explicitNodes && !nodes.includes(role) ? [...nodes, role] : nodes,
         strategy,
         mode,
+        fastFailover,
         // Static assignment is derived from the env on every host, so no shared
         // table has to be reachable for a node to serve.
         isStatic: mode === 'static',
