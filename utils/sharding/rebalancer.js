@@ -40,6 +40,11 @@ const DEFAULTS = Object.freeze({
     // its shards for this long before its work is considered at risk.
     connectingGraceMs: 60000,
     lockTtlMs: 45000,
+    // If a node cannot reach the store to renew its leases for this long it can
+    // no longer PROVE it still owns them. It stops serving (self-fence) rather
+    // than risk a second owner: a survivor may claim once the lease (90s)
+    // lapses, so this must stay below the lease. 0 disables self-fencing.
+    renewFenceGraceMs: 60000,
     // Give up on a shard this many times, then park it for a cooldown.
     maxApplyAttempts: 3,
     // Number of shards a cluster may serve. 0 = derive from the fleet size.
@@ -83,6 +88,10 @@ class ShardRebalancer {
         this.logger = logger;
         this.now = now;
         this.options = { ...DEFAULTS, ...options };
+        const fenceEnv = process.env.SHARD_RENEW_FENCE_GRACE_MS;
+        if (fenceEnv != null && String(fenceEnv).trim() !== '') {
+            this.options.renewFenceGraceMs = Math.max(0, Number(fenceEnv) || 0);
+        }
 
         this.health = new HealthTracker({
             confirmations: Number(process.env.SHARD_FAILURE_CONFIRMATIONS || process.env.SHARD_CONFIRMATIONS) || 2,
@@ -96,6 +105,7 @@ class ShardRebalancer {
         this._lastMoveAt = 0;
         this._lastMoveByShard = new Map();
         this._lastCapacityLog = 0;
+        this._renewFailingSince = null;
         this._capacityExhausted = false;
         this._reportedState = 'CONNECTING';
         this._busy = false;
@@ -605,9 +615,13 @@ class ShardRebalancer {
     async _renewFenced(now) {
         const epochs = this.applier?.getEpochs ? this.applier.getEpochs() : {};
         const owned = Object.keys(epochs).map(Number).filter(Number.isInteger);
-        if (!owned.length) return [];
+        if (!owned.length) {
+            this._renewFailingSince = null;
+            return [];
+        }
         try {
             const res = await this.store.renewWithEpoch(owned, { role: this.role, epochs });
+            this._renewFailingSince = null;
             if (res.lost && res.lost.length) {
                 for (const shardId of res.lost) {
                     this.logger.warn('ownership_lease_expired', {
@@ -620,7 +634,23 @@ class ShardRebalancer {
             }
             return res.lost || [];
         } catch (err) {
-            this.logger.warn('renew_failed', { cluster: this.role, error: err.message });
+            if (this._renewFailingSince == null) this._renewFailingSince = now;
+            const failingForMs = now - this._renewFailingSince;
+            this.logger.warn('renew_failed', { cluster: this.role, error: err.message, failingForMs });
+            // A transient blip is tolerated. A sustained inability to reach the
+            // store means ownership can no longer be proven: stop serving so a
+            // survivor that claims the lapsed lease can never overlap with us.
+            if (this.options.renewFenceGraceMs > 0 && failingForMs >= this.options.renewFenceGraceMs) {
+                this.logger.warn('ownership_unverifiable_self_fence', {
+                    cluster: this.role, shards: owned.join(','), failingForMs,
+                });
+                await this._record(`self-fence:${now}`, 'ownership_unverifiable_self_fence', {
+                    cluster: this.role, detail: { shards: owned, failingForMs },
+                });
+                // Do not re-fence on every tick while still partitioned.
+                this._renewFailingSince = now;
+                return [...owned];
+            }
             return [];
         }
     }

@@ -2587,6 +2587,12 @@ rejoins gradually. Nothing changes unless `SHARD_COUNT` is set.
 - **Idempotency.** `claimWithEpoch` refuses a live owner; `recordOperation` is
   `ON CONFLICT DO NOTHING`; `reshardClient` no-ops when the gateway already
   serves the requested set; a retried tick returns the previous result.
+- **Self-fencing (one-sided partition).** A node that cannot reach the store to
+  renew its leases for `SHARD_RENEW_FENCE_GRACE_MS` (60s, below the 90s lease)
+  can no longer PROVE ownership, so it drops its shards
+  (`ownership_unverifiable_self_fence`) instead of risking a second owner. A
+  survivor may claim the lapsed lease, so the grace must stay below the lease.
+  A single failed renew is tolerated; `0` disables self-fencing.
 
 ### Scheduling (CPU / Neon)
 

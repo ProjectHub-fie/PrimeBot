@@ -742,3 +742,84 @@ test('getNodeStats surfaces the six-state clusters, shard map and in-flight fail
         delete require.cache[require.resolve('../dashboard/db')];
     }
 });
+
+// ── self-fencing when ownership cannot be proven ──────────────────────────
+
+function renewFailingStore() {
+    return {
+        listNodes: async () => [{ role: 'sn1', ageMs: 0, shardIds: [0], shardReady: 1, shardTotal: 1 }],
+        listAssignments: async () => [{ shardId: 0, ownerRole: 'sn1', epoch: 1, ageMs: 1000 }],
+        listTransfers: async () => [],
+        listClusterStates: async () => [],
+        upsertClusterState: async () => {},
+        renewWithEpoch: async () => { throw new Error('connect ECONNREFUSED'); },
+        recordOperation: async () => {},
+    };
+}
+
+function fenceApplier(applied) {
+    return {
+        getEpochs: () => ({ 0: 1 }),
+        getState: () => {
+            const ids = applied.length ? applied[applied.length - 1] : [0];
+            return { shardIds: ids, ready: ids.length, total: ids.length, connected: ids.length > 0 };
+        },
+        apply: async (ids) => { applied.push([...ids]); return { ok: true, ready: ids.length, total: ids.length }; },
+        setEpoch: () => {},
+        removeEpoch: () => {},
+    };
+}
+
+function fenceRebalancer({ store, applied, now, options }) {
+    return new ShardRebalancer({
+        store,
+        coordinator: {
+            acquireLock: async () => true,
+            releaseLock: async () => true,
+            beginTransfer: async () => {},
+            setTransferPhase: async () => {},
+            deleteTransfer: async () => {},
+            recordOperation: async () => {},
+            claimWithEpoch: async () => ({ ok: false }),
+            releaseShards: async () => [],
+        },
+        config: resolveShardConfig(
+            { SHARD_COUNT: '3', SHARD_NODES: 'sn1,sn2,sn3', NODE_ROLE: 'sn1', SHARD_MODE: 'auto' },
+            { role: 'sn1' },
+        ),
+        role: 'sn1',
+        applier: fenceApplier(applied),
+        logger: SILENT,
+        now: () => now.value,
+        options,
+    });
+}
+
+test('a sustained inability to renew leases self-fences the node (no split brain)', async () => {
+    const applied = [];
+    const now = { value: START };
+    const rb = fenceRebalancer({ store: renewFailingStore(), applied, now, options: { renewFenceGraceMs: 60000 } });
+
+    await rb.tick();                 // first failure: start the clock
+    assert.equal(applied.length, 0, 'one failed renew must not drop the shard');
+
+    now.value = START + 30000;
+    await rb.tick();                 // 30s: still inside the grace
+    assert.equal(applied.length, 0, 'a transient blip must be tolerated');
+
+    now.value = START + 60000;
+    await rb.tick();                 // 60s: ownership can no longer be proven
+    assert.deepEqual(applied[0], [], 'the node must stop serving before the lease lapses');
+});
+
+test('self-fencing can be disabled explicitly', async () => {
+    const applied = [];
+    const now = { value: START };
+    const rb = fenceRebalancer({ store: renewFailingStore(), applied, now, options: { renewFenceGraceMs: 0 } });
+
+    for (let i = 0; i < 5; i++) {
+        await rb.tick();
+        now.value += 60000;
+    }
+    assert.equal(applied.length, 0, 'renewFenceGraceMs=0 keeps the legacy behaviour');
+});
