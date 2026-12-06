@@ -2544,3 +2544,118 @@ A per-server `/guild/:guildId/integrations` page (sidebar **Integrations**, top-
 - **Permissions:** `integration_permissions(guild_id, permission, enabled)` with keys `read|execute|manage|webhooks|logs|shell`; enforced by `requireIntegrationPermission()` on every API route (not just hidden in the UI). Owner-only shell template/kill-switch routes use `botRoles.isConfigOwner`.
 - **Guild isolation:** every repo function takes `guildId` and binds it in SQL; credential reads JOIN `integrations` on `guild_id`; guild ids come only from the authenticated route. Tested in `tests/integrationRepo.test.js`.
 - **Tests:** `tests/integrationRepo.test.js` (11), `tests/integrationSecurity.test.js` (40), `tests/integrationHttp.test.js` (37). The security suite stubs only the repo module (no Postgres) and injects the transport/DNS seams so the real guards run without network. **Gotcha:** a new API route must be added to the `ROUTES` list in `integrationHttp.test.js` or its 401 guard is untested.
+
+## Dynamic shard allocation (SHARD_MODE=auto — the default)
+
+The static split (`SHARD_MODE=static`, each host derives its own share from
+`SHARD_COUNT` + `SHARD_NODES` + `NODE_ROLE`) is now the **rollback mode**. The
+default is a capacity-aware dynamic allocator: all healthy clusters participate,
+a failed cluster's shards are reassigned automatically, and a recovered cluster
+rejoins gradually. Nothing changes unless `SHARD_COUNT` is set.
+
+### Module map (`utils/sharding/`)
+
+| file | responsibility |
+|---|---|
+| `config.js` | env → config. `mode` = `auto` \| `dynamic` \| `static` (default `auto`), `maxPerNodeExplicit`, `staleAfterMs`. |
+| `capacity.js` | pure weighted load score (CPU 0.35, RAM 0.2, guilds 0.25, shard pressure 0.1, penalty 0.1) → `capacityOf()` → `[min,max]` shard band per cluster. |
+| `health.js` | pure `classifyNode()` + stateful `HealthTracker`: `ONLINE / DEGRADED / STALE→DEGRADED / RECOVERING / CONNECTING / REBALANCING / OFFLINE`, miss counters, `confirmations` (default 2), `recoveryStabilizeMs` (60s). |
+| `planner.js` | pure `planShards({shardCount,nodes,current,options})`: `counts` (per-cluster target), `moves`, `allMoves`, `unassigned`, `capacityExhausted`, `balanced`, hysteresis threshold. Pass 1 keeps existing owners, pass 2 places unassigned shards, pass 3 corrects over-cap clusters. |
+| `store.js` | `MemoryShardStore` + `PostgresShardStore` (SEASON pool): `bot_shard_assignment` (epoch-fenced claims), `bot_cluster_state`, `bot_shard_transfer`, `bot_shard_lock`, `bot_shard_operation`. |
+| `coordinator.js` | per-node wrapper over the store: `claim`, `claimWithEpoch`, `renewWithEpoch`, `releaseShards`, transfer + lock + operation helpers. |
+| `rebalancer.js` | `ShardRebalancer`: the monitor tick — classify → publish → renew (fenced) → drive transfers → plan → start ≤1 move per cooldown. |
+| `runtime.js` | `createShardRuntime`: claim/applier/hooks/tick/release + `telemetry()` for the heartbeat. |
+| `status.js` | `describeFleet()` — the ONE aggregation shared by `$stats` and the dashboard. Six-state vocabulary + `distribution[]` (per-shard owner). |
+| `log.js` | `formatShardLog()` — `[SHARD:event] op= cluster= shard= epoch=` lines with credential redaction. |
+
+### Ownership safety (the non-negotiables)
+
+- **Epoch fencing.** Every claim stores a monotonically increasing `epoch`
+  (bumped only when the owner CHANGES). `renewWithEpoch` is
+  `UPDATE … WHERE owner_role=$role AND epoch=$epoch`; a stale owner gets the
+  shard in `lost[]` and `_dropLostShards` removes it from the live gateway. A
+  stale owner therefore cannot keep processing.
+- **Lease + confirmation.** A shard is claimable only once its lease
+  (`SHARD_LEASE_MS`, 90s) has lapsed. A cluster is only treated as failed after
+  `SHARD_FAILURE_CONFIRMATIONS` (2) consecutive samples older than
+  `offlineAfter = max(interval*6, lease+interval)` (~180s). One late heartbeat
+  is `DEGRADED` but still `eligible` — no reassignment.
+- **Two-phase handoff.** `bot_shard_transfer` moves
+  `PENDING_SOURCE_RELEASE → PENDING_TARGET_READY → DONE`. The source
+  disconnects its shard, THEN releases the row; the target claims only after the
+  row is free. The target never claims while the source's lease is live.
+- **Idempotency.** `claimWithEpoch` refuses a live owner; `recordOperation` is
+  `ON CONFLICT DO NOTHING`; `reshardClient` no-ops when the gateway already
+  serves the requested set; a retried tick returns the previous result.
+
+### Scheduling (CPU / Neon)
+
+- **One scheduler.** The monitor tick rides the existing failover heartbeat
+  (`nodeFailover.startShardHeartbeatLoop({ onTick })`, 30s). There is no second
+  timer. A bounded 3s follow-up (`SHARD_HANDOFF_TICK_MS`) is armed ONLY while a
+  transfer is in flight and disarms itself, so a steady fleet never runs it.
+- **Rolling reassignment.** At most `SHARD_REBALANCE_MAX_MOVES` (1) shard per
+  round, a per-cluster cooldown (`SHARD_REBALANCE_COOLDOWN_MS`, 60s) and a
+  per-shard cooldown (`SHARD_SHARD_COOLDOWN_MS`, 300s). A capacity-limited fleet
+  reports `capacity_limit_reached` ONCE per episode instead of looping.
+- **Cheap tick.** ~5 small queries per 30s per node; no per-message work, no
+  polling of Discord.
+
+### Gateway adapter (`index.js`)
+
+`shardRuntime.setHooks({ getClientState, applyShards })` is the only gateway
+touch point:
+
+- `applyShards(ids)` replaces `client.ws` with a new `WebSocketManager`, sets
+  `client.options.shards`, prunes guilds/channels (and destroys music players)
+  this process no longer serves, connects, and waits for READY
+  (`SHARD_READY_TIMEOUT_MS`, 45s) before reporting success.
+- `applyShards([])` destroys the socket and enters standby (process alive,
+  heartbeating, zero shards).
+- A never-logged-in standby goes through `connectBot()` instead (it needs the
+  full claim + `client.login()` path).
+- Guilds are NEVER assigned by the bot: Discord routes
+  `(guild_id >> 22) % shardCount`, and `guildShardId()` mirrors that for cache
+  pruning.
+
+### Dashboard / `$stats`
+
+- `GET /api/stats/clusters` (public, sanitized — no pids/hostnames) returns
+  `{ mode, shardCount, totals, healthy, clusters[], distribution[], failover }`.
+- `/stats` renders a **Clusters** card row (state chip, shards, servers, CPU,
+  memory, gateway, heartbeat, failover/recovery line) and a **Shard ownership**
+  map (one cell per shard, colored by owner, epoch in the tooltip, dashed red
+  when unassigned). The 30-day uptime graph is unchanged.
+- `$stats` shows the same `describeFleet()` data (state only when not ONLINE,
+  plus `· failover`), so the two surfaces cannot disagree.
+- `getNodeStats()` now also reads `bot_cluster_state`, `bot_shard_transfer` and
+  `bot_shard_operation` (last 20) and returns `distribution` / `failover` /
+  `operations` / `mode`.
+
+### Failure/recovery semantics
+
+| state | meaning |
+|---|---|
+| `ONLINE` | fresh heartbeat, gateway ready, all owned shards ready |
+| `CONNECTING` | reconnecting; keeps its shards for `SHARD_CONNECTING_GRACE_MS` (60s) |
+| `REBALANCING` | a handoff is in flight for this cluster (source or target) |
+| `DEGRADED` | stale heartbeat or not all shards ready — still eligible, no moves |
+| `RECOVERING` | came back; takes no work for `SHARD_RECOVERY_STABILIZE_MS` (60s) |
+| `OFFLINE` | confirmed offline (2 consecutive misses past the threshold) |
+
+### Rollback
+
+Set `SHARD_MODE=static` on **every** host and restart. That restores the exact
+pre-dynamic behaviour (local deterministic split, no shard table, no failover).
+The new tables are additive and unused in static mode; nothing needs to be
+dropped. `SHARD_COUNT` unset still disables sharding entirely.
+
+### Tests
+
+`tests/shardDynamicAllocation.test.js` (29) simulates the real allocator with a
+fake gateway: scenarios A–I (normal, each single failure, recovery, double
+failure + capacity exhaustion, delayed heartbeat / reconnect / DB delay, fencing
+conflict, flapping), capacity-aware planning, hysteresis, lock TTL, operation
+dedupe, transfer phases, log redaction, `describeFleet` six-state mapping,
+`getNodeStats` distribution, runtime claim/hooks, and static wiring.
+`tests/shardStaticMode.test.js` now opts into `SHARD_MODE=static` explicitly.

@@ -16,15 +16,17 @@ const DEFAULTS = Object.freeze({
     coordinatorToken: null,
     coordinatorTimeoutMs: 4000,
     maxPerNode: 0,
+    // 'auto'    = the capacity-aware dynamic allocator (default): all clusters
+    //             participate, failures are absorbed automatically, recovered
+    //             clusters rejoin gradually.
     // 'static'  = each host serves the shards its NODE_ROLE owns, computed
     //             locally from SHARD_COUNT + SHARD_NODES. No database, no
-    //             claim, no negotiation — nothing can leave a node standing by.
-    // 'dynamic' = the claim-based coordinator (bot_shard_assignment) can move
-    //             shards between nodes at runtime.
-    mode: 'static',
+    //             claim, no negotiation — the ROLLBACK switch.
+    // 'dynamic' = the legacy claim-based coordinator (bot_shard_assignment).
+    mode: 'auto',
 });
 
-const MODES = ['static', 'dynamic'];
+const MODES = ['auto', 'dynamic', 'static'];
 
 function toInt(value, fallback) {
     const n = Number.parseInt(value, 10);
@@ -78,10 +80,10 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
         nodes: role && !explicitNodes && !nodes.includes(role) ? [...nodes, role] : nodes,
         strategy,
         mode,
-        // Static assignment is the default: the plan is derived from the env on
-        // every host, so no shared table has to be reachable for a node to
-        // serve (a coordinator outage used to leave the whole fleet standing by).
+        // Static assignment is derived from the env on every host, so no shared
+        // table has to be reachable for a node to serve.
         isStatic: mode === 'static',
+        isAuto: mode === 'auto',
         leaseMs,
         heartbeatMs,
         // A shard is claimable once its owner has not renewed for this long.
@@ -89,6 +91,10 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
         // never moves shards, fast enough that a dead node is covered quickly.
         staleAfterMs: Math.max(leaseMs, heartbeatMs * 3),
         maxPerNode,
+        // `auto` derives capacity per eligible cluster; an explicit
+        // SHARD_MAX_PER_NODE still caps every cluster (capacity exhaustion is
+        // reported instead of overloaded).
+        maxPerNodeExplicit: explicitMax > 0 ? explicitMax : 0,
         coordinatorUrl: env.SHARD_COORDINATOR_URL ? String(env.SHARD_COORDINATOR_URL).trim() : null,
         coordinatorToken: env.SHARD_COORDINATOR_TOKEN ? String(env.SHARD_COORDINATOR_TOKEN).trim() : null,
         coordinatorTimeoutMs: toInt(env.SHARD_COORDINATOR_TIMEOUT_MS, DEFAULTS.coordinatorTimeoutMs),
