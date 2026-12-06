@@ -22,6 +22,10 @@ module.exports = {
             if (!global.botActive) return;
             if (!message.content) return;
 
+            // Cheap pre-filter before the per-guild prefix lookup: this listener
+            // runs for every message, and both command names contain "steal".
+            if (!message.content.toLowerCase().includes('steal')) return;
+
             const client = message.client;
             const prefix = client.serverSettingsManager?.getGuildPrefix?.(message.guild.id) || config.prefix;
             if (!message.content.startsWith(prefix)) return;
