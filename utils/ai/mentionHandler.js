@@ -7,6 +7,7 @@
  */
 
 const { sanitizeUserText } = require('./promptSafety');
+const { isMassPing } = require('./massPing');
 const { answerText, helpEmbed } = require('./aiEmbeds');
 const { aiError } = require('./aiCommands');
 
@@ -32,6 +33,8 @@ async function handleAiMention(client, message, { prefix = '$', auto = false } =
     if (!message.guild || !client.user) return false;
     if (message.author?.bot || message.webhookId) return false;   // never answer bots/webhooks
     if (message.system) return false;
+    // Never answer a message that pings @everyone / @here.
+    if (isMassPing(message)) return false;
 
     const manager = client.aiManager;
     if (!manager) return false;

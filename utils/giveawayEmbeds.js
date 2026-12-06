@@ -58,7 +58,6 @@ function buildActiveEmbed({
         .addFields(
             { name: '👑 Host', value: hostId ? `<@${hostId}>` : 'Unknown', inline: true },
             { name: '🏆 Winners', value: `${winnerCount}`, inline: true },
-            { name: '👥 Entries', value: `${participantCount}`, inline: true },
             { name: '⏱️ Ends', value: relative(endTime), inline: true },
             { name: '📊 Status', value: '🟢 Active', inline: true },
         );
@@ -118,7 +117,6 @@ function buildLiveActiveEmbed({ giveaway, participantCount = 0, entryEmoji = nul
         .addFields(
             { name: '👑 Host', value: `<@${giveaway.creatorId}>`, inline: true },
             { name: '🏆 Winners', value: `${giveaway.winnerCount}`, inline: true },
-            { name: '👥 Entries', value: `${participantCount}`, inline: true },
             { name: '🆔 Giveaway ID', value: `\`${giveaway.giveawayId}\``, inline: true },
             { name: '🔑 Pass Code', value: `\`${giveaway.passCode}\``, inline: true },
             { name: '📊 Status', value: '🟢 Active', inline: true },
