@@ -902,3 +902,48 @@ test('the self-fence grace is derived below the lease in both profiles', () => {
     assert.equal(fast.options.renewFenceGraceMs, 30000);
     assert.ok(fast.options.renewFenceGraceMs < fast.config.leaseMs);
 });
+
+// ── static mode / no assignment rows: the heartbeat is the truth ──────────
+
+test('the fleet size and shard map work with no assignment rows (static mode)', () => {
+    const fleet = describeFleet({
+        nodes: [
+            { role: 'sn1', ageMs: 1000, shardIds: [0, 1, 2, 3], shardReady: 4, shardTotal: 4 },
+            { role: 'sn2', ageMs: 1000, shardIds: [4, 5, 6, 7], shardReady: 4, shardTotal: 4 },
+            { role: 'sn3', ageMs: 1000, shardIds: [8, 9, 10, 11], shardReady: 4, shardTotal: 4 },
+        ],
+        assignments: [],
+        clusterStates: [],
+        transfers: [],
+        shardCount: 0,
+        staleAfterMs: 90000,
+    });
+    assert.equal(fleet.totals.shards, 12, 'the fleet size comes from the reported shard ids');
+    assert.equal(fleet.distribution.length, 12);
+    assert.equal(fleet.distribution[0].ownerRole, 'sn1');
+    assert.equal(fleet.distribution[7].ownerRole, 'sn2');
+    assert.equal(fleet.distribution[11].ownerRole, 'sn3');
+    assert.equal(fleet.totals.shardsAssigned, 12);
+    assert.equal(fleet.distribution.some(d => d.unassigned), false);
+    assert.equal(fleet.duplicates.length, 0);
+});
+
+test('a stale assignment row the live owner contradicts is ignored', () => {
+    const fleet = describeFleet({
+        nodes: [
+            { role: 'sn1', ageMs: 1000, shardIds: [0, 1], shardReady: 2, shardTotal: 2 },
+            { role: 'sn2', ageMs: 1000, shardIds: [6, 7], shardReady: 2, shardTotal: 2 },
+            { role: 'sn3', ageMs: 1000, shardIds: [2, 3], shardReady: 2, shardTotal: 2 },
+        ],
+        // Left over from a previous auto run; sn2 no longer reports shard 2.
+        assignments: [{ shardId: 2, ownerRole: 'sn2', ageMs: 500000, epoch: 3 }],
+        clusterStates: [],
+        transfers: [],
+        shardCount: 8,
+        staleAfterMs: 90000,
+    });
+    const shard2 = fleet.distribution.find(d => d.shardId === 2);
+    assert.equal(shard2.ownerRole, 'sn3', 'the live heartbeat wins over the leftover row');
+    assert.equal(shard2.duplicate, false);
+    assert.equal(fleet.duplicates.length, 0);
+});

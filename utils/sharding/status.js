@@ -136,13 +136,29 @@ function describeFleet({
     }
 
     const roles = [...new Set([...ROLE_ORDER, ...byRole.keys(), ...stateByRole.keys()])];
+    const reportedByRole = new Map();
+    for (const [role, node] of byRole.entries()) {
+        reportedByRole.set(
+            role,
+            Array.isArray(node.shardIds) ? new Set(node.shardIds.map(Number).filter(Number.isInteger)) : null,
+        );
+    }
+
     const ownersFromDb = new Map();
     for (const row of assignments) {
         const shardId = Number(row.shardId);
         if (!Number.isInteger(shardId)) continue;
+        const role = String(row.ownerRole).toLowerCase();
+        // A lapsed row whose live owner no longer reports the shard is a
+        // leftover (e.g. the fleet switched auto -> static, or a release that
+        // did not persist). The heartbeat is the truth; keeping the row would
+        // show a phantom owner and a false "duplicate ownership".
+        const stale = row.ageMs != null && staleAfterMs != null && Number(row.ageMs) > staleAfterMs;
+        const reported = reportedByRole.get(role);
+        if (stale && reported && !reported.has(shardId)) continue;
         if (!ownersFromDb.has(shardId)) ownersFromDb.set(shardId, []);
         ownersFromDb.get(shardId).push({
-            role: String(row.ownerRole).toLowerCase(),
+            role,
             ageMs: row.ageMs,
             epoch: row.epoch == null ? null : Number(row.epoch),
         });
@@ -238,7 +254,11 @@ function describeFleet({
         .filter(c => c.memberCount != null && !duplicatedRoles.has(c.role))
         .reduce((sum, c) => sum + c.memberCount, 0);
 
-    const maxShardId = assignments.length ? Math.max(...assignments.map(a => Number(a.shardId) || 0)) : -1;
+    // The fleet size is the highest shard id ANY source knows about: the
+    // assignment rows, or (in static mode / with no rows) the ids each node
+    // reports on its heartbeat. Using only the rows under-counted a static
+    // fleet (shard_total is per node, not the fleet size).
+    const maxShardId = ownersFromDb.size ? Math.max(...ownersFromDb.keys()) : -1;
     const fleetShards = Math.max(Number(shardCount) || 0, maxShardId + 1);
     const assignedShards = new Set([...ownersFromDb.keys()].filter(id => id >= 0 && id < fleetShards));
     const readyShards = clusters.reduce((sum, c) => sum + (c.shardReady == null ? 0 : Math.min(c.shardReady, c.shardTotal || 0)), 0);

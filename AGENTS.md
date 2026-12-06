@@ -2675,6 +2675,28 @@ pre-dynamic behaviour (local deterministic split, no shard table, no failover).
 The new tables are additive and unused in static mode; nothing needs to be
 dropped. `SHARD_COUNT` unset still disables sharding entirely.
 
+`SHARD_MODE=static` in detail — what actually changes:
+
+- **Stops:** the shard store/coordinator are never constructed (`shardStore` and
+  `coordinator` are `null`), so there is no `bot_shard_assignment`, no lease, no
+  epoch/fencing, no self-fence, no transfers, no cluster-state publishing, no
+  monitor tick, no failover and no rebalancing. Role negotiation is skipped too
+  (an unset `NODE_ROLE` warns that every host plans sn1's shards).
+- **Still runs:** `claim()` returns the local deterministic split
+  (`planAssignment` over `SHARD_COUNT` + `SHARD_NODES` + `NODE_ROLE`),
+  `applyToClient()` sets `client.options.shards` so Discord routing stays
+  correct, and the failover heartbeat + telemetry (`bot_node_status`) keep
+  running so `$stats` and the dashboard still see the nodes.
+- **A dead node's shards stay dead** until that node returns — no survivor
+  takes them over. That is the trade-off the mode exists for.
+- **Dashboard:** with no assignment rows the fleet size and shard map are
+  derived from each node's reported `shard_ids` (`describeFleet` falls back to
+  them), and a *stale* `bot_shard_assignment` row that the live owner
+  contradicts is ignored — so switching auto -> static does not show phantom
+  owners or a false "duplicate ownership". Both are covered by
+  `tests/shardDynamicAllocation.test.js`.
+- **Switch back:** `SHARD_MODE=auto` on every host.
+
 ### Tests
 
 `tests/shardDynamicAllocation.test.js` (29) simulates the real allocator with a
