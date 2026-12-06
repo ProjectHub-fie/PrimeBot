@@ -4478,62 +4478,13 @@ async function ensureNodeStatusTables() {
         ]) {
             await p.query(ddl).catch(() => {});
         }
-        // Dynamic allocation state: what each process reports, an in-flight
-        // handoff, the allocator lock and the append-only operation log. Created
-        // here too so the dashboard renders before a node has written them.
-        await p.query(`
-            CREATE TABLE IF NOT EXISTS bot_cluster_state (
-                role VARCHAR(20) PRIMARY KEY,
-                node_name VARCHAR(255),
-                cluster_state VARCHAR(16) NOT NULL DEFAULT 'OFFLINE',
-                gateway_status VARCHAR(16),
-                shard_ids JSONB,
-                shard_ready INTEGER,
-                shard_total INTEGER,
-                guild_count INTEGER,
-                cpu_pct NUMERIC,
-                ram_mb INTEGER,
-                ram_total_mb INTEGER,
-                load_score NUMERIC,
-                failure_count INTEGER NOT NULL DEFAULT 0,
-                last_failure_at TIMESTAMP,
-                recovered_at TIMESTAMP,
-                ownership_epoch BIGINT,
-                updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-            )
-        `).catch(() => {});
-        await p.query(`
-            CREATE TABLE IF NOT EXISTS bot_shard_transfer (
-                shard_id INTEGER PRIMARY KEY,
-                from_role VARCHAR(20),
-                to_role VARCHAR(20) NOT NULL,
-                epoch BIGINT NOT NULL,
-                phase VARCHAR(24) NOT NULL,
-                reason VARCHAR(64),
-                created_at TIMESTAMP NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-            )
-        `).catch(() => {});
-        await p.query(`
-            CREATE TABLE IF NOT EXISTS bot_shard_operation (
-                id BIGSERIAL PRIMARY KEY,
-                operation_id VARCHAR(220) NOT NULL UNIQUE,
-                event VARCHAR(48) NOT NULL,
-                cluster VARCHAR(20),
-                shard_id INTEGER,
-                epoch BIGINT,
-                detail JSONB,
-                created_at TIMESTAMP NOT NULL DEFAULT NOW()
-            )
-        `).catch(() => {});
-        await p.query('CREATE INDEX IF NOT EXISTS bot_shard_operation_created_idx ON bot_shard_operation (created_at DESC)').catch(() => {});
     });
 }
 
 async function getNodeStats() {
     await ensureNodeStatusTables();
     const p = getSeasonPool();
-    const [statusRes, leaseRes, assignRes, stateRes, transferRes, opRes] = await Promise.all([
+    const [statusRes, leaseRes, assignRes] = await Promise.all([
         p.query(`
             SELECT role, node_name, last_heartbeat, active, guild_count, member_count,
                    shard_ids, shard_ready, shard_total, started_at, cpu_pct,
@@ -4552,23 +4503,6 @@ async function getNodeStats() {
             SELECT shard_id, owner_role, owner_node, epoch,
                    EXTRACT(EPOCH FROM (NOW() - renewed_at)) * 1000 AS age_ms
             FROM bot_shard_assignment
-        `).catch(() => ({ rows: [] })),
-        p.query(`
-            SELECT role, node_name, cluster_state, gateway_status, shard_ids,
-                   shard_ready, shard_total, guild_count, cpu_pct, ram_mb, ram_total_mb,
-                   load_score, failure_count, last_failure_at, recovered_at, ownership_epoch
-            FROM bot_cluster_state
-        `).catch(() => ({ rows: [] })),
-        p.query(`
-            SELECT shard_id, from_role, to_role, epoch, phase, reason,
-                   EXTRACT(EPOCH FROM (NOW() - created_at)) * 1000 AS age_ms
-            FROM bot_shard_transfer
-        `).catch(() => ({ rows: [] })),
-        p.query(`
-            SELECT operation_id, event, cluster, shard_id, epoch, detail, created_at
-            FROM bot_shard_operation
-            ORDER BY created_at DESC
-            LIMIT 20
         `).catch(() => ({ rows: [] })),
     ]);
 
@@ -4610,33 +4544,6 @@ async function getNodeStats() {
             lastHeartbeat: row.last_heartbeat,
         })),
         assignments,
-        clusterStates: (stateRes.rows || []).map(row => ({
-            role: String(row.role || '').toLowerCase(),
-            nodeName: row.node_name,
-            state: row.cluster_state,
-            gatewayStatus: row.gateway_status,
-            shardIds: toShardIdArray(row.shard_ids),
-            shardReady: row.shard_ready == null ? null : Number(row.shard_ready),
-            shardTotal: row.shard_total == null ? null : Number(row.shard_total),
-            guildCount: row.guild_count == null ? null : Number(row.guild_count),
-            cpuPercent: row.cpu_pct == null ? null : Number(row.cpu_pct),
-            ramMB: row.ram_mb == null ? null : Number(row.ram_mb),
-            ramTotalMB: row.ram_total_mb == null ? null : Number(row.ram_total_mb),
-            loadScore: row.load_score == null ? null : Number(row.load_score),
-            failureCount: row.failure_count == null ? 0 : Number(row.failure_count),
-            lastFailureAt: row.last_failure_at || null,
-            recoveredAt: row.recovered_at || null,
-            ownershipEpoch: row.ownership_epoch == null ? null : Number(row.ownership_epoch),
-        })),
-        transfers: (transferRes.rows || []).map(row => ({
-            shardId: Number(row.shard_id),
-            fromRole: row.from_role ? String(row.from_role).toLowerCase() : null,
-            toRole: String(row.to_role || '').toLowerCase(),
-            epoch: Number(row.epoch) || 0,
-            phase: row.phase,
-            reason: row.reason || null,
-            ageMs: row.age_ms == null ? null : Math.round(Number(row.age_ms)),
-        })),
         shardCount,
         staleAfterMs,
     });
@@ -4662,21 +4569,6 @@ async function getNodeStats() {
         shardCount,
         assignments,
         lease,
-        // Dynamic-allocation view: the six-state cluster vocabulary, the
-        // per-shard ownership map the dashboard renders, any in-flight
-        // handoff, and the recent operation log.
-        distribution: fleet.distribution,
-        failover: fleet.failover,
-        operations: (opRes.rows || []).map(row => ({
-            operationId: row.operation_id,
-            event: row.event,
-            cluster: row.cluster,
-            shardId: row.shard_id == null ? null : Number(row.shard_id),
-            epoch: row.epoch == null ? null : Number(row.epoch),
-            detail: row.detail,
-            createdAt: row.created_at,
-        })),
-        mode: String(process.env.SHARD_MODE || 'auto').toLowerCase(),
         thresholdMs: staleAfterMs,
         generatedAt: fleet.generatedAt,
     };
