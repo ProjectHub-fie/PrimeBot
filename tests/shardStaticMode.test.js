@@ -11,11 +11,14 @@ const { createShardRuntime } = require('../utils/sharding/runtime');
 const { resolveShardConfig } = require('../utils/sharding/config');
 
 const SILENT = { log() {}, warn() {}, error() {} };
+// Static is now the explicit ROLLBACK mode (SHARD_MODE=auto is the default
+// capacity-aware allocator), so every test here opts in.
 const ENV = {
     SHARD_COUNT: '3',
     SHARD_NODES: 'sn1,sn2,sn3',
     SHARD_HEARTBEAT_INTERVAL_MS: '30000',
     SHARD_LEASE_MS: '90000',
+    SHARD_MODE: 'static',
 };
 
 function explodingStore() {
@@ -30,11 +33,16 @@ function runtime(env, store) {
     return createShardRuntime({ env, store, logger: SILENT, client: { options: {} } });
 }
 
-test('static is the default mode', () => {
-    const cfg = resolveShardConfig({ ...ENV, NODE_ROLE: 'sn2' }, { role: 'sn2' });
-    assert.equal(cfg.mode, 'static');
-    assert.equal(cfg.isStatic, true);
-    // Opting into the coordinator is explicit.
+test('dynamic allocation is the default; static remains the rollback mode', () => {
+    const auto = resolveShardConfig({ SHARD_COUNT: '3', NODE_ROLE: 'sn2' }, { role: 'sn2' });
+    assert.equal(auto.mode, 'auto');
+    assert.equal(auto.isAuto, true);
+    assert.equal(auto.isStatic, false);
+
+    const staticMode = resolveShardConfig({ ...ENV, NODE_ROLE: 'sn2' }, { role: 'sn2' });
+    assert.equal(staticMode.mode, 'static');
+    assert.equal(staticMode.isStatic, true);
+
     const dynamic = resolveShardConfig({ ...ENV, NODE_ROLE: 'sn2', SHARD_MODE: 'dynamic' }, { role: 'sn2' });
     assert.equal(dynamic.mode, 'dynamic');
     assert.equal(dynamic.isStatic, false);

@@ -575,6 +575,63 @@ app.get('/api/stats/nodes', requireAuth, async (req, res) => {
     }
 });
 
+// Public cluster view for the Stats page's cluster cards + shard map. The page
+// is public, so this is sanitized: no pids, no node host names, no error
+// internals — only the operational picture (state, shard ownership, load).
+app.get('/api/stats/clusters', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const stats = await dashboardDb.getNodeStats();
+        res.json(sanitizeClusterStats(stats));
+    } catch (err) {
+        console.error('[API] /api/stats/clusters error:', err.message);
+        res.status(503).json({ error: 'Cluster status unavailable.', clusters: [], distribution: [] });
+    }
+});
+
+/**
+ * Strip everything the public Stats page must not expose while keeping every
+ * field it renders. Node names/pids/errors stay server-side; the state
+ * vocabulary, shard ownership, load and readiness are safe operational data.
+ */
+function sanitizeClusterStats(stats = {}) {
+    const clusters = (stats.clusters || []).map(c => ({
+        role: c.role,
+        label: c.label,
+        state: c.state,
+        stateLabel: c.stateLabel,
+        servingRole: c.servingRole,
+        shardIds: c.shardIds,
+        shardCount: c.shardCount,
+        shardReady: c.shardReady,
+        shardTotal: c.shardTotal,
+        guildCount: c.guildCount,
+        memberCount: c.memberCount,
+        cpuPercent: c.cpuPercent,
+        ramMB: c.ramMB,
+        ramTotalMB: c.ramTotalMB,
+        loadScore: c.loadScore,
+        gatewayStatus: c.gatewayStatus,
+        ageMs: c.ageMs,
+        lastHeartbeat: c.lastHeartbeat,
+        uptimeSeconds: c.uptimeSeconds,
+        failover: c.failover,
+        recovering: c.recovering,
+        failureCount: c.failureCount,
+        reasons: c.reasons,
+    }));
+    return {
+        mode: stats.mode || 'auto',
+        shardCount: stats.shardCount,
+        totals: stats.totals || {},
+        healthy: stats.healthy === true,
+        clusters,
+        distribution: stats.distribution || [],
+        failover: stats.failover || { active: false, transfers: [] },
+        generatedAt: stats.generatedAt,
+    };
+}
+
 // In-memory database usage counters for this dashboard process. Read-only and
 // computed entirely from counters already in memory, so it never touches
 // Postgres. The dashboard is a separate process from the bot, so this reports

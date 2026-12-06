@@ -257,6 +257,23 @@ function statsPage({ user } = {}) {
       </div>
     </div>
 
+    <section class="fleet-clusters-band" aria-labelledby="fleet-clusters-title">
+      <div class="stats-band-head">
+        <span class="stats-band-title" id="fleet-clusters-title">Clusters</span>
+        <span class="stats-band-sub" id="fleet-clusters-sub">Loading cluster status…</span>
+      </div>
+      <div class="fleet-clusters" id="fleet-clusters" aria-live="polite"></div>
+    </section>
+
+    <section class="fleet-shardmap-wrap" id="fleet-shardmap-wrap" hidden aria-labelledby="fleet-shardmap-title">
+      <div class="stats-band-head">
+        <span class="stats-band-title" id="fleet-shardmap-title">Shard ownership</span>
+        <span class="stats-band-sub" id="fleet-shardmap-sub">Which cluster owns each shard right now</span>
+      </div>
+      <div class="fleet-shardmap" id="fleet-shardmap"></div>
+      <div class="fleet-shardmap-legend" id="fleet-shardmap-legend"></div>
+    </section>
+
     <div id="stats-status" class="status-board" aria-busy="true">
       ${statsSkeletonHTML()}
     </div>`;

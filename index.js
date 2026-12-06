@@ -118,6 +118,148 @@ const client = new Client({
 // Initialize collections for commands
 client.commands = new Collection();
 
+// ── Dynamic shard allocation: gateway adapter ──────────────────────────────
+// The allocator (utils/sharding) decides WHICH shards this process serves. This
+// block is the only code that touches the gateway for that: it applies a new
+// shard set by replacing the WebSocket manager with one bound to
+// `client.options.shards`, waits for the shards to be READY, and prunes the
+// guilds this process no longer serves.
+//
+// Discord routes a guild to shard `(guild_id >> 22) % shardCount`, so a cluster
+// never chooses guilds itself — it only declares which shards it runs.
+if (SHARDING_ENABLED) {
+    const { WebSocketManager } = discord;
+
+    function guildShardId(guildId, shardCount) {
+        try {
+            return Number((BigInt(guildId) >> 22n) % BigInt(shardCount));
+        } catch (_) {
+            return -1;
+        }
+    }
+
+    function pruneClientCaches(shardIds, shardCount) {
+        const keep = new Set(shardIds.map(Number));
+        for (const id of [...client.guilds.cache.keys()]) {
+            if (!keep.has(guildShardId(id, shardCount))) client.guilds.cache.delete(id);
+        }
+        for (const [id, channel] of client.channels.cache) {
+            if (channel && channel.guildId && !client.guilds.cache.has(channel.guildId)) {
+                client.channels.cache.delete(id);
+            }
+        }
+        // Players for guilds this process no longer serves must be released;
+        // the new owner restores 24/7 sessions from MUSIC_DATABASE_URL.
+        if (client.manager && client.manager.players) {
+            for (const [guildId, player] of client.manager.players) {
+                if (!client.guilds.cache.has(guildId)) {
+                    try { player.destroy().catch(() => {}); } catch (_) { /* ignore */ }
+                }
+            }
+        }
+    }
+
+    function clientShardState() {
+        const shards = client.ws && !client.ws.destroyed ? [...client.ws.shards.values()] : [];
+        const ready = shards.filter(s => s.status === 'ready').length;
+        return {
+            shardIds: shards.map(s => Number(s.id)),
+            ready,
+            total: shards.length,
+            connected: shards.length > 0 && ready === shards.length,
+        };
+    }
+
+    function waitForShardsReady(ids, timeoutMs) {
+        return new Promise((resolve) => {
+            const wanted = new Set(ids.map(Number));
+            const started = Date.now();
+            const check = () => {
+                let ready = 0;
+                for (const shard of (client.ws && !client.ws.destroyed ? client.ws.shards.values() : [])) {
+                    if (wanted.has(Number(shard.id)) && shard.status === 'ready') ready++;
+                }
+                if (ready >= wanted.size) return resolve({ ok: true, ready, total: wanted.size });
+                if (Date.now() - started >= timeoutMs) return resolve({ ok: false, ready, total: wanted.size });
+                setTimeout(check, 500);
+            };
+            check();
+        });
+    }
+
+    async function reshardClient(nextShards, meta = {}) {
+        const shardCount = shardRuntime.config.shardCount;
+        const next = [...nextShards].sort((a, b) => a - b);
+        // Idempotent: never reconnect when the gateway already serves exactly
+        // this set (a retried claim must not cause a second connect).
+        const current = clientShardState();
+        if (next.length && current.connected
+            && current.shardIds.length === next.length
+            && next.every(id => current.shardIds.includes(id))) {
+            return { ok: true, ready: current.ready, total: current.total, unchanged: true };
+        }
+        console.log(`[SHARD] Resharding ${shardRuntime.identity.role}: [${shardRuntime.shardIds.join(',')}] -> [${next.join(',')}] (${meta.reason || 'rebalance'})`);
+        try {
+            if (client.ws) await client.ws.destroy().catch(() => {});
+        } catch (_) { /* already gone */ }
+        client.ws = new WebSocketManager(client);
+        client.options.shards = [...next];
+        client.options.shardCount = shardCount;
+        pruneClientCaches(next, shardCount);
+
+        if (!next.length) {
+            // Serve nothing: keep the process alive and heartbeating so the
+            // allocator can hand work back, but hold no gateway session.
+            global.botActive = false;
+            shardStandbyActive = true;
+            startShardStandby('rebalanced_away');
+            return { ok: true, ready: 0, total: 0 };
+        }
+        shardStandbyActive = false;
+        standbyKeepAlive.clear();
+
+        await client.ws.connect();
+        const ready = await waitForShardsReady(next, Number(process.env.SHARD_READY_TIMEOUT_MS) || 45000);
+        if (!ready.ok) {
+            console.warn(`[SHARD] ${ready.ready}/${ready.total} shards ready within the timeout — keeping the new set and reporting DEGRADED.`);
+        }
+        // Presence is per connection, so re-send it on the new socket.
+        try {
+            if (client.user) {
+                client.user.setPresence({
+                    activities: [{ name: `${getFleetGuildCount(client)} servers | $help`, type: ActivityType.Watching }],
+                    status: 'online',
+                });
+            }
+        } catch (_) { /* presence is cosmetic */ }
+        // 24/7 sessions for guilds this process now owns.
+        try {
+            if (client.manager) {
+                setTimeout(() => require('./music').restore247(client).catch(() => {}), 5000);
+            }
+        } catch (_) { /* music is optional */ }
+        return { ok: ready.ok, ready: ready.ready, total: ready.total };
+    }
+
+    shardRuntime.setHooks({
+        getClientState: () => clientShardState(),
+        applyShards: async (ids, meta = {}) => {
+            const next = [...ids];
+            // A process that has never logged in (standby) cannot create a
+            // WebSocket: it needs the full connect path (claim + login).
+            if (!client.token) {
+                if (!next.length) return { ok: true, ready: 0, total: 0 };
+                shardRuntime.setShardIds(next);
+                shardStandbyActive = false;
+                await connectBot(false);
+                const state = clientShardState();
+                return { ok: state.connected, ready: state.ready, total: state.total };
+            }
+            return reshardClient(next, meta);
+        },
+    });
+}
+
 // Initialize database connection (needed by both primary and secondary)
 const { db } = require('./server/db');
 const schema = require('./shared/schema');
@@ -925,6 +1067,7 @@ async function connectBot(leaseAlreadyAcquired = false) {
 
         if (SHARDING_ENABLED) {
             // ── Active-active: publish shards + telemetry, renew ownership ──
+            shardStandbyActive = false;
             startShardHeartbeat();
             shardRuntime.startLoop({ getClient: () => client });
             const shards = shardRuntime.shardIds;
@@ -1124,15 +1267,27 @@ function startShardHeartbeat() {
     shardHeartbeatRole = role;
     nodeFailover.startShardHeartbeatLoop(role, {
         isActive: () => shardRuntime.shardIds.length > 0,
+        // The allocator's single monitor tick rides the existing heartbeat —
+        // no second scheduler, and the DB is not woken any more often than the
+        // liveness guarantee already requires.
+        onTick: () => shardRuntime.tick(),
     });
 }
 
+let shardStandbyActive = false;
 function startShardStandby(reason = 'no_shards') {
-    if (shardStandbyTimer) return;
+    if (shardStandbyTimer || shardStandbyActive) return;
+    shardStandbyActive = true;
     standbyKeepAlive.arm();
     startShardHeartbeat();
+    console.log(`[SHARD] ${shardRuntime.identity.role} is standing by (${reason}).`);
+    if (shardRuntime.config.mode === 'auto') {
+        // The dynamic allocator runs on the heartbeat tick and will hand this
+        // node shards when capacity/recovery allows; no separate claim timer.
+        return;
+    }
     const intervalMs = Math.max(5000, shardRuntime.config.heartbeatMs);
-    console.log(`[SHARD] ${shardRuntime.identity.role} is standing by (${reason}) — re-claiming every ${Math.round(intervalMs / 1000)}s.`);
+    console.log(`[SHARD] ${shardRuntime.identity.role} re-claims every ${Math.round(intervalMs / 1000)}s.`);
     shardStandbyTimer = setInterval(async () => {
         // `claim()` re-negotiates the role first when NODE_ROLE is unset, so a
         // host that booted as a duplicate sn1 adopts a free role on the next
@@ -1142,6 +1297,7 @@ function startShardStandby(reason = 'no_shards') {
         if (claim && claim.shardIds.length) {
             clearInterval(shardStandbyTimer);
             shardStandbyTimer = null;
+            shardStandbyActive = false;
             console.log(`[SHARD] ${shardRuntime.identity.role} was granted shards ${claim.shardIds.join(',')} — connecting.`);
             await connectBot(false);
         }

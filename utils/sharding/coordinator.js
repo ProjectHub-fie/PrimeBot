@@ -1,21 +1,24 @@
 /**
- * Shard coordinator — the control plane that keeps every shard owned by
- * exactly one node.
+ * Shard coordinator — the ownership protocol.
  *
  * The coordinator is a *protocol*, not a service: the shared state lives in the
- * season database (`bot_shard_assignment`, next to the existing
+ * season database (`bot_shard_assignment` next to the existing
  * `bot_node_status` heartbeat table), and every decision is a single atomic
  * statement. That keeps three 512 MB nodes cheap — no extra process, no extra
- * database, no message bus — while still giving a real control plane that can
- * be fronted by an HTTP endpoint later (see `SHARD_COORDINATOR_URL`).
+ * database, no message bus — while still giving a real control plane.
  *
  * Safety rules:
  *  - A shard is only ever claimed by a node whose plan includes it, or as a
  *    takeover of a shard whose owner has stopped renewing for `staleAfterMs`.
  *  - A live owner is never preempted: `claim()` is an atomic upsert whose WHERE
  *    clause refuses to touch a row that was renewed recently.
- *  - Ownership carries an `epoch` that increments on every claim, so a stale
- *    writer can be detected (fencing) rather than silently overwriting.
+ *  - Ownership carries an `epoch` that only ever increases, so a stale writer
+ *    can be detected (fencing) rather than silently overwriting. `renew()` with
+ *    an epoch returns the shards the writer LOST, which is how an old owner is
+ *    told to stop serving.
+ *  - Handoffs are two-phase (`bot_shard_transfer`): the source releases after
+ *    it has disconnected, then the target claims. There is never a window in
+ *    which two clusters believe they own the same shard.
  */
 
 const { planAssignment, shardsFor, ownershipMap, validatePlan } = require('./assignment');
@@ -83,7 +86,7 @@ class ShardCoordinator {
 
     /**
      * Claim this node's share (and take over shards from nodes that stopped
-     * renewing). Safe to call repeatedly — it is the coordinator tick.
+     * renewing). Safe to call repeatedly — it is the legacy coordinator tick.
      *
      * @returns {Promise<{ shardIds: number[], plan: object, owned: number[], takenOver: number[], released: number[], reason: string }>}
      */
@@ -122,9 +125,6 @@ class ShardCoordinator {
             // The lease is the contract: a node renews every shard it actually
             // serves on each heartbeat. A lapsed lease therefore means the
             // owner is not serving it — even when the process is still alive.
-            // `shard_ids` on the heartbeat makes that explicit, so a node that
-            // restarted with a smaller share releases its old shards instead of
-            // blocking its peers forever.
             const owner = liveByRole.get(row.ownerRole);
             if (!owner) return true;
             // Unknown (never published) → assume it is serving: never steal a
@@ -195,11 +195,25 @@ class ShardCoordinator {
         };
     }
 
-    /** Refresh the lease on the shards we hold (called from the heartbeat). */
+    /** Refresh the lease on the shards we hold (legacy, no fencing). */
     async renew() {
         if (!this._owned.length) return [];
         await this.store.renew(this._owned, { role: this.role });
         return [...this._owned];
+    }
+
+    /**
+     * Fenced renew: returns the shards this process still owns at the epoch it
+     * believes it holds. Anything in `lost` was reassigned and must be dropped
+     * immediately (the gateway side does that via the runtime).
+     */
+    async renewFenced(epochs = {}) {
+        if (!this._owned.length) return { renewed: [], lost: [] };
+        if (typeof this.store.renewWithEpoch !== 'function') {
+            const renewed = await this.renew();
+            return { renewed, lost: [] };
+        }
+        return this.store.renewWithEpoch(this._owned, { role: this.role, epochs });
     }
 
     /** Release everything (graceful shutdown) so a peer can pick it up fast. */
@@ -227,37 +241,132 @@ class ShardCoordinator {
             owned: [...this._owned],
         };
     }
+
+    // ── dynamic-allocation primitives ──────────────────────────────────────
+
+    /** Claim with an explicit fencing epoch. @returns {Promise<{ok:boolean,epoch:number|null}>} */
+    async claimWithEpoch(shardId, epoch) {
+        if (typeof this.store.claimWithEpoch === 'function') {
+            return this.store.claimWithEpoch(shardId, {
+                role: this.role,
+                nodeName: this.nodeName,
+                staleAfterMs: this.config.staleAfterMs,
+                epoch,
+            });
+        }
+        const ok = await this.store.claim(shardId, {
+            role: this.role,
+            nodeName: this.nodeName,
+            staleAfterMs: this.config.staleAfterMs,
+        });
+        return { ok, epoch: ok ? Math.max(1, Number(epoch) || 1) : null };
+    }
+
+    async releaseShards(shardIds, epochs) {
+        return this.store.release(shardIds, { role: this.role, epochs });
+    }
+
+    async beginTransfer({ shardId, fromRole, toRole, epoch, reason }) {
+        return this.store.beginTransfer({ shardId, fromRole, toRole, epoch, reason });
+    }
+
+    async listTransfers() {
+        return typeof this.store.listTransfers === 'function' ? this.store.listTransfers() : [];
+    }
+
+    async setTransferPhase(shardId, phase) {
+        return this.store.setTransferPhase(shardId, phase);
+    }
+
+    async deleteTransfer(shardId) {
+        return this.store.deleteTransfer(shardId);
+    }
+
+    async acquireLock(lockKey, { operationId, ttlMs } = {}) {
+        return this.store.acquireLock(lockKey, { role: this.role, operationId, ttlMs });
+    }
+
+    async releaseLock(lockKey) {
+        return this.store.releaseLock(lockKey, { role: this.role });
+    }
+
+    async recordOperation(operation) {
+        return this.store.recordOperation(operation);
+    }
+
+    async listClusterStates() {
+        return typeof this.store.listClusterStates === 'function' ? this.store.listClusterStates() : [];
+    }
+
+    async upsertClusterState(state) {
+        return this.store.upsertClusterState(state);
+    }
+
+    async listOperations(options) {
+        return typeof this.store.listOperations === 'function' ? this.store.listOperations(options) : [];
+    }
 }
 
 /**
  * In-memory store used by tests and by a single-process fallback. It models the
- * exact semantics of the Postgres store: an unexpired claim cannot be taken.
+ * exact semantics of the Postgres store: an unexpired claim cannot be taken,
+ * epochs only increase, a fenced renew reports lost shards, and locks respect
+ * their TTL.
  */
 class MemoryShardStore {
     constructor({ now = () => Date.now() } = {}) {
         this.now = now;
-        this.assignments = new Map(); // shardId -> { shardId, ownerRole, ownerNode, epoch, renewedAt }
-        this.nodes = new Map(); // role -> { role, nodeName, lastHeartbeat }
+        this.assignments = new Map(); // shardId -> { shardId, ownerRole, ownerNode, epoch, renewedAt, assignedAt }
+        this.nodes = new Map(); // role -> node row
+        this.clusterStates = new Map(); // role -> state
+        this.transfers = new Map(); // shardId -> transfer
+        this.locks = new Map(); // key -> { ownerRole, operationId, expiresAt }
+        this.operations = new Map(); // operationId -> op
     }
 
-    setNode(role, { nodeName = role, ageMs = 0, pid = null, shardIds = null } = {}) {
-        this.nodes.set(role, {
-            role, nodeName, pid, shardIds,
+    setNode(role, {
+        nodeName = role, ageMs = 0, pid = null, shardIds = null, shardReady = null,
+        shardTotal = null, guildCount = null, memberCount = null, cpuPercent = null,
+        ramMB = null, ramTotalMB = null, heartbeatIntervalMs = 30000, reportedState = null,
+        active = true,
+    } = {}) {
+        this.nodes.set(String(role).toLowerCase(), {
+            role: String(role).toLowerCase(), nodeName, pid, shardIds,
+            shardReady, shardTotal, guildCount, memberCount, cpuPercent, ramMB, ramTotalMB,
+            heartbeatIntervalMs, reportedState, active,
             lastHeartbeat: this.now() - ageMs,
         });
         return this;
     }
 
     removeNode(role) {
-        this.nodes.delete(role);
+        this.nodes.delete(String(role).toLowerCase());
         return this;
     }
+
+    /** Move the clock forward (tests). */
+    advance(ms) {
+        const target = this.now() + ms;
+        this.now = () => target;
+        return this;
+    }
+
+    async ensureTables() { return true; }
 
     async listNodes() {
         return [...this.nodes.values()].map(n => ({
             role: n.role,
             nodeName: n.nodeName,
             shardIds: n.shardIds == null ? null : [...n.shardIds],
+            shardReady: n.shardReady,
+            shardTotal: n.shardTotal,
+            guildCount: n.guildCount,
+            memberCount: n.memberCount,
+            cpuPercent: n.cpuPercent,
+            ramMB: n.ramMB,
+            ramTotalMB: n.ramTotalMB,
+            heartbeatIntervalMs: n.heartbeatIntervalMs,
+            active: n.active,
             pid: n.pid,
             ageMs: Math.max(0, this.now() - n.lastHeartbeat),
         }));
@@ -273,22 +382,30 @@ class MemoryShardStore {
         }));
     }
 
-    async claim(shardId, { role, nodeName, staleAfterMs }) {
+    async claim(shardId, opts) {
+        const result = await this.claimWithEpoch(shardId, opts);
+        return result.ok;
+    }
+
+    async claimWithEpoch(shardId, { role, nodeName, staleAfterMs, epoch = null }) {
         const existing = this.assignments.get(shardId);
         if (existing && existing.ownerRole !== role && this.now() - existing.renewedAt <= staleAfterMs) {
-            return false;
+            return { ok: false, epoch: null };
         }
+        const requested = Number.isFinite(Number(epoch)) && Number(epoch) > 0 ? Number(epoch) : 1;
         const sameOwner = existing && existing.ownerRole === role;
+        const nextEpoch = sameOwner
+            ? Math.max(existing.epoch, requested)
+            : Math.max((existing ? existing.epoch : 0) + 1, requested);
         this.assignments.set(shardId, {
             shardId,
             ownerRole: role,
             ownerNode: nodeName,
-            // Fencing epoch: bumped only when a DIFFERENT node takes the shard,
-            // so a re-claim by the owner is not churn.
-            epoch: sameOwner ? existing.epoch : (existing?.epoch || 0) + 1,
+            epoch: nextEpoch,
+            assignedAt: sameOwner ? existing.assignedAt : this.now(),
             renewedAt: this.now(),
         });
-        return true;
+        return { ok: true, epoch: nextEpoch };
     }
 
     async renew(shardIds, { role }) {
@@ -298,11 +415,129 @@ class MemoryShardStore {
         }
     }
 
-    async release(shardIds, { role }) {
-        for (const shardId of shardIds) {
+    async renewWithEpoch(shardIds, { role, epochs }) {
+        const renewed = [];
+        const lost = [];
+        for (const shardId of shardIds || []) {
             const row = this.assignments.get(shardId);
-            if (row && row.ownerRole === role) this.assignments.delete(shardId);
+            const expected = epochs && typeof epochs === 'object' ? epochs[shardId] : epochs;
+            if (row && row.ownerRole === role && (expected == null || Number(row.epoch) === Number(expected))) {
+                row.renewedAt = this.now();
+                renewed.push(Number(shardId));
+            } else {
+                lost.push(Number(shardId));
+            }
         }
+        return { renewed, lost };
+    }
+
+    async release(shardIds, { role, epochs = null }) {
+        const released = [];
+        for (const shardId of shardIds || []) {
+            const row = this.assignments.get(shardId);
+            if (!row || row.ownerRole !== role) continue;
+            if (epochs != null) {
+                const expected = typeof epochs === 'object' ? epochs[shardId] : epochs;
+                if (expected != null && Number(row.epoch) !== Number(expected)) continue;
+            }
+            this.assignments.delete(shardId);
+            released.push(Number(shardId));
+        }
+        return released;
+    }
+
+    // ── cluster state ──────────────────────────────────────────────────────
+    async listClusterStates() {
+        return [...this.clusterStates.values()].map(s => ({ ...s }));
+    }
+
+    async upsertClusterState(state = {}) {
+        const key = String(state.role || '').toLowerCase();
+        const previous = this.clusterStates.get(key) || {};
+        this.clusterStates.set(key, {
+            ...previous,
+            ...state,
+            role: key,
+            lastFailureAt: state.lastFailureAt || previous.lastFailureAt || null,
+            recoveredAt: state.recoveredAt || previous.recoveredAt || null,
+            ownershipEpoch: state.ownershipEpoch != null ? state.ownershipEpoch : (previous.ownershipEpoch ?? null),
+            updatedAt: this.now(),
+        });
+    }
+
+    // ── transfers ──────────────────────────────────────────────────────────
+    async listTransfers() {
+        return [...this.transfers.values()].map(t => ({
+            ...t,
+            ageMs: Math.max(0, this.now() - t.createdAt),
+        }));
+    }
+
+    async beginTransfer({ shardId, fromRole = null, toRole, epoch, reason = null }) {
+        this.transfers.set(shardId, {
+            shardId,
+            fromRole,
+            toRole,
+            epoch: Math.max(1, Number(epoch) || 1),
+            phase: 'PENDING_SOURCE_RELEASE',
+            reason,
+            createdAt: this.now(),
+            updatedAt: this.now(),
+        });
+    }
+
+    async setTransferPhase(shardId, phase) {
+        const t = this.transfers.get(shardId);
+        if (t) {
+            t.phase = phase;
+            t.updatedAt = this.now();
+        }
+    }
+
+    async deleteTransfer(shardId) {
+        this.transfers.delete(shardId);
+    }
+
+    // ── locks ──────────────────────────────────────────────────────────────
+    async acquireLock(lockKey, { role, operationId = null, ttlMs = 30000 }) {
+        const existing = this.locks.get(lockKey);
+        if (existing && existing.ownerRole !== role && existing.expiresAt > this.now()) return false;
+        this.locks.set(lockKey, {
+            ownerRole: role,
+            operationId,
+            acquiredAt: this.now(),
+            expiresAt: this.now() + Math.max(1000, ttlMs),
+        });
+        return true;
+    }
+
+    async releaseLock(lockKey, { role }) {
+        const existing = this.locks.get(lockKey);
+        if (existing && existing.ownerRole === role) this.locks.delete(lockKey);
+    }
+
+    async listLocks() {
+        return [...this.locks.entries()].map(([lockKey, lock]) => ({
+            lockKey,
+            ownerRole: lock.ownerRole,
+            operationId: lock.operationId,
+            ttlMs: Math.max(0, lock.expiresAt - this.now()),
+        }));
+    }
+
+    // ── operation log ──────────────────────────────────────────────────────
+    async recordOperation({ operationId, event, cluster = null, shardId = null, epoch = null, detail = null }) {
+        if (this.operations.has(operationId)) return false;
+        this.operations.set(operationId, {
+            operationId, event, cluster, shardId, epoch, detail, createdAt: this.now(),
+        });
+        return true;
+    }
+
+    async listOperations({ limit = 50 } = {}) {
+        return [...this.operations.values()]
+            .sort((a, b) => b.createdAt - a.createdAt)
+            .slice(0, Math.max(1, Number(limit) || 50));
     }
 }
 

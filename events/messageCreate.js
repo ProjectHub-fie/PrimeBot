@@ -5045,9 +5045,13 @@ module.exports = {
                             const bits = [`${HEALTH_EMOJI[c.health]()} **${c.label}**`];
                             if (c.nodeName) bits.push(`\`${c.nodeName}\``);
                             bits.push(`— ${c.healthLabel}`);
+                            // The allocator's own state is only worth naming
+                            // when it is not plain ONLINE (rebalancing, recovering…).
+                            if (c.state && c.state !== 'ONLINE') bits.push(`(${c.stateLabel})`);
                             bits.push(c.servingRole === 'active'
                                 ? `· ${c.shardCount} shard${c.shardCount === 1 ? '' : 's'}`
                                 : '· standby');
+                            if (Array.isArray(c.failover) && c.failover.length) bits.push('· failover');
                             if (c.guildCount != null) bits.push(`· ${c.guildCount} servers`);
                             if (c.uptimeSeconds != null) bits.push(`· up ${formatUptime(c.uptimeSeconds)}`);
                             if (c.ramMB != null) bits.push(`· ${c.ramMB} MB`);
@@ -5062,6 +5066,7 @@ module.exports = {
                         shardsBlock =
                             `**${fleet.totals.shardsAssigned}/${fleet.totals.shards || shardCount}** assigned · ` +
                             `**${fleet.totals.shardsReady}** ready · **${fleet.totals.clustersActive}** active cluster${fleet.totals.clustersActive === 1 ? '' : 's'}` +
+                            (fleet.totals.unassignedShards ? ` · **${fleet.totals.unassignedShards}** unassigned` : '') +
                             (ownerLine ? `\n${ownerLine}` : '');
                     } catch (_) { /* the block degrades to "Unavailable", never throws */ }
 
