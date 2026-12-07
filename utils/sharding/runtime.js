@@ -79,7 +79,10 @@ function createShardRuntime({
     }
 
     function shardState(target = client) {
-        const collection = target && target.shards ? target.shards : null;
+        // discord.js v14 keeps the shard collection on `client.ws.shards`.
+        const collection = target && target.ws && target.ws.shards
+            ? target.ws.shards
+            : (target && target.shards ? target.shards : null);
         if (!collection || typeof collection[Symbol.iterator] !== 'function') {
             return { shardIds: [...currentShards], shardReady: 0, shardTotal: currentShards.length };
         }
@@ -87,7 +90,8 @@ function createShardRuntime({
         let ready = 0;
         for (const shard of collection.values()) {
             ids.push(Number(shard.id));
-            if (shard.status === 'ready') ready++;
+            // discord.js v14 uses the numeric Status enum (Ready = 0).
+            if (Number(shard.status) === 0) ready++;
         }
         return {
             shardIds: ids.length ? ids.sort((a, b) => a - b) : [...currentShards],
@@ -98,8 +102,12 @@ function createShardRuntime({
 
     /** Telemetry merged into the heartbeat row. */
     function telemetry(target = client) {
-        if (!enabled) return null;
         const state = shardState(target);
+        // In single-active mode (SHARD_COUNT unset) the coordinator is inert,
+        // but the ACTIVE node still owns every gateway shard. Publish that so
+        // the fleet view can tell the serving node from a standby. A standby
+        // has no shard collection entries and reports nothing.
+        if (!state.shardTotal && !state.shardIds.length) return null;
         return {
             shardIds: state.shardIds,
             shardReady: state.shardReady,

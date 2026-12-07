@@ -145,11 +145,18 @@
             // shards is always Active, never Standby.
             const guildChip = n.guildCount != null ? `${n.guildCount} servers` : '';
             const ramChip = n.ramMB != null ? `${n.ramMB} MB` : '';
-            nodeChips = `<span class="status-foot-chip node-role ${n.isActive ? 'role-active' : 'role-standby'}">${roleChip}</span>`
+            // Static priority tier (sn1 Primary > sn2 Secondary > sn3 Tertiary).
+            const tierChip = n.tier ? `<span class="status-foot-chip node-tier">${n.tier}</span>` : '';
+            const hbChip = n.lastHeartbeatAgeMs != null
+                ? `Heartbeat ${Math.max(0, Math.round(n.lastHeartbeatAgeMs / 1000))}s ago`
+                : '';
+            nodeChips = tierChip
+                + `<span class="status-foot-chip node-role ${n.isActive ? 'role-active' : 'role-standby'}">${roleChip}</span>`
                 + `<span class="status-foot-chip">${gwChip}</span>`
                 + `<span class="status-foot-chip">${shardChip}</span>`
                 + (guildChip ? `<span class="status-foot-chip">${guildChip}</span>` : '')
-                + (ramChip ? `<span class="status-foot-chip">${ramChip}</span>` : '');
+                + (ramChip ? `<span class="status-foot-chip">${ramChip}</span>` : '')
+                + (hbChip ? `<span class="status-foot-chip">${hbChip}</span>` : '');
         }
         const uptimeCap = c.uptime30
             ? '30-day uptime'

@@ -121,6 +121,9 @@ function pulseOutageMs(pulse) {
 
 const NODE_ROLES = ['sn1', 'sn2', 'sn3'];
 
+// Static priority tiers. Priority is always sn1 > sn2 > sn3.
+const NODE_TIERS = Object.freeze({ sn1: 'Primary', sn2: 'Secondary', sn3: 'Tertiary' });
+
 /**
  * Normalize the two lease shapes we accept: the shardnode failover lease
  * (`{ activeNodeId, activeRole }`) and the legacy `{ holder }`. Node
@@ -129,9 +132,29 @@ const NODE_ROLES = ['sn1', 'sn2', 'sn3'];
  * made a healthy standby look like the active node and therefore degraded.
  */
 function normalizeLease(lease) {
-    if (!lease) return { activeNodeId: null, activeRole: null };
+    if (!lease) return { activeNodeId: null, activeRole: null, ageMs: null };
     const activeNodeId = lease.activeNodeId || lease.holder || null;
-    return { activeNodeId, activeRole: lease.activeRole || null };
+    return {
+        activeNodeId,
+        activeRole: lease.activeRole || null,
+        ageMs: lease.ageMs == null ? null : Number(lease.ageMs),
+    };
+}
+
+// A lease is only authoritative while the holder is renewing it. The active
+// node refreshes it on every heartbeat (30s), so three missed renewals means it
+// is no longer a trustworthy statement about who is serving. Without this, a
+// node that acquired the lease and then failed to open a gateway session was
+// shown as "Active" (and therefore "Degraded") for as long as the row existed.
+const LEASE_STALE_MS = Math.max(
+    45000,
+    parseInt(process.env.FAILOVER_LEASE_STALE_MS, 10) || 90000,
+);
+
+function isLeaseFresh(lease) {
+    if (!lease || !lease.activeNodeId) return false;
+    if (lease.ageMs == null) return true;
+    return Number(lease.ageMs) <= LEASE_STALE_MS;
 }
 
 /**
@@ -287,7 +310,12 @@ function summarizeFleet(nodes) {
  */
 function evaluateState(pulses, lease) {
     const pulsesArr = Array.isArray(pulses) ? pulses : [];
-    const { activeNodeId } = normalizeLease(lease);
+    const leaseInfo = normalizeLease(lease);
+    // A stale lease (the holder stopped renewing) says nothing about who is
+    // serving now; treat it as absent so a dead/never-connected holder is not
+    // reported as the active node.
+    const leaseFresh = isLeaseFresh(leaseInfo);
+    const activeNodeId = leaseFresh ? leaseInfo.activeNodeId : null;
 
     // Pick the FRESHEST pulse per role. A pre-upgrade deployment left an
     // orphaned row (node_name='local') that shares a role with a live node;
@@ -301,7 +329,7 @@ function evaluateState(pulses, lease) {
         if (!cur || (Number(p.ageMs) || Infinity) < (Number(cur.ageMs) || Infinity)) byRole[role] = p;
     }
     for (const role of NODE_ROLES) if (!(role in byRole)) byRole[role] = null;
-    const activeRoleFromLease = normalizeLease(lease).activeRole || null;
+    const activeRoleFromLease = leaseFresh ? (leaseInfo.activeRole || null) : null;
 
     const isNodeActive = (p) => {
         if (!p) return false;
@@ -327,6 +355,12 @@ function evaluateState(pulses, lease) {
         nodes[role] = {
             ...cls,
             role,
+            // Static priority tier and takeover eligibility are separate from
+            // the live serving role: a healthy standby is online + eligible,
+            // never offline/degraded merely because it is not serving.
+            tier: NODE_TIERS[role] || 'Unknown',
+            tierLabel: NODE_TIERS[role] || 'Unknown',
+            eligible: Boolean(cls.online) && !cls.isActive,
             nodeId: p ? (p.nodeId || p.nodeName) : null,
             // Active-active telemetry for the dashboard card: which shards this
             // cluster owns and what serving them costs.
@@ -671,6 +705,7 @@ function stopWorker() {
 module.exports = {
     startWorker, stopWorker, evaluate, evaluateState, apply, applyRestartDetection,
     pulseStaleMs, pulseOutageMs, detectRestart, incidentTitle, incidentDescription,
-    classifyNode, summarizeFleet, normalizeLease, WORKER_ID,
+    classifyNode, summarizeFleet, normalizeLease, isLeaseFresh, WORKER_ID,
+    NODE_TIERS, LEASE_STALE_MS,
     RECOVERY_CONFIRMATIONS, STALE_FACTOR, OUTAGE_FACTOR,
 };

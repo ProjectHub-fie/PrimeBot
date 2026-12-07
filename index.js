@@ -17,12 +17,20 @@ require('dotenv').config();
 // exactly as before (single process, optional single-active failover).
 const { createShardRuntime } = require('./utils/sharding/runtime');
 const shardRuntime = createShardRuntime();
-const SHARDING_ENABLED = shardRuntime.enabled;
+// Active-active sharding is ONLY the dynamic coordinator. Static mode (the
+// default, and the intended architecture) is single-active priority failover:
+// exactly ONE node serves Discord at a time and that node runs the full shard
+// set. `SHARD_COUNT` tells the serving node how many Discord shards to open — it
+// must never silently turn static mode into active-active.
+const SHARDING_ENABLED = shardRuntime.enabled && !shardRuntime.config.isStatic;
+const STATIC_SHARD_COUNT = shardRuntime.enabled && shardRuntime.config.isStatic
+    ? shardRuntime.config.shardCount
+    : 0;
 
 // Active-active is opt-in (SHARD_COUNT). Say so loudly when a multi-node fleet
 // is configured but the split is not: the symptom is "only one node is online,
 // the others sit in standby", which looks like a broken failover.
-if (!SHARDING_ENABLED
+if (!shardRuntime.enabled
     && process.env.BOT_FAILOVER_ENABLED !== 'false'
     && String(process.env.SHARD_NODES || 'sn1,sn2,sn3').split(',').filter(Boolean).length > 1) {
     console.warn('[SHARD] Active-active is OFF (SHARD_COUNT is not set) — this fleet runs SINGLE-ACTIVE:');
@@ -40,13 +48,14 @@ if (SHARDING_ENABLED) {
         `[SHARD] Active-active sharding enabled: ${shardRuntime.config.shardCount} shards across ${shardRuntime.config.nodes.join(', ')} `
         + `(role=${shardRuntime.identity.role}, mode=${shardRuntime.config.mode}, strategy=${shardRuntime.config.strategy}).`,
     );
-    if (shardRuntime.config.isStatic) {
-        console.log('[SHARD] Static assignment: each host serves the shards its NODE_ROLE owns — no shard table, no claim, no standby wait.');
-    }
     shardRuntime.checkStore().then((check) => {
         if (check.ok) console.log('[SHARD] Shard store ready (bot_shard_assignment).');
         else console.error(`[SHARD] Shard store UNAVAILABLE: ${check.error || check.reason} — the primary node will serve every shard so the bot stays online.`);
     }).catch(() => {});
+} else if (shardRuntime.enabled) {
+    // SHARD_MODE=static with SHARD_COUNT set: still single-active. The node that
+    // holds the failover lease serves ALL shards; the others stand by.
+    console.log(`[SHARD] Static mode: single-active priority failover (sn1 > sn2 > sn3). The active node serves all ${STATIC_SHARD_COUNT} shard(s); no shard is claimed or redistributed.`);
 } else if (IS_SECONDARY) {
     // Nothing is skipped: a standby must be able to take over instantly, so it
     // loads every manager and only runs GC more aggressively.
@@ -844,12 +853,98 @@ let connectingBot = false;
 // (5s, 10s, 20s, 30s, 60s, 2m, 5m, then every 5m —
 // see utils/stabilityUtils.js reconnectDelayFor). Reset after a successful login.
 let reconnectAttempt = 0;
+
+// A gateway handshake that never settles must not leave this node holding the
+// active lease with no connection. Bounded so the watchdog can release the
+// lease and let a healthy peer take over.
+const FAILOVER_LOGIN_TIMEOUT_MS = Math.max(
+    15000,
+    parseInt(process.env.FAILOVER_LOGIN_TIMEOUT_MS, 10) || 90000,
+);
+
+function withTimeout(promise, ms, label) {
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        timer.unref?.();
+    });
+    return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+/**
+ * discord.js v14 `Client.login()` calls `client.destroy()` when the gateway
+ * handshake fails, which permanently marks `client.ws` destroyed. Retrying the
+ * same client then reused that destroyed manager, so every later attempt failed
+ * while the node kept the active lease — the "Active / No gateway" stuck state.
+ * Install a fresh WebSocketManager before retrying so a transient failure can
+ * actually recover.
+ */
+function resetWebSocketManager() {
+    try {
+        const { WebSocketManager } = require('discord.js');
+        if (client.ws && !client.ws.destroyed) {
+            client.ws.destroy().catch(() => {});
+        }
+        client.ws = new WebSocketManager(client);
+        console.warn('[FAILOVER] Installed a fresh Discord WebSocket manager for the next login attempt.');
+        return true;
+    } catch (err) {
+        console.error('[FAILOVER] Failed to reset the Discord WebSocket manager:', err.message);
+        return false;
+    }
+}
+
+/**
+ * Static mode: the single active node serves the ENTIRE Discord shard set.
+ * discord.js reads `options.shards` when it connects, so set the full list (and
+ * the matching count) explicitly; otherwise it falls back to the recommended
+ * count and ignores SHARD_COUNT.
+ */
+function applyStaticShardCount(target = client) {
+    if (!STATIC_SHARD_COUNT || !target || !target.options) return false;
+    target.options.shards = Array.from({ length: STATIC_SHARD_COUNT }, (_, i) => i);
+    target.options.shardCount = STATIC_SHARD_COUNT;
+    return true;
+}
+
+// An active node that has held the lease for a long time without a READY
+// gateway is not serving anything. Releasing the lease lets a healthy peer take
+// over instead of the fleet staying down behind a wedged node. The grace window
+// is generous so a normal discord.js reconnect never triggers a step-down.
+const GATEWAY_LOST_TIMEOUT_MS = Math.max(
+    60000,
+    parseInt(process.env.FAILOVER_GATEWAY_LOST_TIMEOUT_MS, 10) || 120000,
+);
+let gatewayWatchdogTimer = null;
+let gatewayLostSince = null;
+function startActiveGatewayWatchdog() {
+    if (gatewayWatchdogTimer) return;
+    gatewayWatchdogTimer = setInterval(() => {
+        if (!global.botActive || steppingDown) { gatewayLostSince = null; return; }
+        let ready = false;
+        try {
+            ready = typeof client.isReady === 'function' ? client.isReady() : Boolean(client.user);
+        } catch (_) { ready = Boolean(client.user); }
+        if (ready) { gatewayLostSince = null; return; }
+        if (gatewayLostSince == null) { gatewayLostSince = Date.now(); return; }
+        const lostMs = Date.now() - gatewayLostSince;
+        if (lostMs >= GATEWAY_LOST_TIMEOUT_MS) {
+            console.warn(`[FAILOVER] Gateway has not been READY for ${Math.round(lostMs / 1000)}s — releasing the lease so a healthy peer can serve.`);
+            stepDown('gateway not ready').catch(() => process.exit(0));
+        }
+    }, 15000);
+    gatewayWatchdogTimer.unref?.();
+}
 async function connectBot(leaseAlreadyAcquired = false) {
     if (connectingBot) {
         console.warn('[FAILOVER] connectBot already in progress — skipping duplicate call.');
         return;
     }
     connectingBot = true;
+    // Whether this call is responsible for the active lease. On any failure the
+    // lease MUST be released so a healthy peer can take over instead of this
+    // node sitting on it with no gateway connection.
+    let heldLease = !SHARDING_ENABLED && failoverEnabled && leaseAlreadyAcquired;
 
     try {
         // ── Step 1: acquire the lease BEFORE logging in ────────────────────
@@ -889,11 +984,16 @@ async function connectBot(leaseAlreadyAcquired = false) {
         } else if (failoverEnabled && !leaseAlreadyAcquired) {
             const lease = await nodeFailover.acquireLease(nodeFailover.NODE_ROLE, nodeFailover.NODE_NAME);
             if (!lease.acquired) {
-                console.warn(`[FAILOVER] Could not acquire lease before connecting — ${lease.ownerNodeName} is still active. Returning to standby.`);
+                if (lease.ownerNodeName) {
+                    console.warn(`[FAILOVER] Could not acquire lease before connecting — ${lease.ownerNodeName} is still active. Returning to standby.`);
+                } else {
+                    console.error('[FAILOVER] Could not read or acquire the lease (database unreachable) — returning to standby to avoid a split-brain.');
+                }
                 connectingBot = false;
                 standbyTookOver = false; // allow the monitor to retry next tick
                 return;
             }
+            heldLease = true;
             if (lease.stolen) {
                 const prev = lease.previousOwner || {};
                 const prevLabel = prev.role ? `${prev.role} (${prev.nodeName})` : lease.ownerNodeName;
@@ -909,8 +1009,12 @@ async function connectBot(leaseAlreadyAcquired = false) {
         }
         process.env.DISCORD_TOKEN = resolvedToken;
         await initializeManagers();
+        if (applyStaticShardCount(client)) {
+            console.log(`[SHARD] Static mode: this node serves all ${STATIC_SHARD_COUNT} shard(s).`);
+        }
         console.log('Attempting to connect to Discord...');
-        await client.login(resolvedToken);
+        // Bounded so a stalled handshake cannot hold the lease forever.
+        await withTimeout(client.login(resolvedToken), FAILOVER_LOGIN_TIMEOUT_MS, 'Discord login');
         console.log('✅ Bot successfully logged in and is now online!');
         debug('Bot successfully logged in');
 
@@ -963,15 +1067,45 @@ async function connectBot(leaseAlreadyAcquired = false) {
         global.botActive = true;
         steppingDown = false; // clear any stale flag from a previous cycle
         reconnectAttempt = 0; // successful login — reset the backoff schedule
+        gatewayLostSince = null;
+        startActiveGatewayWatchdog();
     } catch (error) {
         connectingBot = false;
         console.error('[ERROR] Failed to login to Discord:', error);
-        const hasTokenError = error && error.message && error.message.includes('token');
-        if (error.code === 'TOKEN_INVALID' || hasTokenError) {
+        const code = error && error.code;
+        const message = String((error && error.message) || '');
+        const hasTokenError = code === 'TOKEN_INVALID'
+            || code === 'TokenInvalid'
+            || /an invalid token|invalid token provided|tokeninvalid/i.test(message);
+        if (hasTokenError) {
             console.error('❌ Invalid Discord token. Please check your DISCORD_TOKEN/BOT_TOKEN/TOKEN/CLIENT_TOKEN in secrets.');
             process.exit(1);
         }
         reconnectAttempt++;
+        // A timed-out login may still be in flight. Tear the client down before
+        // releasing the lease, otherwise it could connect AFTER a peer took over
+        // — two gateway sessions handling the same interactions (dual-active).
+        try { await withTimeout(client.destroy(), 5000, 'client destroy'); } catch (_) { /* best effort */ }
+        // discord.js v14 destroys client.ws when a handshake fails, so a plain
+        // retry reused a destroyed manager and could never recover. Install a
+        // fresh one before the next attempt.
+        resetWebSocketManager();
+        if (heldLease) {
+            // NEVER keep the active lease while this node has no gateway: that is
+            // "Active / No gateway", and it blocks every healthy peer from taking
+            // over. Drop the lease and go back to standby so the fleet recovers.
+            console.warn('[FAILOVER] Releasing the active lease after a failed connection so a healthy peer can take over.');
+            await nodeFailover.releaseLease(nodeFailover.NODE_NAME, nodeFailover.NODE_ROLE).catch(() => {});
+            heldLease = false;
+        }
+        if (failoverEnabled) {
+            // The standby monitor is the retry loop (every ~10s). Returning here
+            // also clears `standbyTookOver`, so the next tick tries again.
+            standbyTookOver = false;
+            standbyKeepAlive.arm();
+            if (!standbyMonitorActive) startStandbyMonitor();
+            return;
+        }
         const delay = reconnectDelayFor(reconnectAttempt);
         const mins = (delay / 1000 / 60).toFixed(1).replace(/\.0$/, '');
         console.log(`Attempting to reconnect in ${delay >= 60000 ? `${mins} minutes` : `${delay / 1000} seconds`} (retry #${reconnectAttempt})...`);
@@ -991,6 +1125,9 @@ let standbyTookOver = false;
 // Interval handle kept so we can swap between slow (pre-takeover) and fast
 // (post-takeover) check cadences.
 let standbyMonitorTimer = null;
+// One monitor chain per process. A failed takeover returns here instead of
+// starting a second competing chain.
+let standbyMonitorActive = false;
 // Throttle for the "standing by" diagnostic so a long wait is visible in the
 // logs at most once a minute rather than on every fast monitor tick.
 let lastStandbyLogAt = 0;
@@ -999,6 +1136,8 @@ function startStandbyMonitor() {
         console.log('[FAILOVER] Standby monitor disabled because failover is off.');
         return;
     }
+    if (standbyMonitorActive) return;
+    standbyMonitorActive = true;
 
     // A standby node holds no Discord connection and all of its timers are
     // unref'd, so without a ref'd handle the process would exit cleanly and the
@@ -1170,7 +1309,11 @@ async function startWithFailoverCheck() {
     try {
         const lease = await nodeFailover.acquireLease(nodeFailover.NODE_ROLE, nodeFailover.NODE_NAME);
         if (!lease.acquired) {
-            console.warn(`[FAILOVER] Another host already holds the active-node lease (${lease.ownerNodeName}). Standing by.`);
+            if (lease.ownerNodeName) {
+                console.warn(`[FAILOVER] Another host already holds the active-node lease (${lease.ownerNodeName}). Standing by.`);
+            } else {
+                console.error('[FAILOVER] Could not read or acquire the lease (database unreachable) — standing by to avoid a split-brain.');
+            }
             startStandbyMonitor();
             return;
         }
@@ -1197,7 +1340,13 @@ async function startWithFailoverCheck() {
             await waitForIncumbentToStepDown(lease);
         }
     } catch (error) {
-        console.error('[FAILOVER] Startup check failed, proceeding to connect:', error.message);
+        // FAIL SAFE. If the shared lease database is unreachable we cannot prove
+        // this is the only active node. Connecting anyway would let every node
+        // log in at once (split-brain), so stand by and let the monitor retry
+        // until the database is reachable and one node wins the atomic claim.
+        console.error(`[FAILOVER] Startup lease check failed (${error.message}) — standing by instead of risking a split-brain.`);
+        startStandbyMonitor();
+        return;
     }
     // Pass leaseAlreadyAcquired=true so connectBot() doesn't call acquireLease
     // a second time — the lease is already ours from the check above.

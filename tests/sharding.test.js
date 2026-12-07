@@ -347,7 +347,7 @@ test('the bot claims shards before login and limits the client to them', () => {
     assert.match(index, /startShardHeartbeatLoop/, 'the shard heartbeat publishes telemetry');
     assert.match(index, /startShardStandby/, 'a shardless node stands by instead of crashing');
     assert.ok(
-        index.indexOf('shardRuntime.applyToClient(client)') < index.indexOf('await client.login(resolvedToken)'),
+        index.indexOf('shardRuntime.applyToClient(client)') < index.indexOf('client.login(resolvedToken)'),
         'the shard list is set BEFORE login',
     );
 });

@@ -41,23 +41,34 @@ function buildPulse(client, opts = {}) {
     const nodeIdentity = resolveNodeIdentity(process.env);
     const clientObj = client || {};
     const ws = clientObj.ws || {};
-    const shards = clientObj.shards || null;
+    // discord.js v14 exposes the shard collection on `client.ws.shards`; there
+    // is no `client.shards`. Reading the old location reported every node as
+    // "0 shards" (and made a serving node look like an unassigned standby).
+    const shards = (ws && ws.shards) || clientObj.shards || null;
 
     // Gateway states a discord.js client can be in.
     const wsStatus = ws.status; // 0 = ready, 1 = connecting, 2 = reconnecting, ...
     const wsReady = Number(wsStatus) === 0;
     const wsConnecting = Number(wsStatus) === 1 || Number(wsStatus) === 2;
 
-    // discord.js exposes `client.shards` as a Collection (has .size / iterable).
+    // discord.js exposes the shard collection as a Map-like Collection. Iterate
+    // its VALUES (iterating the collection directly yields [id, shard] pairs)
+    // and compare the numeric Status enum — `status === 'ready'` never matched.
     const shardsTotal = shards ? (Number(shards.size) || 0) : 0;
     let shardsReady = 0;
     let shardsActive = 0;
     const shardIds = [];
-    if (shards && typeof shards[Symbol.iterator] === 'function') {
-        for (const shard of shards) {
-            shardIds.push(Number(shard.id));
-            if (shard.status === 'ready') shardsReady++;
-            if (shard.status === 'ready' || shard.status === 'idle') shardsActive++;
+    const values = shards && typeof shards.values === 'function'
+        ? shards.values()
+        : (shards && typeof shards[Symbol.iterator] === 'function' ? shards : null);
+    if (values) {
+        for (const shard of values) {
+            const status = Number(shard && shard.status);
+            const id = Number(shard && shard.id);
+            if (Number.isInteger(id)) shardIds.push(id);
+            if (status === 0) shardsReady++;
+            // Ready / Connecting / Reconnecting / WaitingForGuilds / Identifying / Resuming
+            if ([0, 1, 2, 6, 7, 8].includes(status)) shardsActive++;
         }
     }
     shardIds.sort((a, b) => a - b);

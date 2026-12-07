@@ -2106,6 +2106,80 @@ season pool — sn3 must not adopt sn1's lease, reuse requires name+role, sn1
 reclaims, the standby sees a same-named sn1, priority filtering, lease-held-by-
 higher-priority both ways).
 
+## Static priority failover — the "Active / No gateway" outage (fixed)
+
+The intended architecture is **single-active priority failover**: `sn1` (Primary)
+> `sn2` (Secondary) > `sn3` (Tertiary), exactly ONE node serves Discord and the
+other two hold no gateway session. This is NOT active-active. A production outage
+(2026-12-06 21:04 → 2026-12-07 13:52, ~16.8h) had `sn2` holding the active lease
+with **no gateway** while `sn1` was down — the bot was offline and `sn2`'s card
+read "Degraded / Active / No gateway / No shards assigned".
+
+### Root causes (all fixed at the source)
+
+1. **`Client.login()` destroys `client.ws` on failure.** discord.js v14
+   `Client.login()` calls `this.destroy()` when the gateway handshake throws, and
+   `WebSocketManager.connect()` reuses `_ws` when the token matches — so every
+   retry used a **destroyed** manager and could never connect. The node kept the
+   lease (so no peer could take over) and never opened a session. `index.js`
+   `resetWebSocketManager()` installs a fresh `new WebSocketManager(client)`
+   before every retry.
+2. **A failed takeover left the lease held.** `connectBot()` now bounds the
+   handshake (`FAILOVER_LOGIN_TIMEOUT_MS`, default 90s via `withTimeout`) and, on
+   any failure, releases the lease (`releaseLease(NODE_NAME, NODE_ROLE)`), resets
+   `standbyTookOver`, arms the keep-alive and returns to the standby monitor so
+   the fleet recovers instead of sitting behind a wedged node.
+3. **A live node that loses its gateway keeps the lease.** `startActiveGatewayWatchdog()`
+   steps down (release + exit) after `FAILOVER_GATEWAY_LOST_TIMEOUT_MS` (default
+   120s) without `client.isReady()`, so a healthy peer can serve.
+4. **DB error at boot → split-brain.** `startWithFailoverCheck()` used to fall
+   through to `connectBot(true)` (skipping the lease check) when the DB threw, so
+   every node could log in at once. It now **stands by and retries** — fail safe.
+   `acquireLease()` also runs `ensureLeaseTable()` inside its `try` so a DB
+   outage returns `{ acquired: false }` instead of throwing.
+5. **One missed heartbeat triggered a takeover.** `getOtherActiveNode()` and
+   `acquireLease()` now use `isHeartbeatFreshForTakeover()` with
+   `FAILOVER_HEARTBEAT_MISSES` (default **2**): a 30s heartbeat is only dead
+   after ~75s. `isHeartbeatFresh()` (1 beat) still drives the display so a late
+   pulse shows as STALE.
+6. **A stale lease made a standby look Active/Degraded.** `statusWorker`
+   `evaluateState()` ignores a lease older than `FAILOVER_LEASE_STALE_MS` (default
+   90s). The holder refreshes it on every heartbeat (30s), so a 16-hour-old lease
+   no longer marks the standby as the active node (and no longer drags the
+   gateway component down).
+7. **Every node reported 0 shards.** discord.js v14 exposes the collection on
+   `client.ws.shards`; there is no `client.shards`. `monitorPulse.buildPulse()`
+   and `sharding/runtime.shardState()` read `client.ws.shards`, iterate
+   `.values()` (iterating the Collection yields `[id, shard]` pairs) and compare
+   the **numeric** `Status` enum (`Ready = 0`) — `status === 'ready'` never
+   matched.
+8. **`SHARD_COUNT` silently enabled active-active.** `index.js`
+   `SHARDING_ENABLED = shardRuntime.enabled && !shardRuntime.config.isStatic`.
+   In static mode (default) `SHARD_COUNT` only sets how many Discord shards the
+   active node opens (`applyStaticShardCount` → `options.shards = [0..N-1]`);
+   ownership stays single-active. `SHARD_MODE=dynamic` remains the opt-in
+   active-active coordinator.
+
+### Status vocabulary
+
+`evaluateState()` adds `tier` / `tierLabel` (`Primary` / `Secondary` /
+`Tertiary`) and `eligible` (online and not serving) per node; the Stats page
+renders a tier chip plus the existing Active/Standby, gateway and shard chips.
+A healthy standby is Online/Standby, never Degraded. `dashboard/statusView.js`
+forwards `tier`, `eligible`, `shardIds`, `guildCount` and `lastHeartbeatAgeMs`.
+
+### Env vars
+
+`FAILOVER_HEARTBEAT_MISSES` (2), `FAILOVER_LOGIN_TIMEOUT_MS` (90000),
+`FAILOVER_GATEWAY_LOST_TIMEOUT_MS` (120000), `FAILOVER_LEASE_STALE_MS` (90000).
+Documented in `.env.example`.
+
+Tests: `tests/staticFailover.test.js` (17) — the 12 required scenarios (sn1
+serves / sn2 / sn3 takeover, priority reclaim, standby never logs in, atomic
+single winner, one missed beat vs two, DB outage fail-safe, static shard set
+preserved, no coordinator in static mode, non-owner cannot renew/release, stale
+lease not Active, `client.ws.shards` reporting, failed-login recovery).
+
 ## Boot diagnostics — Anti-Nuke readiness, failover webhook, standby log
 
 - **`reportAntiNukeReadiness(client)` must run AFTER `initializeManagers()`.** It
