@@ -50,6 +50,16 @@ const FAILOVER_THRESHOLD_MS = 45000;
 const HEARTBEAT_GRACE_MS = Math.max(0, FAILOVER_THRESHOLD_MS - HEARTBEAT_INTERVAL_MS);
 const MONITOR_INTERVAL_MS = 10000;
 
+// How many consecutive missed heartbeats a standby must observe before it may
+// take over. One missed beat is normal (GC pause, a slow query, a brief network
+// blip) and must NEVER trigger a failover: with the default 2, a 30s heartbeat
+// is only considered dead after ~75s (2 * 30s + 15s grace), i.e. two missed
+// beats. Configurable so an operator can trade takeover speed for stability.
+const FAILOVER_HEARTBEAT_MISSES = Math.max(
+    1,
+    parseInt(process.env.FAILOVER_HEARTBEAT_MISSES, 10) || 2,
+);
+
 /**
  * Cadence to use for the next heartbeat. While the bot is handling Discord
  * events it stays at the fast interval (failover takeover stays ~45s); once the
@@ -78,6 +88,18 @@ function currentHeartbeatIntervalMs() {
 function isHeartbeatFresh(ageMs, intervalMs) {
     const base = Number(intervalMs) > 0 ? Number(intervalMs) : HEARTBEAT_INTERVAL_MS;
     return Number(ageMs) < base + HEARTBEAT_GRACE_MS;
+}
+
+/**
+ * Stricter freshness used ONLY for takeover decisions. A standby must not take
+ * over because a single heartbeat was missed, so the holder is considered alive
+ * until it has missed `FAILOVER_HEARTBEAT_MISSES` beats (plus the same grace).
+ * Status display keeps the 1-beat `isHeartbeatFresh` so a late pulse is shown
+ * as STALE rather than silently ignored.
+ */
+function isHeartbeatFreshForTakeover(ageMs, intervalMs) {
+    const base = Number(intervalMs) > 0 ? Number(intervalMs) : HEARTBEAT_INTERVAL_MS;
+    return Number(ageMs) < base * FAILOVER_HEARTBEAT_MISSES + HEARTBEAT_GRACE_MS;
 }
 
 /**
@@ -432,7 +454,9 @@ async function getOtherActiveNode(selfNodeName, selfRole) {
     const selfPriority = ROLE_PRIORITY[selfRole] ?? 99;
     for (const row of rows) {
         const ageMs = Number(row.age_ms);
-        if (!isHeartbeatFresh(ageMs, row.heartbeat_interval_ms)) continue;
+        // A peer is still "active" until it has missed several beats; one late
+        // heartbeat must not make a standby think the fleet is leaderless.
+        if (!isHeartbeatFreshForTakeover(ageMs, row.heartbeat_interval_ms)) continue;
         const otherPriority = ROLE_PRIORITY[row.role] ?? 99;
         // Only return nodes that have HIGHER priority (lower number) than us,
         // so sn2 never steps down because sn3 became active.
@@ -538,9 +562,10 @@ async function markInactive(role) {
 }
 
 async function acquireLease(role, nodeName) {
-    await ensureLeaseTable();
-
     try {
+        // Inside the try: an unreachable database must return "not acquired"
+        // (fail safe) instead of throwing into the caller.
+        await ensureLeaseTable();
         console.log(`[FAILOVER] Attempting to acquire lease for role=${role} node=${nodeName}`);
         const insertResult = await seasonDb.execute(sql`
             INSERT INTO bot_failover_lock (id, owner_node_name, owner_role, acquired_at, last_seen)
@@ -588,9 +613,11 @@ async function acquireLease(role, nodeName) {
         // sn1 is online" symptom. So a holder is considered alive when EITHER
         // its lease is fresh OR it has a fresh heartbeat.
         const holderStatus = await getStatus(row.owner_role);
+        // Multiple missed beats are required before a lower-priority node may
+        // seize the lease; a single dropped heartbeat keeps the holder alive.
         const holderHeartbeatFresh = Boolean(holderStatus)
             && holderStatus.active
-            && isHeartbeatFresh(Number(holderStatus.age_ms), holderStatus.heartbeat_interval_ms);
+            && isHeartbeatFreshForTakeover(Number(holderStatus.age_ms), holderStatus.heartbeat_interval_ms);
 
         // Higher-priority node always reclaims the lease unconditionally.
         // sn1 > sn2 > sn3.  This makes "set NODE_ROLE=sn1 and restart" the
@@ -810,8 +837,10 @@ module.exports = {
     ROLE_PRIORITY,
     HEARTBEAT_INTERVAL_MS,
     IDLE_HEARTBEAT_INTERVAL_MS,
+    FAILOVER_HEARTBEAT_MISSES,
     currentHeartbeatIntervalMs,
     isHeartbeatFresh,
+    isHeartbeatFreshForTakeover,
     isHolderConsideredAlive,
     activityIsIdle,
     FAILOVER_THRESHOLD_MS,

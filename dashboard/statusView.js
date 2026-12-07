@@ -169,6 +169,11 @@ async function getStatusSummary() {
                 node: node ? {
                     role: node.role,
                     nodeId: node.nodeId,
+                    // Static priority tier (Primary / Secondary / Tertiary) and
+                    // whether the node is eligible to take over right now.
+                    tier: node.tier || null,
+                    tierLabel: node.tierLabel || null,
+                    eligible: Boolean(node.eligible),
                     isActive: node.isActive,
                     online: node.online,
                     healthy: node.healthy,
@@ -177,6 +182,9 @@ async function getStatusSummary() {
                     heartbeat: node.heartbeat,
                     gateway: node.gateway,
                     shards: node.shards,
+                    shardIds: node.shardIds || [],
+                    guildCount: node.guildCount == null ? null : node.guildCount,
+                    lastHeartbeatAgeMs: node.lastHeartbeatAgeMs == null ? null : node.lastHeartbeatAgeMs,
                 } : null,
             };
         }

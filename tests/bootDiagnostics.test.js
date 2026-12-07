@@ -161,7 +161,7 @@ test('both connect paths wait for the incumbent before logging in', () => {
     const calls = indexSrc.match(/await waitForIncumbentToStepDown\(lease\);/g) || [];
     assert.equal(calls.length, 2, 'connectBot() and startWithFailoverCheck() both wait');
 
-    const loginIndex = indexSrc.indexOf('await client.login(resolvedToken)');
+    const loginIndex = indexSrc.indexOf('client.login(resolvedToken)');
     const firstWait = indexSrc.indexOf('await waitForIncumbentToStepDown(lease);');
     assert.ok(firstWait > 0 && firstWait < loginIndex, 'the wait happens before client.login()');
 });
