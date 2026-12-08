@@ -774,12 +774,7 @@ function extractMusicCommands() {
 
 let _cache = null;
 function countWithAliases(commands = []) {
-    const names = new Set();
-    for (const cmd of commands) {
-        names.add(cmd.name);
-        for (const alias of cmd.aliases || []) names.add(alias);
-    }
-    return names.size;
+    return commands.reduce((total, cmd) => total + 1 + (cmd.aliases?.length || 0), 0);
 }
 
 function docsEntry(name, aliases) {

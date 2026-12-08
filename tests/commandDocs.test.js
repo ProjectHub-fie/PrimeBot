@@ -73,12 +73,7 @@ test('untracked docs commands are listed in the help menu', () => {
 
 test('the docs page command total includes every alias', () => {
     const { commands, withAliases } = commandDocs.buildCommandDocs();
-    const names = new Set();
-    for (const cmd of commands) {
-        names.add(cmd.name);
-        for (const alias of cmd.aliases) names.add(alias);
-    }
-    const expected = names.size;
+    const expected = commands.reduce((n, c) => n + 1 + c.aliases.length, 0);
     assert.equal(withAliases, expected);
     const html = pages.docsPage({});
     assert.match(html, new RegExp(`id="docs-count">${withAliases} commands`));

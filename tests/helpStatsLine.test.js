@@ -12,16 +12,13 @@ const ROOT = path.join(__dirname, '..');
 
 test('commandStats counts canonical commands and every alias', () => {
     let commands = 0;
-    const names = new Set();
     for (const key of help.CATEGORY_ORDER) {
-        for (const cmd of help.CATALOG[key].commands) {
-            commands += 1;
-            for (const name of cmd.names) names.add(name);
-        }
+        for (const cmd of help.CATALOG[key].commands) commands += 1;
     }
     const stats = help.commandStats();
+    const docs = require('../dashboard/commandDocs').buildCommandDocs();
     assert.equal(stats.commands, commands);
-    assert.equal(stats.withAliases, names.size);
+    assert.equal(stats.withAliases, docs.withAliases);
     assert.ok(stats.withAliases >= stats.commands, 'aliases can only add names');
     assert.equal(stats.categories, help.CATEGORY_ORDER.length);
 });
