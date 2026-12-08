@@ -380,7 +380,7 @@ test('developer category lists every compile subcommand', () => {
 });
 
 test('the help menu renders the Utility category and its commands', () => {
-    const text = prefixHelp.mainMenuText({ prefix: '$', servers: 1 });
+    const text = prefixHelp.categoryText('special', { prefix: '$', servers: 1 });
     assert.match(text, /Utility/);
     const categoryText = prefixHelp.categoryText('utility', { prefix: '$', servers: 1 });
     for (const name of UTILITY_COMMANDS) assert.ok(categoryText.includes(`\`${name}\``), `lists ${name}`);

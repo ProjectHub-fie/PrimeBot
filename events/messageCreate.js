@@ -1601,9 +1601,9 @@ module.exports = {
 
                 case "commands": {
                     // `$commands [category]` — category browser.
-                    const { CATEGORY_ORDER: _catOrder, showPrefixCategoryHelp: _showCat } = require('../utils/prefixHelp');
+                    const { CATALOG: _catCatalog, showPrefixCategoryHelp: _showCat } = require('../utils/prefixHelp');
                     const _reqCat = args[0]?.toLowerCase();
-                    if (_reqCat && _catOrder.includes(_reqCat)) {
+                    if (_reqCat && _catCatalog[_reqCat]) {
                         return _showCat(message, _reqCat, prefix);
                     }
                     return _showCat(message, null, prefix);
@@ -1615,7 +1615,7 @@ module.exports = {
                     // category browser. Plays a short loading sequence before
                     // revealing the menu (or a specific category's commands).
                     const {
-                        CATEGORY_ORDER,
+                        CATALOG,
                         showPrefixCategoryHelp,
                         buildHelpPayload,
                         mainMenuText,
@@ -1643,7 +1643,7 @@ module.exports = {
                     }
 
                     // Specific category requested → show that category's commands.
-                    if (requestedCategory && CATEGORY_ORDER.includes(requestedCategory)) {
+                    if (requestedCategory && CATALOG[requestedCategory]) {
                         await animMsg?.delete().catch(() => {});
                         return showPrefixCategoryHelp(message, requestedCategory, prefix);
                     }
@@ -4906,17 +4906,12 @@ module.exports = {
                 case "ticket":
                     return message.reply('🎫 Ticket feature can only be used by dashboard. Configure ticket panels from the PrimeBot dashboard (🎫 Tickets tab).');
 
-                // YouTube Notifications — configurable only from the dashboard.
+                // YouTube Notifications — configurable from Discord (prefix)
+                // and the dashboard. Both surfaces edit the same table.
                 case "youtube":
                 case "yt": {
-                    const ytBase = (config.website || process.env.DASHBOARD_BASE_URL || 'https://primebot-online.vercel.app').replace(/\/$/, '');
-                    const ytEmbed = new EmbedBuilder()
-                        .setColor(0xFF0000)
-                        .setTitle('🎬 YouTube Notifications')
-                        .setDescription('🎬 YouTube Notifications are configured from the PrimeBot dashboard (Server settings → 🎬 YouTube). Subscribe to creators, choose the announcement channel and customize the embed there.')
-                        .addFields({ name: 'Configure it', value: `[Open the PrimeBot dashboard](${ytBase})`, inline: false })
-                        .setFooter({ text: `PrimeBot v${config.version}` });
-                    return message.reply({ embeds: [ytEmbed] });
+                    const { handleYoutubePrefix } = require('../utils/youtube/youtubeCommands');
+                    return handleYoutubePrefix({ client, message, args, prefix });
                 }
                 // About Command
                 case "si":

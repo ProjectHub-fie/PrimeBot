@@ -3,7 +3,7 @@ const { scheduleComponentExpiry } = require('../utils/stabilityUtils');
 const { emoji } = require('../utils/emoji');
 const {
     CATALOG,
-    CATEGORY_ORDER,
+    MENU_ORDER,
     buildHelpPayload,
     mainMenuText,
     categoryTitle,
@@ -45,7 +45,7 @@ module.exports = {
                 .setDescription('Choose a specific category to view')
                 .setRequired(false)
                 .addChoices(
-                    ...CATEGORY_ORDER.map(key => ({ name: CATALOG[key].label, value: key })),
+                    ...MENU_ORDER.map(key => ({ name: CATALOG[key].label, value: key })),
                 )),
 
     async execute(interaction) {

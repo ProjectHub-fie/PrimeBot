@@ -8,6 +8,7 @@ const {
     CATALOG,
     hasBetaCommands,
     CATEGORY_ORDER,
+    MENU_ORDER,
     mainMenuEmbed,
     categoryEmbed,
     categorySelectRow,
@@ -32,7 +33,7 @@ const client = {
 };
 
 test('prefix and sash category catalogs carry no category descriptions', () => {
-    for (const key of CATEGORY_ORDER) {
+    for (const key of [...new Set([...CATEGORY_ORDER, ...MENU_ORDER])]) {
         const cat = CATALOG[key];
         assert.ok(cat, `missing category ${key}`);
         assert.equal(cat.description, undefined, `${key} must not carry a category description`);
@@ -48,9 +49,9 @@ test('the help main menu is the stats line plus the category lines', () => {
     assert.match(lines[2], /^\*\*Servers\*\*: \d+$/);
     assert.equal(lines[3], '', 'a blank line separates the stats block from the categories');
     const betaLegendLines = hasBetaCommands() ? 2 : 0;
-    assert.equal(lines.length, CATEGORY_ORDER.length + 4 + betaLegendLines);
-    for (let i = 0; i < CATEGORY_ORDER.length; i++) {
-        const key = CATEGORY_ORDER[i];
+    assert.equal(lines.length, MENU_ORDER.length + 4 + betaLegendLines);
+    for (let i = 0; i < MENU_ORDER.length; i++) {
+        const key = MENU_ORDER[i];
         assert.equal(lines[i + 4], `${categoryIcon(key)} ${CATEGORY_SEPARATOR} ${CATALOG[key].label}`);
     }
     assert.equal(menu.data.fields, undefined);
@@ -82,7 +83,7 @@ test('the Anti-Nuke category lists antinuke for the slash help surface', () => {
 
 test('the category select has labels and emoji but no descriptions', () => {
     const options = categorySelectRow().toJSON().components[0].options;
-    assert.equal(options.length, CATEGORY_ORDER.length);
+    assert.equal(options.length, MENU_ORDER.length);
     for (const option of options) {
         assert.match(option.label, /^–> /);
         assert.ok(option.emoji);
@@ -184,7 +185,7 @@ test('every help update path uses V2 payloads, never legacy embeds', () => {
 });
 
 test('every help category builds a valid V2 payload with the exact format', () => {
-    for (const key of CATEGORY_ORDER) {
+    for (const key of [...new Set([...CATEGORY_ORDER, ...MENU_ORDER])]) {
         const payload = buildHelpPayload({
             title: categoryTitle(key),
             text: categoryText(key),
@@ -206,6 +207,6 @@ test('category titles and lines use the exact –> separator', () => {
     assert.equal(categoryTitle('general'), `${categoryIcon('general')} –> General`);
     const menuLines = mainMenuText().split('\n');
     const firstCategory = menuLines.indexOf('') + 1;
-    assert.equal(menuLines[firstCategory], `${categoryIcon('general')} –> General`);
+    assert.equal(menuLines[firstCategory], `${categoryIcon('core')} –> Core`);
     assert.match(categoryText('general'), /`help`/);
 });

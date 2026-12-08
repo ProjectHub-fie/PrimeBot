@@ -200,9 +200,10 @@ test('the prefix switch wires cp / rm / mkdir / hmkdir', () => {
     assert.match(src, /ManageChannels/);
 });
 
-test('the help menu lists the channel commands in the Extra category', () => {
+test('the help menu lists the channel commands in the Channel category', () => {
     const help = require('../utils/prefixHelp');
-    assert.ok(help.CATEGORY_ORDER.includes('extra'), 'Extra category missing from the menu');
+    assert.ok(help.CATEGORY_ORDER.includes('extra'), 'Channel category missing from the menu');
+    assert.equal(help.CATALOG.extra.label, 'Channel');
     const extraText = help.categoryText('extra');
     for (const name of ['cp', 'cv', 'mkdir', 'hmkdir']) {
         assert.ok(extraText.includes(name), `Extra help missing ${name}: ${extraText}`);

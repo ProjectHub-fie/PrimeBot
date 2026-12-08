@@ -866,7 +866,8 @@ test('the AI category is part of the help menu and lists its subcommands', () =>
     assert.ok(help.CATEGORY_ORDER.includes('invite'), 'invite category missing from the menu order');
     assert.ok(help.categoryText('invite').includes('invite'));
     // The main menu (and therefore the Sash menu) lists the AI category.
-    assert.ok(help.mainMenuText().includes('AI Assistant'));
+    assert.ok(help.CATALOG.special.members.includes('ai'));
+    assert.ok(help.categoryText('special').includes('AI Assistant'));
 });
 
 test('the prefix handler routes short admin forms through the shortcut parser', () => {

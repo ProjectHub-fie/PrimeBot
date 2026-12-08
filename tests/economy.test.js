@@ -897,25 +897,46 @@ test('a database failure propagates instead of silently changing a balance', asy
 });
 
 // ── Help & docs ────────────────────────────────────────────────────────────
-test('the help menu has a dedicated Economy category with every command', async () => {
+test('the help menu has dedicated Economy and Shop categories', async () => {
     const help = require('../utils/prefixHelp');
-    assert.ok(help.CATALOG.economy);
-    assert.ok(help.CATEGORY_ORDER.includes('economy'));
-    const names = new Set(help.CATALOG.economy.commands.flatMap((cmd) => cmd.names));
-    for (const expected of ['balance', 'daily', 'deposit', 'pay', 'work', 'shop', 'buy', 'inventory', 'pet', 'scratchcard', 'achievements', 'economy']) {
-        assert.ok(names.has(expected), `missing ${expected}`);
+    for (const key of ['economy', 'shop']) {
+        assert.ok(help.CATALOG[key], `${key} category missing`);
+        assert.ok(help.CATEGORY_ORDER.includes(key), `${key} missing from the menu order`);
+        assert.ok(help.categoryIcon(key), `${key} category has no emoji`);
     }
-    const text = economyHelp().data.description;
-    assert.match(text, /global/i);
-    assert.match(text, /no real-world value/i);
+
+    const economyNames = new Set(help.CATALOG.economy.commands.flatMap((cmd) => cmd.names));
+    for (const expected of ['balance', 'daily', 'deposit', 'pay', 'work', 'pet', 'scratchcard', 'achievements', 'economy']) {
+        assert.ok(economyNames.has(expected), `missing ${expected}`);
+    }
+    const shopNames = new Set(help.CATALOG.shop.commands.flatMap((cmd) => cmd.names));
+    for (const expected of ['shop', 'buy', 'sell', 'inventory', 'use', 'gift', 'iteminfo']) {
+        assert.ok(shopNames.has(expected), `shop missing ${expected}`);
+    }
+    for (const moved of ['shop', 'buy', 'sell', 'inventory', 'use', 'gift', 'iteminfo']) {
+        assert.ok(!economyNames.has(moved), `${moved} must not remain in Economy`);
+    }
+
+    const economyText = economyHelp().data.description;
+    assert.match(economyText, /global/i);
+    assert.match(economyText, /no real-world value/i);
+    const shopText = help.categoryText('shop', { prefix: '$', servers: 1 });
+    assert.match(shopText, /Shop categories/);
+    assert.match(shopText, /Consumables/);
+    assert.match(shopText, /Coffee/);
+    assert.match(shopText, /no real-world value/i);
 });
 
-test('/docs lists the full economy surface', async () => {
+test('/docs lists the economy and shop surfaces', async () => {
     const { commands } = commandDocs.buildCommandDocs();
     const economy = commands.filter((command) => command.category === 'Economy');
-    assert.ok(economy.length >= 40, `only ${economy.length} economy docs entries`);
-    for (const expected of ['balance', 'daily', 'work', 'shop', 'adoptpet', 'scratchcard', 'economy']) {
+    assert.ok(economy.length >= 30, `only ${economy.length} economy docs entries`);
+    for (const expected of ['balance', 'daily', 'work', 'adoptpet', 'scratchcard', 'economy']) {
         assert.ok(economy.some((command) => command.name === expected), `docs missing ${expected}`);
+    }
+    const shop = commands.filter((command) => command.category === 'Shop');
+    for (const expected of ['shop', 'buy', 'sell', 'inventory', 'use', 'gift', 'iteminfo']) {
+        assert.ok(shop.some((command) => command.name === expected), `docs missing shop/${expected}`);
     }
 });
 

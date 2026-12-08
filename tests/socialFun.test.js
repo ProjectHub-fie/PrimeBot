@@ -704,7 +704,7 @@ test('category icons use the configured custom emojis', () => {
 });
 
 test('the new categories appear in the rendered help menu', () => {
-    const text = prefixHelp.mainMenuText({ prefix: '$', servers: 3 });
+    const text = prefixHelp.categoryText('special', { prefix: '$', servers: 3 });
     assert.match(text, /Social Interaction/);
     assert.match(text, /Funny & Random/);
 

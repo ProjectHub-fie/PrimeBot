@@ -31,9 +31,9 @@ async function showMainHelpUpdate(interaction) {
  * Helper function to show category help for button interactions
  */
 function buildSashCategories(prefix) {
-    const { CATALOG, CATEGORY_ORDER, categoryIcon, CATEGORY_SEPARATOR } = require('../utils/prefixHelp');
+    const { CATALOG, CATEGORY_ORDER, MENU_ORDER, categoryIcon, CATEGORY_SEPARATOR } = require('../utils/prefixHelp');
     const out = {};
-    for (const key of CATEGORY_ORDER) {
+    for (const key of [...MENU_ORDER, ...CATEGORY_ORDER]) {
         const cat = CATALOG[key];
         if (!cat) continue;
         out[key] = {
@@ -41,7 +41,8 @@ function buildSashCategories(prefix) {
             label: `${CATEGORY_SEPARATOR} ${cat.label}`,
             title: `${categoryIcon(key, cat.icon)} ${CATEGORY_SEPARATOR} ${cat.label}`,
             color: cat.color,
-            fields: cat.commands.map(c => {
+            members: cat.members || [],
+            fields: (cat.commands || []).map(c => {
                 // A row with `display` documents one subcommand (e.g.
                 // "invite config") — show that, and only list aliases for the
                 // canonical row so subcommand rows don't repeat them.
@@ -61,7 +62,7 @@ async function showSashHelp(interaction, page) {
     const category = page || 'main';
     const prefix = config.prefix;
     const SASH_CATEGORIES = buildSashCategories(prefix);
-    const ORDER = Object.keys(SASH_CATEGORIES);
+    const ORDER = require('../utils/prefixHelp').MENU_ORDER;
     const {
         buildHelpPayload,
         mainMenuText,
@@ -126,10 +127,26 @@ async function showSashHelp(interaction, page) {
         return;
     }
 
+    const memberRows = [];
+    if (cat.members?.length) {
+        for (let i = 0; i < cat.members.length; i += 5) {
+            memberRows.push(new ActionRowBuilder().addComponents(
+                cat.members.slice(i, i + 5).map((memberKey) => {
+                    const member = SASH_CATEGORIES[memberKey];
+                    return new ButtonBuilder()
+                        .setCustomId(`help_sash_${memberKey}`)
+                        .setLabel((member?.label || memberKey).slice(0, 80))
+                        .setStyle(ButtonStyle.Secondary)
+                        .setEmoji(member?.icon || categoryIcon(memberKey));
+                })
+            ));
+        }
+    }
+
     await interaction.update(buildHelpPayload({
         title: categoryTitle(category),
         text: categoryText(category, { prefix, client: interaction.client }),
-        rows: [backButton],
+        rows: [...memberRows, backButton],
     }));
     scheduleComponentExpiry(interaction.message);
 }
@@ -683,7 +700,7 @@ module.exports = {
                         if (category === 'back') {
                             // Show main help menu
                             await showMainHelpUpdate(interaction);
-                        } else if (require('../utils/prefixHelp').CATEGORY_ORDER.includes(category)) {
+                        } else if (Object.prototype.hasOwnProperty.call(require('../utils/prefixHelp').CATALOG, category)) {
                             // Show category help
                             await showCategoryHelpUpdate(interaction, category);
                         } else if (category === 'prefix' || category === 'sash') {

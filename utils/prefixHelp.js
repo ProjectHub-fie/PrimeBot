@@ -10,6 +10,7 @@ const {
 } = require('discord.js');
 const config = require('../config');
 const { ALL: GAME_ALL, GROUPS_BY_KEY: GAME_GROUPS_BY_KEY, GROUPS: GAME_GROUP_ORDER, GIVEAWAY } = require('./games/constants');
+const economyCatalog = require('../shared/economyCatalog');
 
 const GAME_ENTRIES = Object.entries(GAME_ALL).map(([name, meta]) => ({
     names: [name, ...(meta.aliases || [])],
@@ -22,6 +23,42 @@ const GIVEAWAY_ENTRIES = Object.entries(GIVEAWAY).map(([name, meta]) => ({
     args: meta.usage || '',
     desc: meta.desc,
 }));
+
+const ECONOMY_GROUPS = [
+    { label: 'Wallet & Banking', names: ['balance', 'daily', 'weekly', 'monthly', 'deposit', 'withdraw', 'pay', 'transactions'] },
+    { label: 'Jobs & Activities', names: ['job', 'work', 'beg', 'fish', 'mine', 'hunt', 'farm', 'collect', 'craft', 'quest'] },
+    { label: 'Pets & Collections', names: ['pet', 'adoptpet', 'petshop', 'feed', 'playpet', 'trainpet', 'collection'] },
+    { label: 'Economy Games', names: ['scratchcard', 'treasure'] },
+    { label: 'Progression', names: ['economylevel', 'achievements'] },
+    { label: 'Overview & Administration', names: ['economy', 'economy leaderboard', 'economy game', 'economy setup', 'economy set|grant|remove', 'economy reset|resetall', 'economy logs'] },
+];
+const ECONOMY_CONTENT = [
+    '**Prime Credits (PRC)** are a global, entertainment-only currency — one account across every server, with no real-world value.',
+];
+
+const SHOP_ENTRIES = [
+    { names: ['shop'], args: '[category]', desc: 'Browse the PRC shop by category' },
+    { names: ['buy'], args: '<item> [qty]', desc: 'Buy an item into your global inventory' },
+    { names: ['sell'], args: '<item> [qty]', desc: 'Sell an item you own' },
+    { names: ['inventory', 'inv', 'items'], args: '[page]', desc: 'View your global inventory' },
+    { names: ['use'], args: '<item>', desc: 'Use a usable item' },
+    { names: ['gift'], args: '@user <item> [qty]', desc: 'Gift an item to another member' },
+    { names: ['iteminfo', 'item'], args: '<item>', desc: 'View item details' },
+];
+const SHOP_GROUPS = [
+    { label: 'Browse & Buy', names: ['shop', 'buy', 'iteminfo'] },
+    { label: 'Inventory', names: ['inventory', 'sell', 'use'] },
+    { label: 'Gifting', names: ['gift'] },
+];
+const SHOP_CONTENT = [
+    '**Shop categories**',
+    ...Object.entries(economyCatalog.ITEM_CATEGORIES).map(([key, label]) => {
+        const items = economyCatalog.itemsByCategory(key).map(item => item.name).join(', ');
+        return `• **${label}** — ${items}`;
+    }),
+    '',
+    'All purchases use PRC and are stored on your global account. PRC has no real-world value.',
+];
 
 const GAME_GROUPS = GAME_GROUP_ORDER
     .map(group => ({ label: group.label, names: GAME_GROUPS_BY_KEY[group.key].names }))
@@ -69,7 +106,7 @@ function musicEntries() {
 //   • Moderation         — mod tools + self-roles ($role) + $beta
 //   • Automation         — auto-reactions & auto-responder
 //   • Anti-Nuke          — Anti-Nuke protection
-//   • Extra              — quick channel/category management ($cp/$cv/$mkdir/$hmkdir)
+//   • Channel            — quick channel/category management ($cp/$cv/$mkdir/$hmkdir)
 //   • Administration     — feature configuration
 //
 // Excluded by design: broadcast, session ($ses), sync, tokentest, test, np/noprefix,
@@ -183,6 +220,16 @@ const CATALOG = {
         commands: GAME_ENTRIES,
     },
 
+    shop: {
+        icon: 'shop',
+        label: 'Shop',
+        title: 'Prime Credits Shop',
+        color: config.colors.Gold,
+        groups: SHOP_GROUPS,
+        content: SHOP_CONTENT,
+        commands: SHOP_ENTRIES,
+    },
+
     giveaway: {
         icon: 'welc',
         label: 'Giveaways',
@@ -196,6 +243,8 @@ const CATALOG = {
         label: 'Economy',
         title: 'Prime Credits — Global Economy',
         color: config.colors.Gold,
+        groups: ECONOMY_GROUPS,
+        content: ECONOMY_CONTENT,
         commands: [
             { names: ['balance', 'bal', 'wallet'], args: '[@user]', desc: 'View your global PRC wallet and bank (shared across every server)' },
             { names: ['daily'], desc: 'Claim the global daily reward' },
@@ -216,13 +265,6 @@ const CATALOG = {
             { names: ['collect'], desc: 'Collect resources' },
             { names: ['craft'], args: '[item]', desc: 'Craft an item from materials' },
             { names: ['quest', 'quests'], args: '[claim <id>]', desc: 'View or claim daily quests' },
-            { names: ['shop'], args: '[category]', desc: 'Browse the shop' },
-            { names: ['buy'], args: '<item> [qty]', desc: 'Buy an item' },
-            { names: ['sell'], args: '<item> [qty]', desc: 'Sell an item you own' },
-            { names: ['inventory', 'inv', 'items'], args: '[page]', desc: 'View your global inventory' },
-            { names: ['use'], args: '<item>', desc: 'Use a usable item' },
-            { names: ['gift'], args: '@user <item> [qty]', desc: 'Gift an item to another member' },
-            { names: ['iteminfo', 'item'], args: '<item>', desc: 'View item details' },
             { names: ['pet'], desc: 'View your active pet' },
             { names: ['adoptpet'], args: '<pet> [name]', desc: 'Adopt a pet' },
             { names: ['petshop'], desc: 'Browse available pets' },
@@ -348,7 +390,13 @@ const CATALOG = {
         title: 'Birthday Celebrations',
         color: config.colors.success,
         commands: [
-            { names: ['birthday', 'bday'], args: '<set|remove|list|check|channel|role>', desc: 'Birthday celebration system' },
+            { names: ['birthday', 'bday'], display: 'birthday', desc: 'Birthday overview and command help' },
+            { names: ['birthday'], display: 'birthday set', args: '<MM/DD/YYYY>', desc: 'Set your birthday (year optional)' },
+            { names: ['birthday'], display: 'birthday remove', desc: 'Remove your birthday' },
+            { names: ['birthday'], display: 'birthday list', desc: 'List birthdays in the server' },
+            { names: ['birthday'], display: 'birthday check', args: '[@user]', desc: 'Check your or another member\'s birthday' },
+            { names: ['birthday'], display: 'birthday channel', args: '[#channel]', desc: 'Set the announcement channel (Manage Server)' },
+            { names: ['birthday'], display: 'birthday role', args: '[@role]', desc: 'Set the birthday role (Manage Server)' },
         ],
     },
 
@@ -405,8 +453,8 @@ const CATALOG = {
 
     extra: {
         icon: 'extra',
-        label: 'Extra',
-        title: 'Extra — Channel & Category Tools',
+        label: 'Channel',
+        title: 'Channel & Category Tools',
         color: config.colors.secondary,
         commands: [
             { names: ['cp', 'createchannel'], args: '<name> [private|public] [category]', desc: 'Create a text channel — public or private, optionally inside a category' },
@@ -463,7 +511,14 @@ const CATALOG = {
         title: 'YouTube Notifications',
         color: config.colors.error,
         commands: [
-            { names: ['youtube', 'yt'], desc: 'YouTube notifications (dashboard-only)' },
+            { names: ['youtube', 'yt'], display: 'youtube', desc: 'YouTube notifications overview' },
+            { names: ['youtube'], display: 'youtube list', desc: 'List subscribed creators' },
+            { names: ['youtube'], display: 'youtube add', args: '<channel|@handle|UC…> [#channel]', desc: 'Subscribe a creator' },
+            { names: ['youtube'], display: 'youtube remove', args: '<id|name|UC…>', desc: 'Unsubscribe a creator' },
+            { names: ['youtube'], display: 'youtube channel', args: '<#channel> | <id|name> <#channel>', desc: 'Set announcement channel(s)' },
+            { names: ['youtube'], display: 'youtube enable|disable|pause|resume', args: '<id|name>', desc: 'Toggle one subscription' },
+            { names: ['youtube'], display: 'youtube test', args: '<id|name> [#channel]', desc: 'Send a test announcement' },
+            { names: ['youtube'], display: 'youtube status', desc: 'Health and recent announcements' },
         ],
     },
 
@@ -493,7 +548,41 @@ const CATALOG = {
     },
 };
 
-const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'social', 'funny', 'utility', 'economy', 'giveaway', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
+const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'social', 'funny', 'utility', 'economy', 'shop', 'giveaway', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
+
+// Two superset categories group the full catalog for the top-level help menu.
+// `CATEGORY_ORDER` stays the full list so every category page remains directly
+// addressable (`$help economy`), while the menu/select/Sash surfaces show only
+// Core and Special.
+const CORE_CATEGORY_KEYS = [
+    'general', 'information', 'leveling', 'giveaway', 'invite', 'birthdays',
+    'music', 'tickets', 'youtube', 'welcome', 'moderation', 'antinuke',
+    'automation', 'developer', 'admin',
+];
+const SPECIAL_CATEGORY_KEYS = CATEGORY_ORDER.filter(key => !CORE_CATEGORY_KEYS.includes(key));
+const MENU_ORDER = ['core', 'special'];
+
+function buildSupersetCategory(key, label, title, icon, color, memberKeys) {
+    // A superset is a directory of real categories, not a flattened command
+    // dump: its page lists the member categories (with their emoji) and the
+    // select/button surfaces let the user drill into each one.
+    return {
+        icon,
+        label,
+        title,
+        color,
+        directory: true,
+        members: memberKeys.filter(memberKey => CATALOG[memberKey]),
+        commands: [],
+    };
+}
+
+CATALOG.core = buildSupersetCategory(
+    'core', 'Core', 'Core Features', 'home', config.colors.primary, CORE_CATEGORY_KEYS,
+);
+CATALOG.special = buildSupersetCategory(
+    'special', 'Special', 'Special Features', 'premium', config.colors.secondary, SPECIAL_CATEGORY_KEYS,
+);
 
 const BETA_TAG = '🧪';
 
@@ -521,7 +610,7 @@ function hasBetaCommands() {
 
 // Pure category list (embeds use this; the beta legend would break their line count).
 function categoryLines() {
-    return CATEGORY_ORDER.map(categoryLine).filter(Boolean);
+    return MENU_ORDER.map(categoryLine).filter(Boolean);
 }
 
 /**
@@ -596,6 +685,10 @@ function categoryCommandNames(category, options = {}) {
 
 function categoryText(category, options = {}) {
     const cat = CATALOG[category];
+    if (cat && cat.directory) {
+        const lines = cat.members.map(categoryLine).filter(Boolean).join('\n');
+        return `${helpStatsLine(options)}\n\n${lines}`;
+    }
     const names = categoryCommandNames(category, options);
 
     // Categories may declare `groups` (e.g. Games) — render one section per
@@ -612,11 +705,17 @@ function categoryText(category, options = {}) {
         }
         const rest = names.filter(name => !shown.has(name));
         if (rest.length) sections.push(`**More**\n${rest.map(name => `\`${name}\``).join(', ')}`);
-        return `${helpStatsLine(options)}\n\n${sections.join('\n\n')}`;
+        const text = `${helpStatsLine(options)}\n\n${sections.join('\n\n')}`;
+        return cat && Array.isArray(cat.content) && cat.content.length
+            ? `${text}\n\n${cat.content.join('\n')}`
+            : text;
     }
 
     const list = names.map(name => `\`${name}\``).join(', ') || 'No commands found for this category.';
-    return `${helpStatsLine(options)}\n\n${list}`;
+    const text = `${helpStatsLine(options)}\n\n${list}`;
+    return cat && Array.isArray(cat.content) && cat.content.length
+        ? `${text}\n\n${cat.content.join('\n')}`
+        : text;
 }
 
 function categoryEmbed(category, prefix, options = {}) {
@@ -624,7 +723,7 @@ function categoryEmbed(category, prefix, options = {}) {
     if (!CATALOG[category]) {
         return linixEmbed()
             .t(categoryTitle(category))
-            .d(`The category "${category}" was not found. Available categories: ${CATEGORY_ORDER.join(', ')}`)
+            .d(`The category "${category}" was not found. Available categories: ${MENU_ORDER.join(', ')}`)
             .f('PrimeBot Help');
     }
 
@@ -640,12 +739,19 @@ function mainMenuEmbed(prefix, client, options = {}) {
 }
 
 function categorySelectRow(currentCategory = null, customId = 'help_select') {
+    let menuKeys = MENU_ORDER;
+    if (currentCategory && CATALOG[currentCategory]?.members) {
+        menuKeys = CATALOG[currentCategory].members;
+    } else if (currentCategory) {
+        const parent = MENU_ORDER.find(key => (CATALOG[key]?.members || []).includes(currentCategory));
+        if (parent) menuKeys = CATALOG[parent].members;
+    }
     return new ActionRowBuilder()
         .addComponents(
             new StringSelectMenuBuilder()
                 .setCustomId(customId)
                 .setPlaceholder('Select a command category')
-                .addOptions(CATEGORY_ORDER.map(k => {
+                .addOptions(menuKeys.map(k => {
                     const cat = CATALOG[k];
                     return {
                         // The select renders its emoji before the label, so the
@@ -819,6 +925,9 @@ module.exports = {
     categoryLines,
     buildHelpPayload,
     CATEGORY_ORDER,
+    MENU_ORDER,
+    CORE_CATEGORY_KEYS,
+    SPECIAL_CATEGORY_KEYS,
     BETA_FEATURES,
     isBeta,
     commandField,
