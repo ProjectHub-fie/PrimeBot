@@ -2618,3 +2618,69 @@ A per-server `/guild/:guildId/integrations` page (sidebar **Integrations**, top-
 - **Permissions:** `integration_permissions(guild_id, permission, enabled)` with keys `read|execute|manage|webhooks|logs|shell`; enforced by `requireIntegrationPermission()` on every API route (not just hidden in the UI). Owner-only shell template/kill-switch routes use `botRoles.isConfigOwner`.
 - **Guild isolation:** every repo function takes `guildId` and binds it in SQL; credential reads JOIN `integrations` on `guild_id`; guild ids come only from the authenticated route. Tested in `tests/integrationRepo.test.js`.
 - **Tests:** `tests/integrationRepo.test.js` (11), `tests/integrationSecurity.test.js` (40), `tests/integrationHttp.test.js` (37). The security suite stubs only the repo module (no Postgres) and injects the transport/DNS seams so the real guards run without network. **Gotcha:** a new API route must be added to the `ROUTES` list in `integrationHttp.test.js` or its 401 guard is untested.
+## Utility prefix commands (audit-first)
+
+A **Utility** help category was added after auditing every proposed command
+against the existing prefix system. **Nothing was duplicated**: commands that
+already existed keep their implementation and their original help category.
+
+| Proposed | Audit result | Action |
+|---|---|---|
+| `afk` | Missing | Added (`utils/utility`) |
+| `steal` | Existing — separate `events/stealCommand.js` listener + `utils/stealEmoji.js` | Preserved; added to the Utility help list (it had no help entry) |
+| `remind` | Missing | Added (persisted) |
+| `poll` | Existing (`games`, interactive timer) | Preserved in Games — **not** duplicated |
+| `avatar` / `banner` | Missing | Added |
+| `userinfo` | Missing | Added |
+| `serverinfo` | Existing (`si`/`serverinfo`/`server`) | Preserved in Information |
+| `membercount` | Missing | Added |
+| `roleinfo` / `channelinfo` | Missing | Added |
+| `firstmessage` | Missing | Added |
+| `snipe` | Existing (`client.snipeManager`) | Preserved in Moderation |
+| `editsnipe` | Missing (manager stored deletions only) | Added + `SnipeManager.storeEdit` wired in `messageUpdate` |
+| `ping` | Existing (already separates RTT from gateway ping) | Preserved in Information |
+| `uptime` / `botinfo` | Missing | Added |
+| `invite` (bot link) | Name taken by invite tracking; link only existed as `/invite` | Added as `botinvite` (+`invitebot`, `addbot`) |
+| `calculate` | Missing | Added (hand-written parser, **no eval/Function**) |
+| `translate` | Missing (`$ai translate` is an AI subcommand, not a translator) | Added |
+
+- **Dispatcher:** `utils/utility/index.js` (`handleCommand`, `handleMessage`,
+  `initialize`). Every command is one `case` group in
+  `events/messageCreate.js` → `handleCommand`; nothing is registered as a slash
+  command (`commands/` and `deploy-commands.js` untouched).
+- **AFK** (`utils/utility/store.js`): in-memory cache + `utility_afk` table, so
+  the message hot path performs **zero** queries. `handleMessage` (called before
+  command dispatch) clears the status on the next message and notifies people
+  who mention an AFK member (60s per-channel-per-user cooldown, max 3 per
+  message). Optional duration (`$afk lunch 30m`).
+- **Reminders:** persisted in `utility_reminders`, scheduled with **per-reminder
+  timers** (no polling loop, so Neon can suspend). Delivery claims the row
+  atomically (`UPDATE … WHERE delivered_at IS NULL`) before sending, so two
+  shard nodes can never deliver twice; DM first, channel mention fallback, then
+  `delivery='failed'`. `initialize(client)` runs from `events/ready.js`.
+- **Storage:** the existing COMMUNITY pool (`server/communityDb.js` →
+  `COMMUNITY_DATABASE_URL` → `FALLBACK_DATABASE_URL` → `DATABASE_URL`). No new
+  pool, no new database; DDL memoized with `server/schemaBootstrap`.
+- **`editsnipe`:** `utils/snipeManager.js` gained a bounded (`maxEntries=1000`)
+  `lastEdited` map + `storeEdit`/`getEdit`; `events/messageUpdate.js` records
+  the edit. An uncached "before" is reported as unknown, never invented.
+- **`calculate`:** recursive-descent parser (`utils/utility/math.js`) supporting
+  `+ - * / % ^`, parentheses, unary signs, `sqrt/abs/round/floor/ceil/log/ln`,
+  `pi`/`e`; length/depth/exponent caps; division by zero and non-finite results
+  rejected.
+- **`translate`:** validated language table (`normalizeLanguage`); uses
+  `TRANSLATE_API_URL` (LibreTranslate-compatible, optional
+  `TRANSLATE_API_KEY`) when set, else the existing AI providers. Keys are never
+  rendered or logged; every failure message is generic.
+- **Help:** `CATALOG.utility` (icon `utility` → custom emoji
+  `<:utility:1232983033871728651>`, static) sits after Funny & Random.
+  `CATEGORY_ORDER` is now 21 categories — the Sash menu puts the
+  "Back to Categories" button in the last category row when it has spare slots
+  (Discord's 5-row cap). The Developer category now lists `compile run`,
+  `compile languages` and `compile help`.
+- **Tests:** `tests/utility.test.js` (66) — registry/aliases/no-duplicates,
+  prefix-switch and prefix-only audits, help + emoji + docs, every command,
+  AFK auto-return/mentions/expiry, reminder validation/persistence/claim/delivery
+  fallbacks, calculator safety (incl. an `eval` source audit), translation
+  validation/not-configured/provider/LibreTranslate, cooldowns, bounded state and
+  the snipe manager.

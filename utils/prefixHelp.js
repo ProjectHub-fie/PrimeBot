@@ -164,6 +164,30 @@ const CATALOG = {
         ],
     },
 
+    utility: {
+        icon: 'utility',
+        label: 'Utility',
+        title: 'Utility',
+        color: config.colors.primary,
+        commands: [
+            { names: ['afk'], args: '[reason] [duration]', desc: 'Set an AFK status — auto-returns and notifies people who mention you' },
+            { names: ['steal', 'stealemoji'], args: '[name]', desc: 'Turn an image into a server emoji (Manage Expressions)' },
+            { names: ['remind', 'reminder'], args: '<duration> <text> | list | cancel <id> | clear', desc: 'Personal reminders, persisted and delivered by DM' },
+            { names: ['avatar', 'av', 'pfp'], args: '[@user]', desc: "Show a member's avatar with format links" },
+            { names: ['banner'], args: '[@user]', desc: "Show a member's profile banner" },
+            { names: ['userinfo', 'ui', 'whois'], args: '[@user]', desc: 'Account, roles and membership details' },
+            { names: ['membercount', 'mc', 'members'], desc: 'Member statistics — humans, bots, presence and boosts' },
+            { names: ['roleinfo', 'ri'], args: '[@role|id|name]', desc: 'Role details and permissions' },
+            { names: ['channelinfo', 'ci'], args: '[#channel|id|name]', desc: 'Channel type, category and configuration' },
+            { names: ['firstmessage', 'fm'], args: '[#channel]', desc: 'Find the first message in a channel' },
+            { names: ['editsnipe', 'esnipe'], args: '[#channel]', desc: 'Show the latest edited message' },
+            { names: ['uptime'], desc: 'Bot process uptime and connection time' },
+            { names: ['botinfo', 'bi'], desc: 'PrimeBot version, uptime and statistics' },
+            { names: ['botinvite', 'invitebot', 'addbot'], desc: 'Get the PrimeBot invite link' },
+            { names: ['calculate', 'calc', 'math'], args: '<expression>', desc: 'Safe calculator — no eval, no arbitrary code' },
+            { names: ['translate', 'tr'], args: '<language> <text>', desc: 'Translate text with validated language codes' },
+        ],
+    },
     community: {
         icon: 'extra',
         label: 'Community',
@@ -270,7 +294,9 @@ const CATALOG = {
         title: 'Developer Tools',
         color: config.colors.secondary,
         commands: [
-            { names: ['compile'], args: '<language> <code>', desc: 'Compile and run code in 12 languages (Python, JS, C, C++, Java, C#, Go, Rust, PHP, Ruby, Kotlin, TS) — also `/compile`' },
+            { names: ['compile'], display: 'compile run', args: '<language> <code> [stdin]', desc: 'Compile and run a snippet in 12 languages (Python, JS, C, C++, Java, C#, Go, Rust, PHP, Ruby, Kotlin, TS)' },
+            { names: ['compile'], display: 'compile languages', desc: 'List every supported language and its aliases' },
+            { names: ['compile'], display: 'compile help', desc: 'Usage help for the compile command' },
         ],
     },
 
@@ -339,7 +365,7 @@ const CATALOG = {
     },
 };
 
-const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
+const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'utility', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
 
 const BETA_TAG = '🧪';
 

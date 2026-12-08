@@ -133,6 +133,17 @@ module.exports = {
                 if (automodHit) return; // message was actioned (e.g. deleted) — stop processing
             }
 
+            // Utility: AFK auto-return + mention notices. Only in-memory lookups
+            // run here (the DB delete is fire-and-forget), so this stays cheap on
+            // the message hot path and never blocks command handling.
+            if (message.guild) {
+                try {
+                    await require('../utils/utility').handleMessage(message, { prefix });
+                } catch (err) {
+                    console.error('[UTILITY] AFK hook failed:', err?.message || err);
+                }
+            }
+
             // Mentions — two behaviours:
             //  • a bare mention renders the interactive help card (Components V2)
             //  • a mention with text (or a reply to one of the bot's answers) goes
@@ -5602,6 +5613,102 @@ module.exports = {
                         safeBetaReply(message, '❌ An error occurred running the betaserver command. Check the bot logs for details.').catch(() => {});
                     }
                     break;
+                }
+
+// Utility — PREFIX ONLY. Every command routes through the shared
+                // utils/utility dispatcher; nothing is registered as a slash command.
+                // Existing commands that already cover a proposed feature (poll, ping,
+                // si/serverinfo, snipe, invite tracking) are NOT duplicated here.
+                case "afk":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "remind":
+                case "reminder":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "avatar":
+                case "av":
+                case "pfp":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "banner":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "userinfo":
+                case "ui":
+                case "whois":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "membercount":
+                case "mc":
+                case "members":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "roleinfo":
+                case "ri":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "channelinfo":
+                case "ci":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "firstmessage":
+                case "fm":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "editsnipe":
+                case "esnipe":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "uptime":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "botinfo":
+                case "bi":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "botinvite":
+                case "invitebot":
+                case "addbot":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "calculate":
+                case "calc":
+                case "math":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "translate":
+                case "tr":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
                 }
 
                 case "compile": {

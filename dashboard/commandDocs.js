@@ -601,6 +601,28 @@ function extractCommandGroups() {
     return result;
 }
 
+// Utility — prefix-only helpers. Commands that already had a home elsewhere
+// (`poll`, `ping`, `si`/`serverinfo`, `snipe`, `invite` tracking) are NOT listed
+// here; their existing entries are unchanged.
+const UTILITY_METADATA = {
+    afk: { category: 'Utility', permission: null, description: 'Mark yourself AFK with an optional reason and duration. Anyone who mentions you is told, and your status clears automatically when you next speak.', usage: ['afk [reason] [duration]'] },
+    remind: { category: 'Utility', permission: null, description: 'Create a personal reminder that survives a bot restart. Delivered by DM, with a channel fallback when DMs are closed.', usage: ['remind 10m stretch', 'remind list', 'remind cancel <id>', 'remind clear'] },
+    avatar: { category: 'Utility', permission: null, description: "Show a member's avatar (server avatar when set) with PNG/WEBP/GIF links.", usage: ['avatar [@user|id]'] },
+    banner: { category: 'Utility', permission: null, description: "Show a member's profile banner, or say clearly when they have none.", usage: ['banner [@user|id]'] },
+    userinfo: { category: 'Utility', permission: null, description: 'Account creation, server join date, roles, badges and key permissions for a member.', usage: ['userinfo [@user|id]'] },
+    membercount: { category: 'Utility', permission: null, description: 'Total members plus the human/bot split and boosts. Presence counts appear only when the member cache is complete.', usage: ['membercount'] },
+    roleinfo: { category: 'Utility', permission: null, description: 'Role colour, position, member count and permissions.', usage: ['roleinfo [@role|id|name]'] },
+    channelinfo: { category: 'Utility', permission: null, description: 'Channel type, category, topic, slowmode, NSFW flag and overwrite count.', usage: ['channelinfo [#channel|id|name]'] },
+    firstmessage: { category: 'Utility', permission: null, description: 'Find the oldest accessible message in a channel (needs Read Message History).', usage: ['firstmessage [#channel]'] },
+    editsnipe: { category: 'Utility', permission: null, description: 'Show the most recently edited message the bot has seen in this channel. Only edits observed while the bot is online are cached.', usage: ['editsnipe [#channel]'] },
+    uptime: { category: 'Utility', permission: null, description: 'Process uptime and how long the current gateway connection has been up.', usage: ['uptime'] },
+    botinfo: { category: 'Utility', permission: null, description: 'PrimeBot version, uptime, fleet server/member counts, channels, ping, memory and shards.', usage: ['botinfo'] },
+    botinvite: { category: 'Utility', permission: null, description: 'Get the PrimeBot invite link.', usage: ['botinvite'] },
+    calculate: { category: 'Utility', permission: null, description: 'Evaluate an arithmetic expression with a hand-written parser — no eval, no arbitrary code. Supports + - * / % ^, parentheses, sqrt/abs/round/floor/ceil/log/ln, pi and e.', usage: ['calculate (12 + 3) * 4 ^ 2', 'calc sqrt(144)'] },
+    translate: { category: 'Utility', permission: null, description: 'Translate text into a validated language. Uses a configured translation endpoint or the bot’s AI providers; API keys are never exposed.', usage: ['translate spanish hello there', 'translate french from english good morning', 'translate languages'] },
+};
+Object.assign(METADATA, UTILITY_METADATA);
+
 const CATEGORY_LOOKUP = new Map(CATEGORIES.map((c) => [c.name, c]));
 const DOCS_VERSION_ID = '_primebotCommandDocs'; // cache marker for test visibility
 

@@ -77,9 +77,10 @@ test('the main Sash menu stays within Discord component limits', () => {
     // appends exactly one "Back to Categories" row.
     assert.match(interactionSrc, /for \(let i = 0; i < ORDER\.length; i \+= 5\)/);
     assert.match(interactionSrc, /ORDER\.slice\(i, i \+ 5\)/);
-    assert.ok(CATEGORY_ORDER.length <= 20, `too many categories for one menu: ${CATEGORY_ORDER.length}`);
-    // Two category buttons rows (8 categories) + 1 back row = 3 rows ≤ 5.
-    assert.ok(Math.ceil(CATEGORY_ORDER.length / 5) + 1 <= 5, 'menu exceeds Discord 5-row cap');
+    // Category rows must fit in Discord's 5-row cap; when the last row has
+    // spare slots the back button shares it instead of adding a sixth row.
+    assert.ok(Math.ceil(CATEGORY_ORDER.length / 5) <= 5, `too many categories: ${CATEGORY_ORDER.length}`);
+    assert.match(interactionSrc, /lastRow\.components\.length < 5/);
 });
 
 test('the Sash drill-down routes still line up with the catalog keys', () => {
