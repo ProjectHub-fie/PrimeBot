@@ -5604,6 +5604,175 @@ module.exports = {
                     break;
                 }
 
+                // Social Interaction + Funny & Random — PREFIX ONLY.
+                // Every command routes through the shared utils/socialFun
+                // dispatcher (one implementation per command). No slash
+                // command is registered for any of these.
+                case "ship":
+                case "lovemeter":
+                case "compatibility":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "hug":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "kiss":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "pat":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "slap":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "highfive":
+                case "hf":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "cuddle":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "bonk":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "poke":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "handshake":
+                case "shake":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "marry":
+                case "propose":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "divorce":
+                case "breakup":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "adopt":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "duel":
+                case "fight":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "roast":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "compliment":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "simp":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "iq":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "rate":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "pp":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "howgay":
+                case "gayrate":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "hack":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "shipname":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "predict":
+                case "prediction":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "fortune":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "8ball":
+                case "eightball":
+                case "8b":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "reverse":
+                case "rev":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "mock":
+                case "spongebob":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "emoji":
+                case "emojify":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "eject":
+                case "airlock":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
                 case "compile": {
                     // Code Compile — same flow as /compile (Judge0 CE by
                     // default). `$compile help`, `$compile languages`, or

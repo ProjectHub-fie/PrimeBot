@@ -28,6 +28,8 @@ const CATEGORIES = [
     { name: 'Polls', icon: 'barChart' },
     { name: 'Giveaways', icon: 'gift' },
     { name: 'Games', icon: 'trophy' },
+    { name: 'Social', icon: 'heart' },
+    { name: 'Fun', icon: 'sparkles' },
     { name: 'Tickets', icon: 'ticket' },
     { name: 'Automation', icon: 'zap' },
     { name: 'Music', icon: 'music' },
@@ -600,6 +602,42 @@ function extractCommandGroups() {
     }
     return result;
 }
+
+// Social Interaction + Funny & Random — prefix-only commands. The dispatcher
+// lives in utils/socialFun; these entries only describe them for the docs page.
+const SOCIAL_FUN_METADATA = {
+    ship: { category: 'Social', permission: null, description: 'Compatibility percentage for two members. The score is deterministic for the same pair inside one server, so repeated use never changes the result.', usage: ['ship @user1 @user2'] },
+    hug: { category: 'Social', permission: null, description: 'Hug another member.', usage: ['hug @user'] },
+    kiss: { category: 'Social', permission: null, description: 'Give another member a friendly kiss.', usage: ['kiss @user'] },
+    pat: { category: 'Social', permission: null, description: 'Pat another member on the head.', usage: ['pat @user'] },
+    slap: { category: 'Social', permission: null, description: 'Playfully slap another member. Cartoon only — nothing real happens.', usage: ['slap @user'] },
+    highfive: { category: 'Social', permission: null, description: 'High-five another member.', usage: ['highfive @user', 'hf @user'] },
+    cuddle: { category: 'Social', permission: null, description: 'Cuddle up with another member.', usage: ['cuddle @user'] },
+    bonk: { category: 'Social', permission: null, description: 'Playfully bonk another member.', usage: ['bonk @user'] },
+    poke: { category: 'Social', permission: null, description: 'Poke another member.', usage: ['poke @user'] },
+    handshake: { category: 'Social', permission: null, description: 'Shake hands with another member.', usage: ['handshake @user', 'shake @user'] },
+    marry: { category: 'Social', permission: null, description: 'Propose marriage. The target must press Accept, and the marriage is specific to this server. Pending proposals expire automatically.', usage: ['marry @user', 'propose @user'] },
+    divorce: { category: 'Social', permission: null, description: 'End your bot marriage in this server.', usage: ['divorce', 'breakup'] },
+    adopt: { category: 'Social', permission: null, description: 'Request to adopt a member. The target must press Accept; adoption is specific to this server.', usage: ['adopt @user'] },
+    duel: { category: 'Social', permission: null, description: 'Challenge a member to a fun duel. The target must accept; the result is purely cosmetic.', usage: ['duel @user', 'fight @user'] },
+    roast: { category: 'Fun', permission: null, description: 'Playful roast of a member (or yourself). Never hateful or discriminatory.', usage: ['roast [@user]'] },
+    compliment: { category: 'Fun', permission: null, description: 'Genuine compliment for a member (or yourself).', usage: ['compliment [@user]'] },
+    simp: { category: 'Fun', permission: null, description: 'Humorous, clearly fictional simp score.', usage: ['simp [@user]'] },
+    iq: { category: 'Fun', permission: null, description: 'Fictional IQ score. It is a joke, not a measurement.', usage: ['iq [@user]'] },
+    rate: { category: 'Fun', permission: null, description: 'Random rating for a member or some text.', usage: ['rate <text|@user>'] },
+    pp: { category: 'Fun', permission: null, description: 'Fictional humorous measurement. Means nothing.', usage: ['pp [@user]'] },
+    howgay: { category: 'Fun', permission: null, description: 'Fictional random joke percentage. It is explicitly NOT an assessment of anyone’s sexual orientation.', usage: ['howgay [@user]', 'gayrate [@user]'] },
+    hack: { category: 'Fun', permission: null, description: 'Simulated terminal sequence. Nothing real is accessed, changed or exposed.', usage: ['hack @user'] },
+    shipname: { category: 'Fun', permission: null, description: 'Combine two members’ names into a ship name.', usage: ['shipname @user1 @user2'] },
+    predict: { category: 'Fun', permission: null, description: 'Random fictional prediction.', usage: ['predict [@user]', 'prediction [@user]'] },
+    fortune: { category: 'Fun', permission: null, description: 'Open a fictional fortune cookie.', usage: ['fortune'] },
+    '8ball': { category: 'Fun', permission: null, description: 'Ask the Magic 8-Ball a question.', usage: ['8ball <question>', 'eightball <question>'] },
+    reverse: { category: 'Fun', permission: null, description: 'Reverse some text.', usage: ['reverse <text>', 'rev <text>'] },
+    mock: { category: 'Fun', permission: null, description: 'Convert text to alternating case.', usage: ['mock <text>', 'spongebob <text>'] },
+    emoji: { category: 'Fun', permission: null, description: 'Turn text into emoji letters. This is the prefix command; the legacy #emoji store commands are separate.', usage: ['emoji <text>', 'emojify <text>'] },
+    eject: { category: 'Fun', permission: null, description: 'Among Us-inspired fictional ejection with original artwork. Entertainment only — it never kicks, bans, times out or changes permissions.', usage: ['eject @user', 'airlock @user'] },
+};
+Object.assign(METADATA, SOCIAL_FUN_METADATA);
 
 const CATEGORY_LOOKUP = new Map(CATEGORIES.map((c) => [c.name, c]));
 const DOCS_VERSION_ID = '_primebotCommandDocs'; // cache marker for test visibility

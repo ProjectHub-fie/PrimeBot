@@ -293,6 +293,14 @@ module.exports = {
                 // Get the full customId
                 const customId = interaction.customId;
 
+                // Social Interaction proposals (marry / adopt / duel) are owned
+                // by the collector attached to the proposal message. A live
+                // proposal must be left untouched so the collector can answer;
+                // only a stale/expired button is replied to here.
+                if (require('../utils/socialFun').isSocialCustomId(customId)) {
+                    return require('../utils/socialFun').handleStaleInteraction(interaction);
+                }
+
                 // Log ALL button interactions for debugging
                 // Handle voting buttons IMMEDIATELY before any other processing
                 if (customId.startsWith('vote_')) {

@@ -348,6 +348,7 @@ test('help menu renders category emojis in headings, fields and select options',
             makeEmoji(LINIX_EMOJI_CATALOG.information.id, 'information'),
             makeEmoji(LINIX_EMOJI_CATALOG.autoresponder.id, 'autoresponder'),
             makeEmoji(LINIX_EMOJI_CATALOG.antinuke.id, 'antinuke'),
+            makeEmoji(LINIX_EMOJI_CATALOG.loveone.id, 'love'),
         ],
     });
     const manager = buildManager(makeClient([guildA]));

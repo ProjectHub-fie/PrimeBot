@@ -40,6 +40,8 @@ function musicEntries() {
 //   • AI Assistant       — /ai and its shortcuts
 //   • Leveling           — XP/ranks/badges (badges are 🧪 BETA)
 //   • Games & Activities — games + in-server polls/giveaways
+//   • Social Interaction — hugs, pats, marriage, adoption, duels
+//   • Funny & Random     — roasts, 8ball, fortunes, eject, text toys
 //   • Community          — cross-server live polls & live giveaways
 //   • Invite             — invite tracking ($invite)
 //   • Birthdays          — birthday celebrations
@@ -71,6 +73,17 @@ const BETA_FEATURES = Array.isArray(config.betaFeatures) ? config.betaFeatures :
 function isBeta(names) {
     if (!Array.isArray(names)) names = [names];
     return names.some(n => BETA_FEATURES.includes(n));
+}
+
+/**
+ * `noBeta: true` opts an entry out of the automatic 🧪 tag. It exists because
+ * `emoji` is listed in `config.betaFeatures` for the legacy `#emoji` store
+ * commands, while `$emoji <text>` (Funny & Random) is a different, free
+ * command that must not be advertised as beta.
+ */
+function entryIsBeta(cmd) {
+    if (!cmd || cmd.noBeta) return false;
+    return Boolean(cmd.beta) || isBeta(cmd.names);
 }
 
 // Each entry: { names: [primary, ...aliases], desc, beta?: true }
@@ -161,6 +174,54 @@ const CATALOG = {
             { names: ['giveaway', 'gstart'], args: '[time] [winners] [prize]', desc: 'Create a giveaway' },
             { names: ['end', 'gend'], args: '[id]', desc: 'End a giveaway' },
             { names: ['reroll'], args: '[id]', desc: 'Reroll giveaway winners' },
+        ],
+    },
+
+    social: {
+        icon: 'loveone',
+        label: 'Social Interaction',
+        title: 'Social Interaction',
+        color: config.colors.primary,
+        commands: [
+            { names: ['ship', 'lovemeter', 'compatibility'], args: '@user1 @user2', desc: 'Deterministic compatibility score for two members (stable per server)' },
+            { names: ['hug'], args: '@user', desc: 'Hug someone' },
+            { names: ['kiss'], args: '@user', desc: 'Give someone a friendly kiss' },
+            { names: ['pat'], args: '@user', desc: 'Pat someone on the head' },
+            { names: ['slap'], args: '@user', desc: 'Playfully slap someone' },
+            { names: ['highfive', 'hf'], args: '@user', desc: 'High-five someone' },
+            { names: ['cuddle'], args: '@user', desc: 'Cuddle up with someone' },
+            { names: ['bonk'], args: '@user', desc: 'Bonk someone (playfully)' },
+            { names: ['poke'], args: '@user', desc: 'Poke someone' },
+            { names: ['handshake', 'shake'], args: '@user', desc: 'Shake hands with someone' },
+            { names: ['marry', 'propose'], args: '@user', desc: 'Propose marriage — the target must accept (server-specific)' },
+            { names: ['divorce', 'breakup'], desc: 'End your bot marriage in this server' },
+            { names: ['adopt'], args: '@user', desc: 'Request to adopt a member — the target must accept (server-specific)' },
+            { names: ['duel', 'fight'], args: '@user', desc: 'Challenge a member to a fun duel — the target must accept' },
+        ],
+    },
+
+    funny: {
+        icon: 'fun',
+        label: 'Funny & Random',
+        title: 'Funny & Random',
+        color: config.colors.primary,
+        commands: [
+            { names: ['roast'], args: '[@user]', desc: 'Playful roast (never hateful)' },
+            { names: ['compliment'], args: '[@user]', desc: 'Genuine compliment' },
+            { names: ['simp'], args: '[@user]', desc: 'Humorous fictional simp score' },
+            { names: ['iq'], args: '[@user]', desc: 'Fictional IQ score — just for fun' },
+            { names: ['rate'], args: '<text|@user>', desc: 'Random rating for a member or some text' },
+            { names: ['pp'], args: '[@user]', desc: 'Fictional humorous measurement' },
+            { names: ['howgay', 'gayrate'], args: '[@user]', desc: 'Fictional random joke percentage — not a real assessment' },
+            { names: ['hack'], args: '@user', desc: 'Simulated terminal sequence — nothing real happens' },
+            { names: ['shipname'], args: '@user1 @user2', desc: 'Combine two names into a ship name' },
+            { names: ['predict', 'prediction'], args: '[@user]', desc: 'Random fictional prediction' },
+            { names: ['fortune'], desc: 'Open a fortune cookie' },
+            { names: ['8ball', 'eightball', '8b'], args: '<question>', desc: 'Ask the Magic 8-Ball a question' },
+            { names: ['reverse', 'rev'], args: '<text>', desc: 'Reverse some text' },
+            { names: ['mock', 'spongebob'], args: '<text>', desc: 'mOcK sOmE tExT (alternating case)' },
+            { names: ['emoji', 'emojify'], args: '<text>', desc: 'Turn text into emoji letters', noBeta: true },
+            { names: ['eject', 'airlock'], args: '@user', desc: 'Among Us-inspired fictional ejection — never a moderation action' },
         ],
     },
 
@@ -339,7 +400,7 @@ const CATALOG = {
     },
 };
 
-const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
+const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'social', 'funny', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
 
 const BETA_TAG = '🧪';
 
@@ -349,7 +410,7 @@ function commandField(prefix, cmd) {
     const name = aliases.length
         ? `${prefix}${primary}${cmd.args ? ' ' + cmd.args : ''} *(${aliases.map(a => prefix + a).join(', ')})*`
         : `${prefix}${primary}${cmd.args ? ' ' + cmd.args : ''}`;
-    const beta = (cmd.beta || isBeta(cmd.names)) ? ` ${BETA_TAG}` : '';
+    const beta = entryIsBeta(cmd) ? ` ${BETA_TAG}` : '';
     return { name: `${name}${beta}`, value: cmd.desc, inline: true };
 }
 
@@ -362,7 +423,7 @@ function categoryLine(key) {
 
 function hasBetaCommands() {
     return CATEGORY_ORDER.some(key => (CATALOG[key]?.commands || [])
-        .some(c => c.beta || isBeta(c.names)));
+        .some(c => entryIsBeta(c)));
 }
 
 // Pure category list (embeds use this; the beta legend would break their line count).
@@ -432,7 +493,7 @@ function categoryCommandNames(category, options = {}) {
             const name = c.display || c.names[0];
             if (!seen.has(name)) {
                 seen.add(name);
-                const beta = (c.beta || isBeta(c.names)) ? ` ${BETA_TAG}` : '';
+                const beta = entryIsBeta(c) ? ` ${BETA_TAG}` : '';
                 commandNames.push(`${name}${beta}`);
             }
         }
@@ -637,6 +698,7 @@ module.exports = {
     categoryIcon,
     categoryLine,
     categoryTitle,
+    categoryCommandNames,
     categoryText,
     hasBetaCommands,
     mainMenuText,

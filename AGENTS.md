@@ -2618,3 +2618,60 @@ A per-server `/guild/:guildId/integrations` page (sidebar **Integrations**, top-
 - **Permissions:** `integration_permissions(guild_id, permission, enabled)` with keys `read|execute|manage|webhooks|logs|shell`; enforced by `requireIntegrationPermission()` on every API route (not just hidden in the UI). Owner-only shell template/kill-switch routes use `botRoles.isConfigOwner`.
 - **Guild isolation:** every repo function takes `guildId` and binds it in SQL; credential reads JOIN `integrations` on `guild_id`; guild ids come only from the authenticated route. Tested in `tests/integrationRepo.test.js`.
 - **Tests:** `tests/integrationRepo.test.js` (11), `tests/integrationSecurity.test.js` (40), `tests/integrationHttp.test.js` (37). The security suite stubs only the repo module (no Postgres) and injects the transport/DNS seams so the real guards run without network. **Gotcha:** a new API route must be added to the `ROUTES` list in `integrationHttp.test.js` or its 401 guard is untested.
+
+## Social Interaction + Funny & Random (prefix-only)
+
+Two help categories backed by one shared dispatcher: **Social Interaction**
+(`ship, hug, kiss, pat, slap, highfive, cuddle, bonk, poke, handshake, marry,
+divorce, adopt, duel`) and **Funny & Random** (`roast, compliment, simp, iq,
+rate, pp, howgay, hack, shipname, predict, fortune, 8ball, reverse, mock,
+emoji, eject`). **None of them is a slash command** — `commands/` is untouched
+and `deploy-commands.js` never sees them.
+
+- **Dispatch:** every case in `events/messageCreate.js`'s `switch (commandName)`
+  calls `utils/socialFun` `handleCommand({ message, args, prefix, commandName,
+  client })`. Aliases live in `utils/socialFun/constants.js` `ALIASES`
+  (`lovemeter`/`compatibility` → ship, `hf`, `shake`, `propose`, `breakup`,
+  `fight`, `eightball`/`8b`, `prediction`, `rev`, `spongebob`, `emojify`,
+  `airlock`, `gayrate`). Add a command = one handler + one `ALIASES`/`USAGE`
+  entry + one `case` + one `CATALOG` entry (help) + one `METADATA` entry (docs).
+- **Help icons:** `HELP_CATEGORY_EMOJI.social = 'loveone'` (custom emoji
+  **love**, id `1222100917206388766`, static) and `.funny = 'fun'`
+  (id `1231172370929156106`, static). Both come from `shared/emojiCatalog.js`
+  `LINIX_EMOJI_CATALOG`; never invent ids. `entryIsBeta()` + `noBeta: true`
+  keeps `$emoji` from being tagged 🧪 (the legacy `#emoji` store commands are
+  the beta feature, `$emoji <text>` is not).
+- **State is in memory** (`utils/socialFun/store.js`): marriages and adoptions
+  are per-guild maps, proposals/cooldowns are capped + pruned on each dispatch.
+  No database table, no timers on the hot path. A restart clears relationships.
+- **Interactive commands** (`marry`, `adopt`, `duel`) post Accept/Decline
+  buttons (`social:<type>:<accept|decline>:<pendingId>`) and a
+  `createMessageComponentCollector` on that message. Only the target can
+  answer; anyone else gets an ephemeral "only X can answer" reply. Proposals
+  expire (`PROPOSAL_TTL_MS` 60s, duels 45s) and the message is edited to an
+  expired card. `events/interactionCreate.js` early-returns for `social:` ids —
+  a live proposal belongs to its collector, and a stale button gets one
+  ephemeral "expired" reply instead of the generic "not functional" fallback.
+- **`ship` is deterministic** (sha256 of `guildId|sortedUserIdA|sortedUserIdB`)
+  so the same pair always gets the same percentage inside one server.
+- **`eject` is entertainment only.** `utils/socialFun/ejectCard.js` draws an
+  original space scene with `@napi-rs/canvas` (already installed via
+  `canvacard`/`musicard`; the require is lazy and returns `null` when absent):
+  stars, ringed planet, ship, tumbling crewmate with motion trail, avatar
+  circle, result text. The embed always says the result is fictional and that
+  nobody was kicked/banned/timed out. `tests/socialFun.test.js` asserts at
+  runtime (member stub whose `ban/kick/timeout/setMute/setDeaf/roles.*` throw)
+  and by source audit that no moderation API is referenced.
+- **Text safety:** `sanitizeText()` strips control chars, collapses whitespace,
+  hard-truncates and zero-widths `@everyone`/`@here`; every reply sets
+  `allowedMentions: { parse: [], repliedUser: false }`.
+- **Optional GIFs:** none are hardcoded. `SOCIAL_GIFS` (JSON `{action: url}`) or
+  `SOCIAL_GIF_<ACTION>` are accepted only for https URLs on an allowlist
+  (`cdn.discordapp.com`, `media.tenor.com`, `media.giphy.com`, …); otherwise the
+  embed is sent without an image.
+- **Tests:** `tests/socialFun.test.js` (82) — every command happy path, missing
+  mention/id, self/bot targets, cooldowns, deterministic ship, marriage /
+  adoption / duel accept-decline-expiry (including "wrong user cannot accept"),
+  duplicate + reverse proposals, eject outcomes/no-moderation/art-fallback,
+  help category + emoji assertions, prefix-only audit, docs coverage and
+  bounded-memory checks.
