@@ -372,6 +372,10 @@ The `/help` → **💬 Sash** menu (`events/interactionCreate.js` `showSashHelp(
 - **Layout:** the main menu lists every category with a live command count and one button per category, chunked to Discord's **5-buttons-per-row** limit (`for (let i = 0; i < ORDER.length; i += 5)`), plus a final "Back to Categories" row. Drill-down routes are `help_sash_<category>` (routed in the `customId.startsWith('help_')` branch), and the drill-down pages' back button targets `help_sash`.
 - **Tests:** `tests/sashMenu.test.js` (catalog link, absence of the old literal, no menu-vs-switch drift, component limits, drill-down routes) and the sash case in `tests/embedSendCommand.test.js`.
 
+### Static giveaways are a top-level help category
+
+`utils/games/constants.js` now exports `GIVEAWAY` separately from `ALL`. `utils/prefixHelp.js` renders it as the **Giveaways** category (`giveaway` key, icon `welc`, placed after `economy`), so `giveaway`/`gstart`, `end`/`gend` and `reroll` are no longer listed under Games. The `/docs` page already had a `Giveaways` category, so it keeps that metadata; only the help-menu placement moved. Dispatch is unchanged in `events/messageCreate.js` (the same switch cases still handle them). `tests/games.test.js` pins the split.
+
 ## Dashboard layout: back button
 
 The top-nav back button is only rendered on sub-pages, NOT on the **Servers** page (`/`, the server-selection landing page after login). `dashboard/render/layout.js` `render()`/`navHTML()` take a `hideBack` option; `dashboard/render/pages.js` `overviewPage` (the Servers page) passes `hideBack: true`. The back button is redundant on the landing page (there's nothing to go back to) and was visually confusing.

@@ -9,9 +9,15 @@ const {
     MessageFlags,
 } = require('discord.js');
 const config = require('../config');
-const { ALL: GAME_ALL, GROUPS_BY_KEY: GAME_GROUPS_BY_KEY, GROUPS: GAME_GROUP_ORDER } = require('./games/constants');
+const { ALL: GAME_ALL, GROUPS_BY_KEY: GAME_GROUPS_BY_KEY, GROUPS: GAME_GROUP_ORDER, GIVEAWAY } = require('./games/constants');
 
 const GAME_ENTRIES = Object.entries(GAME_ALL).map(([name, meta]) => ({
+    names: [name, ...(meta.aliases || [])],
+    args: meta.usage || '',
+    desc: meta.desc,
+}));
+
+const GIVEAWAY_ENTRIES = Object.entries(GIVEAWAY).map(([name, meta]) => ({
     names: [name, ...(meta.aliases || [])],
     args: meta.usage || '',
     desc: meta.desc,
@@ -175,6 +181,14 @@ const CATALOG = {
         // counts, the select menu and /docs all agree.
         groups: GAME_GROUPS,
         commands: GAME_ENTRIES,
+    },
+
+    giveaway: {
+        icon: 'welc',
+        label: 'Giveaways',
+        title: 'Static Giveaways',
+        color: config.colors.success,
+        commands: GIVEAWAY_ENTRIES,
     },
 
     economy: {
@@ -479,7 +493,7 @@ const CATALOG = {
     },
 };
 
-const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'social', 'funny', 'utility', 'economy', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
+const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'social', 'funny', 'utility', 'economy', 'giveaway', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
 
 const BETA_TAG = '🧪';
 

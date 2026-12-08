@@ -27,9 +27,15 @@ const EXISTING = {
     chelp: { group: 'activities', aliases: [], usage: '', desc: 'Counting game help' },
     poll: { group: 'activities', aliases: [], usage: '<question> | <option> | …', desc: 'Create an interactive poll' },
     endpoll: { group: 'activities', aliases: [], usage: '[id]', desc: 'End a poll early' },
-    giveaway: { group: 'activities', aliases: ['gstart'], usage: '[time] [winners] [prize]', desc: 'Create a giveaway' },
-    end: { group: 'activities', aliases: ['gend'], usage: '[id]', desc: 'End a giveaway' },
-    reroll: { group: 'activities', aliases: [], usage: '[id]', desc: 'Reroll giveaway winners' },
+};
+
+// Static giveaways are their own top-level help category (they are server
+// events, not mini games). They are still dispatched by the Games switch block
+// in events/messageCreate.js — only the help/docs placement moved.
+const GIVEAWAY = {
+    giveaway: { aliases: ['gstart'], usage: '[time] [winners] [prize]', desc: 'Create a static server giveaway' },
+    end: { aliases: ['gend'], usage: '[id]', desc: 'End a static giveaway early' },
+    reroll: { aliases: [], usage: '[id]', desc: 'Reroll static giveaway winners' },
 };
 
 const GAMES = {
@@ -128,6 +134,7 @@ module.exports = {
     GROUPS_BY_KEY,
     GAMES,
     EXISTING,
+    GIVEAWAY,
     ALL,
     GROUP_OF,
     COLORS,

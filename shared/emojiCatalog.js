@@ -358,6 +358,7 @@ const HELP_CATEGORY_EMOJI = Object.freeze({
     leveling: 'profile',
     games: 'fun',
     economy: 'extra',
+    giveaway: 'welc',
     social: 'loveone',
     funny: 'fun',
     community: 'extra',

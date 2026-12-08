@@ -205,6 +205,25 @@ test('Games category is one top-level entry with the five groups inside it', () 
     }
 });
 
+test('static giveaway commands live in their own top-level category', () => {
+    assert.ok(CATEGORY_ORDER.includes('giveaway'));
+    assert.equal(CATALOG.giveaway.label, 'Giveaways');
+    assert.equal(CATALOG.giveaway.icon, 'welc');
+
+    const giveawayNames = CATALOG.giveaway.commands.flatMap(c => c.names);
+    for (const name of ['giveaway', 'gstart', 'end', 'gend', 'reroll']) {
+        assert.ok(giveawayNames.includes(name), `${name} missing from Giveaways`);
+    }
+    const gameNames = CATALOG.games.commands.flatMap(c => c.names);
+    for (const name of ['giveaway', 'gstart', 'gend', 'reroll']) {
+        assert.ok(!gameNames.includes(name), `${name} still listed under Games`);
+    }
+    assert.ok(!CATALOG.games.groups.flatMap(g => g.names).includes('giveaway'));
+
+    const docs = require('../dashboard/commandDocs').buildCommandDocs();
+    assert.equal(docs.commands.find(c => c.name === 'gstart').category, 'Giveaways');
+});
+
 test('the Games help text renders every group and command', () => {
     const text = categoryText('games', { prefix: '$', servers: 1 });
     for (const group of CATALOG.games.groups) {

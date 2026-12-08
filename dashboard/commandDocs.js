@@ -663,7 +663,7 @@ const UTILITY_METADATA = {
 Object.assign(METADATA, UTILITY_METADATA);
 // Mini Games — generated from the single catalogue in utils/games/constants so
 // /docs can never drift from the help menu. Existing entries win.
-const { ALL: GAME_COMMANDS } = require('../utils/games/constants');
+const { ALL: GAME_COMMANDS, GIVEAWAY: GIVEAWAY_SOURCE } = require('../utils/games/constants');
 const GAME_METADATA = Object.fromEntries(Object.entries(GAME_COMMANDS).map(([name, meta]) => [name, {
     category: 'Games',
     permission: null,
@@ -673,6 +673,10 @@ const GAME_METADATA = Object.fromEntries(Object.entries(GAME_COMMANDS).map(([nam
 for (const [name, entry] of Object.entries(GAME_METADATA)) {
     if (!METADATA[name]) METADATA[name] = entry;
 }
+
+// Static giveaway commands moved out of the Games group in the help menu; the
+// /docs "Giveaways" category already describes them, so reuse that metadata.
+const GIVEAWAY_DOC_COMMANDS = new Set(Object.keys(GIVEAWAY_SOURCE));
 
 // Global Prime Credits economy — one entry per prefix command so /docs shows
 // the full surface even though the switch uses one shared block.
@@ -783,6 +787,11 @@ function buildCommandDocs() {
         // into one /docs entry per command so the page lists the full surface.
         const economyNames = aliases.filter(name => ECONOMY_COMMANDS.has(name));
         if (economyNames.length > 1) {
+            for (const name of aliases) cmds.push(docsEntry(name, []));
+            continue;
+        }
+        const giveawayNames = aliases.filter(name => GIVEAWAY_DOC_COMMANDS.has(name));
+        if (giveawayNames.length > 1) {
             for (const name of aliases) cmds.push(docsEntry(name, []));
             continue;
         }
