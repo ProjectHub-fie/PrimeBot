@@ -12,6 +12,11 @@ module.exports = {
             // Only log when the text actually changed (embed/pin updates are noisy).
             if (oldMessage.content === newMessage.content) return;
 
+            // $editsnipe cache (bounded in-memory map; no database).
+            if (typeof client.snipeManager?.storeEdit === 'function') {
+                client.snipeManager.storeEdit(oldMessage, newMessage);
+            }
+
             const oldContent = oldMessage.content
                 ? (oldMessage.content.length > 1024 ? oldMessage.content.slice(0, 1021) + '…' : oldMessage.content)
                 : '*No text content*';

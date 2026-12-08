@@ -901,7 +901,10 @@ test('the command is wired into deploy-commands, the prefix switch and the help 
     assert.ok(CATEGORY_ORDER.includes('developer'));
     const names = CATALOG.developer.commands.flatMap(c => c.names);
     assert.ok(names.includes('compile'));
-    assert.match(categoryEmbed('developer', '$').data.description, /`compile`/);
+    const developerText = categoryEmbed('developer', '$').data.description;
+    for (const sub of ['compile run', 'compile languages', 'compile help']) {
+        assert.ok(developerText.includes(`\`${sub}\``), `developer category lists ${sub}`);
+    }
 
     const { buildCommandDocs } = require('../dashboard/commandDocs');
     const docs = buildCommandDocs();

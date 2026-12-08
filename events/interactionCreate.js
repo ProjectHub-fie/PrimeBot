@@ -95,13 +95,21 @@ async function showSashHelp(interaction, page) {
                     .setEmoji(SASH_CATEGORIES[k].icon))
             ));
         }
-        rows.push(new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-                .setCustomId('help_back')
-                .setLabel('Back to Categories')
-                .setStyle(ButtonStyle.Secondary)
-                .setEmoji(emoji('left', '↩️'))
-        ));
+        const backToCategories = new ButtonBuilder()
+            .setCustomId('help_back')
+            .setLabel('Back to Categories')
+            .setStyle(ButtonStyle.Secondary)
+            .setEmoji(emoji('left', '↩️'));
+
+        // Discord caps a message at 5 action rows. With 21 categories the last
+        // category row holds a single button, so the back button shares it
+        // instead of opening a sixth row.
+        const lastRow = rows[rows.length - 1];
+        if (lastRow && lastRow.components.length < 5) {
+            lastRow.addComponents(backToCategories);
+        } else {
+            rows.push(new ActionRowBuilder().addComponents(backToCategories));
+        }
 
         await interaction.update(buildHelpPayload({ text: mainMenuText({ prefix, client: interaction.client }), rows }));
         scheduleComponentExpiry(interaction.message);
