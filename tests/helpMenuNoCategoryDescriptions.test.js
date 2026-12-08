@@ -9,6 +9,9 @@ const {
     hasBetaCommands,
     CATEGORY_ORDER,
     MENU_ORDER,
+    ALL_CATEGORY_KEYS,
+    CORE_CATEGORY_KEYS,
+    SPECIAL_CATEGORY_KEYS,
     mainMenuEmbed,
     categoryEmbed,
     categorySelectRow,
@@ -47,12 +50,19 @@ test('the help main menu is the stats line plus the category lines', () => {
     assert.match(lines[0], /^\*\*Prefix\*\*: `\$`/, 'the stats block must come first');
     assert.match(lines[1], /^\*\*Commands\*\*: \d+$/);
     assert.match(lines[2], /^\*\*Servers\*\*: \d+$/);
-    assert.equal(lines[3], '', 'a blank line separates the stats block from the categories');
     const betaLegendLines = hasBetaCommands() ? 2 : 0;
-    assert.equal(lines.length, MENU_ORDER.length + 4 + betaLegendLines);
-    for (let i = 0; i < MENU_ORDER.length; i++) {
-        const key = MENU_ORDER[i];
-        assert.equal(lines[i + 4], `${categoryIcon(key)} ${CATEGORY_SEPARATOR} ${CATALOG[key].label}`);
+    assert.equal(
+        lines.length,
+        CORE_CATEGORY_KEYS.length + SPECIAL_CATEGORY_KEYS.length + 5 + betaLegendLines,
+    );
+    let idx = 3;
+    assert.equal(lines[idx++], 'Core');
+    for (const key of CORE_CATEGORY_KEYS) {
+        assert.equal(lines[idx++], `${categoryIcon(key)} ${CATEGORY_SEPARATOR} ${CATALOG[key].label}`);
+    }
+    assert.equal(lines[idx++], 'Special');
+    for (const key of SPECIAL_CATEGORY_KEYS) {
+        assert.equal(lines[idx++], `${categoryIcon(key)} ${CATEGORY_SEPARATOR} ${CATALOG[key].label}`);
     }
     assert.equal(menu.data.fields, undefined);
     assert.equal(menu.data.thumbnail, undefined);
@@ -83,7 +93,7 @@ test('the Anti-Nuke category lists antinuke for the slash help surface', () => {
 
 test('the category select has labels and emoji but no descriptions', () => {
     const options = categorySelectRow().toJSON().components[0].options;
-    assert.equal(options.length, MENU_ORDER.length);
+    assert.equal(options.length, ALL_CATEGORY_KEYS.length);
     for (const option of options) {
         assert.match(option.label, /^–> /);
         assert.ok(option.emoji);
@@ -206,7 +216,8 @@ test('category titles and lines use the exact –> separator', () => {
     assert.equal(CATEGORY_SEPARATOR, '–>');
     assert.equal(categoryTitle('general'), `${categoryIcon('general')} –> General`);
     const menuLines = mainMenuText().split('\n');
-    const firstCategory = menuLines.indexOf('') + 1;
-    assert.equal(menuLines[firstCategory], `${categoryIcon('core')} –> Core`);
+    const coreIdx = menuLines.indexOf('Core');
+    assert.ok(coreIdx >= 0, 'Core heading is missing');
+    assert.equal(menuLines[coreIdx + 1], `${categoryIcon('general')} –> General`);
     assert.match(categoryText('general'), /`help`/);
 });

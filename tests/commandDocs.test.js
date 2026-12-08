@@ -43,6 +43,47 @@ test('buildCommandDocs attaches metadata and categories', () => {
     for (const cmd of commands) assert.ok(ICONS[cmd.icon], `missing icon ${cmd.icon} for ${cmd.name}`);
 });
 
+test('help and docs advertise the same alias-inclusive total', () => {
+    const help = require('../utils/prefixHelp');
+    const docs = commandDocs.buildCommandDocs();
+    assert.equal(help.commandStats().withAliases, docs.withAliases);
+
+    const helpNames = new Set();
+    for (const key of help.CATEGORY_ORDER) {
+        for (const cmd of help.CATALOG[key].commands) for (const name of cmd.names) helpNames.add(name);
+    }
+    const docNames = new Set();
+    for (const cmd of docs.commands) {
+        docNames.add(cmd.name);
+        for (const alias of cmd.aliases) docNames.add(alias);
+    }
+    assert.deepEqual([...helpNames].sort(), [...docNames].sort());
+});
+
+test('untracked docs commands are listed in the help menu', () => {
+    const help = require('../utils/prefixHelp');
+    const names = new Set();
+    for (const key of help.CATEGORY_ORDER) {
+        for (const cmd of help.CATALOG[key].commands) for (const name of cmd.names) names.add(name);
+    }
+    for (const name of ['broadcast', 'np', 'noprefix', 'steal', 'stealemoji', 'td']) {
+        assert.ok(names.has(name), `help menu is missing ${name}`);
+    }
+});
+
+test('the docs page command total includes every alias', () => {
+    const { commands, withAliases } = commandDocs.buildCommandDocs();
+    const names = new Set();
+    for (const cmd of commands) {
+        names.add(cmd.name);
+        for (const alias of cmd.aliases) names.add(alias);
+    }
+    const expected = names.size;
+    assert.equal(withAliases, expected);
+    const html = pages.docsPage({});
+    assert.match(html, new RegExp(`id="docs-count">${withAliases} commands`));
+});
+
 test('docs page renders the command-documentation layout with a search box', () => {
     const html = pages.docsPage({});
     assert.match(html, /id="docs-search"/);

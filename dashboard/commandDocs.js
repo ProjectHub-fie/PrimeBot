@@ -675,6 +675,7 @@ const UTILITY_METADATA = {
     botinvite: { category: 'Utility', permission: null, description: 'Get the PrimeBot invite link.', usage: ['botinvite'] },
     calculate: { category: 'Utility', permission: null, description: 'Evaluate an arithmetic expression with a hand-written parser — no eval, no arbitrary code. Supports + - * / % ^, parentheses, sqrt/abs/round/floor/ceil/log/ln, pi and e.', usage: ['calculate (12 + 3) * 4 ^ 2', 'calc sqrt(144)'] },
     translate: { category: 'Utility', permission: null, description: 'Translate text into a validated language. Uses a configured translation endpoint or the bot’s AI providers; API keys are never exposed.', usage: ['translate spanish hello there', 'translate french from english good morning', 'translate languages'] },
+    steal: { category: 'Utility', permission: 'Manage Expressions', description: 'Turn a replied/attached image or a custom emoji into a server emoji.', usage: ['steal [name]', 'stealemoji [name]'] },
 };
 Object.assign(METADATA, UTILITY_METADATA);
 // Mini Games — generated from the single catalogue in utils/games/constants so
@@ -772,6 +773,15 @@ function extractMusicCommands() {
 }
 
 let _cache = null;
+function countWithAliases(commands = []) {
+    const names = new Set();
+    for (const cmd of commands) {
+        names.add(cmd.name);
+        for (const alias of cmd.aliases || []) names.add(alias);
+    }
+    return names.size;
+}
+
 function docsEntry(name, aliases) {
     const meta = METADATA[name] || {};
     const category = CATEGORY_LOOKUP.get(meta.category) || CATEGORY_LOOKUP.get('Utility');
@@ -814,8 +824,11 @@ function buildCommandDocs() {
         cmds.push(docsEntry(primary, aliases));
     }
     cmds.push(...extractMusicCommands());
-    _cache = { id: DOCS_VERSION_ID, categories: CATEGORIES, commands: cmds };
+    const truthdare = cmds.find(c => c.name === 'truthdare');
+    if (truthdare && !truthdare.aliases.includes('td')) truthdare.aliases.push('td');
+    if (!cmds.some(c => c.name === 'steal')) cmds.push(docsEntry('steal', ['stealemoji']));
+    _cache = { id: DOCS_VERSION_ID, categories: CATEGORIES, commands: cmds, withAliases: countWithAliases(cmds) };
     return _cache;
 }
 
-module.exports = { buildCommandDocs, extractCommandGroups, CATEGORIES, EXCLUDE };
+module.exports = { buildCommandDocs, extractCommandGroups, countWithAliases, CATEGORIES, EXCLUDE };

@@ -374,9 +374,11 @@ test('the utility emoji is the real configured custom emoji', () => {
 test('developer category lists every compile subcommand', () => {
     const { CATALOG, categoryCommandNames } = prefixHelp;
     const entries = CATALOG.developer.commands;
-    assert.deepEqual(entries.map(e => e.display), ['compile run', 'compile languages', 'compile help']);
-    assert.ok(entries.every(e => e.names[0] === 'compile'));
-    assert.deepEqual(categoryCommandNames('developer'), ['compile run', 'compile languages', 'compile help']);
+    const compile = entries.filter(e => e.names[0] === 'compile');
+    assert.deepEqual(compile.map(e => e.display), ['compile run', 'compile languages', 'compile help']);
+    assert.ok(compile.every(e => e.names[0] === 'compile'));
+    assert.ok(entries.some(e => e.names.includes('np')), 'developer category lists np');
+    assert.deepEqual(categoryCommandNames('developer'), ['compile run', 'compile languages', 'compile help', 'np']);
 });
 
 test('the help menu renders the Utility category and its commands', () => {

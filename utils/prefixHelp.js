@@ -473,6 +473,7 @@ const CATALOG = {
             { names: ['compile'], display: 'compile run', args: '<language> <code> [stdin]', desc: 'Compile and run a snippet in 12 languages (Python, JS, C, C++, Java, C#, Go, Rust, PHP, Ruby, Kotlin, TS)' },
             { names: ['compile'], display: 'compile languages', desc: 'List every supported language and its aliases' },
             { names: ['compile'], display: 'compile help', desc: 'Usage help for the compile command' },
+            { names: ['np', 'noprefix'], args: '[grant|revoke|status|list]', desc: 'Developer-only no-prefix management' },
         ],
     },
 
@@ -490,6 +491,7 @@ const CATALOG = {
             { names: ['level-multiplier', 'levelmultiplier'], args: '[number]', desc: 'Set the XP multiplier' },
             { names: ['dev'], args: '[@user]', desc: 'PrimeBot staff-role service (owner assigns/modifies/removes roles)' },
             { names: ['broadcastsettings', 'bsettings'], desc: 'View broadcast settings' },
+            { names: ['broadcast'], args: '[send|settings]', desc: 'Broadcast an announcement to every server' },
         ],
     },
 
@@ -560,6 +562,7 @@ const CORE_CATEGORY_KEYS = [
     'automation', 'developer', 'admin',
 ];
 const SPECIAL_CATEGORY_KEYS = CATEGORY_ORDER.filter(key => !CORE_CATEGORY_KEYS.includes(key));
+const ALL_CATEGORY_KEYS = [...CORE_CATEGORY_KEYS, ...SPECIAL_CATEGORY_KEYS];
 const MENU_ORDER = ['core', 'special'];
 
 function buildSupersetCategory(key, label, title, icon, color, memberKeys) {
@@ -610,7 +613,9 @@ function hasBetaCommands() {
 
 // Pure category list (embeds use this; the beta legend would break their line count).
 function categoryLines() {
-    return MENU_ORDER.map(categoryLine).filter(Boolean);
+    const core = CORE_CATEGORY_KEYS.map(categoryLine).filter(Boolean);
+    const special = SPECIAL_CATEGORY_KEYS.map(categoryLine).filter(Boolean);
+    return ['Core', ...core, 'Special', ...special];
 }
 
 /**
@@ -619,13 +624,21 @@ function categoryLines() {
  */
 function commandStats() {
     let commands = 0;
-    let withAliases = 0;
+    const names = new Set();
     for (const key of CATEGORY_ORDER) {
         for (const cmd of CATALOG[key]?.commands || []) {
             commands += 1;
-            withAliases += (cmd.names || []).length;
+            for (const name of cmd.names || []) names.add(name);
         }
     }
+    // The docs catalog is the authoritative command surface (it parses the
+    // real dispatcher and the music tree), so advertise its alias-inclusive
+    // total everywhere instead of a second, drifting count.
+    let withAliases = names.size;
+    try {
+        const docs = require('../dashboard/commandDocs').buildCommandDocs();
+        if (Number.isFinite(docs?.withAliases)) withAliases = docs.withAliases;
+    } catch (_) { /* docs unavailable — fall back to the help catalog */ }
     return { commands, withAliases, categories: CATEGORY_ORDER.length };
 }
 
@@ -650,7 +663,7 @@ function helpStatsLine({ prefix = config.prefix || '$', client = null, servers =
 }
 
 function mainMenuText(options = {}) {
-    const text = [helpStatsLine(options), '', categoryLines().join('\n')].join('\n');
+    const text = [helpStatsLine(options), categoryLines().join('\n')].join('\n');
     if (!hasBetaCommands()) return text;
     return `${text}\n\n${BETA_TAG} = beta feature — the server must be in the beta program`;
 }
@@ -739,19 +752,12 @@ function mainMenuEmbed(prefix, client, options = {}) {
 }
 
 function categorySelectRow(currentCategory = null, customId = 'help_select') {
-    let menuKeys = MENU_ORDER;
-    if (currentCategory && CATALOG[currentCategory]?.members) {
-        menuKeys = CATALOG[currentCategory].members;
-    } else if (currentCategory) {
-        const parent = MENU_ORDER.find(key => (CATALOG[key]?.members || []).includes(currentCategory));
-        if (parent) menuKeys = CATALOG[parent].members;
-    }
     return new ActionRowBuilder()
         .addComponents(
             new StringSelectMenuBuilder()
                 .setCustomId(customId)
                 .setPlaceholder('Select a command category')
-                .addOptions(menuKeys.map(k => {
+                .addOptions(ALL_CATEGORY_KEYS.map(k => {
                     const cat = CATALOG[k];
                     return {
                         // The select renders its emoji before the label, so the
@@ -926,6 +932,7 @@ module.exports = {
     buildHelpPayload,
     CATEGORY_ORDER,
     MENU_ORDER,
+    ALL_CATEGORY_KEYS,
     CORE_CATEGORY_KEYS,
     SPECIAL_CATEGORY_KEYS,
     BETA_FEATURES,

@@ -25,16 +25,15 @@ test('Core and Special partition every help category exactly once', () => {
     assert.equal(union.size, help.CATEGORY_ORDER.length);
 });
 
-test('the top-level menu shows only Core and Special', () => {
+test('the top-level menu renders Core and Special sections with every category', () => {
     const menu = help.mainMenuText({ prefix: '$', servers: 1 });
-    assert.match(menu, /–> Core/);
-    assert.match(menu, /–> Special/);
-    assert.doesNotMatch(menu, /–> General/);
-    assert.doesNotMatch(menu, /–> Economy/);
+    assert.match(menu, /^Core$/m);
+    assert.match(menu, /^Special$/m);
+    for (const key of help.CORE_CATEGORY_KEYS) assert.ok(menu.includes(help.CATALOG[key].label));
+    for (const key of help.SPECIAL_CATEGORY_KEYS) assert.ok(menu.includes(help.CATALOG[key].label));
 
     const options = help.categorySelectRow().toJSON().components[0].options;
-    assert.equal(options.length, 2);
-    assert.deepEqual(options.map(o => o.value), ['core', 'special']);
+    assert.deepEqual(options.map(o => o.value), help.ALL_CATEGORY_KEYS);
 });
 
 test('Core and Special pages list their member categories', () => {
@@ -50,17 +49,12 @@ test('Core and Special pages list their member categories', () => {
     assert.doesNotMatch(specialText, /–> Core/);
 });
 
-test('selecting a superset or one of its members shows that group', () => {
-    const coreOptions = help.categorySelectRow('core').toJSON().components[0].options;
-    assert.equal(coreOptions.length, help.CORE_CATEGORY_KEYS.length);
-    assert.deepEqual(coreOptions.map(o => o.value), help.CORE_CATEGORY_KEYS);
-
-    const specialOptions = help.categorySelectRow('special').toJSON().components[0].options;
-    assert.equal(specialOptions.length, help.SPECIAL_CATEGORY_KEYS.length);
-
-    // A member page keeps the user inside the same group.
-    const generalOptions = help.categorySelectRow('general').toJSON().components[0].options;
-    assert.deepEqual(generalOptions.map(o => o.value), help.CORE_CATEGORY_KEYS);
-    const gamesOptions = help.categorySelectRow('games').toJSON().components[0].options;
-    assert.deepEqual(gamesOptions.map(o => o.value), help.SPECIAL_CATEGORY_KEYS);
+test('the category select lists Core categories then Special categories', () => {
+    assert.deepEqual(
+        help.ALL_CATEGORY_KEYS,
+        [...help.CORE_CATEGORY_KEYS, ...help.SPECIAL_CATEGORY_KEYS],
+    );
+    const options = help.categorySelectRow('general').toJSON().components[0].options;
+    assert.deepEqual(options.map(o => o.value), help.ALL_CATEGORY_KEYS);
+    assert.equal(options.find(o => o.value === 'general').default, true);
 });

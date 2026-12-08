@@ -378,13 +378,15 @@ The `/help` → **💬 Sash** menu (`events/interactionCreate.js` `showSashHelp(
 
 ## Help menu: Core + Special supersets
 
-The top-level help menu now shows **two superset categories** instead of the full 24-category list. `utils/prefixHelp.js` keeps `CATEGORY_ORDER` (all real categories, so `$help economy` and direct category pages still work) and adds `MENU_ORDER = ['core', 'special']` used by `mainMenuText`, `categoryLines`, `categorySelectRow`, `/help` choices and the Sash main menu.
+The help menu is split into two sections. `utils/prefixHelp.js` keeps `CATEGORY_ORDER` (all real categories, so `$help economy` and direct category pages still work), adds `CORE_CATEGORY_KEYS` / `SPECIAL_CATEGORY_KEYS` / `ALL_CATEGORY_KEYS`, and `MENU_ORDER = ['core', 'special']` for the Sash buttons.
 
+- **Main menu:** the stats block is followed by `Core`, its member categories (`<emoji> –> Label`), then `Special`, its member categories. `categoryLines()` builds those two headings; the select menu lists all `ALL_CATEGORY_KEYS` in Core-then-Special order.
 - **Core members:** `general, information, leveling, giveaway, invite, birthdays, music, tickets, youtube, welcome, moderation, antinuke, automation, developer, admin`.
 - **Special members:** every remaining category (`ai, games, social, funny, utility, economy, shop, community, extra`/Channel).
-- **Directory pages:** `CATALOG.core` / `CATALOG.special` are `directory: true` with a `members` list. `categoryText('core'|'special')` renders the member categories as `<emoji> –> Label` lines (no command dump); `categorySelectRow('core'|'special')` lists that group's member categories so users drill in. Selecting a member page keeps the same group's select options.
-- **Sash:** the main Sash menu shows Core/Special; their drill-down pages render the directory text plus member-category buttons (`help_sash_<member>`), then the back button. `buildSashCategories` still builds every catalog key so member buttons resolve.
-- **Tests:** `tests/helpSupersetCategories.test.js` (partition, top-level menu, directory pages, group-preserving selects), plus updated `helpMenuNoCategoryDescriptions`, `emojiCatalog`, `sashMenu`, `socialFun`, `utility`, `aiAssistant` and `embedSendCommand` assertions.
+- **Directory pages:** `CATALOG.core` / `CATALOG.special` are still `directory: true` with a `members` list, so `$help core` / `$help special` render the member-category directory; the Sash Core/Special drill-downs render the same text plus member buttons (`help_sash_<member>`).
+- **Command count is docs-sourced:** `commandStats().withAliases` reads `dashboard/commandDocs.js` `buildCommandDocs().withAliases` (unique command names + aliases, parsed from the real dispatcher + music tree), so `$help`, `/help` and `$stats` show the same total as `/docs`. `countWithAliases()` dedupes aliases and the docs `#docs-count`/per-category counts use it. Current total: **375**.
+- **Untracked commands are in help:** `broadcast` (Administration), `np`/`noprefix` (Developer), `steal`/`stealemoji` (Utility) and `td` (truthdare alias) now exist in both the help catalog and docs, so their unique name sets match exactly.
+- **Tests:** `tests/helpSupersetCategories.test.js`, `tests/commandDocs.test.js` (help/docs count + name-set parity, untracked commands), plus updated `helpMenuNoCategoryDescriptions`, `emojiCatalog`, `sashMenu`, `socialFun`, `utility`, `aiAssistant`, `helpStatsLine` and `embedSendCommand` assertions.
 
 ## Help category: Channel (was Extra)
 
