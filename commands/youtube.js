@@ -4,15 +4,13 @@ const config = require('../config');
 /**
  * /youtube — YouTube Notifications (Creator Hub).
  *
- * The feature is configured ENTIRELY from the PrimeBot dashboard (the 🎬 YouTube
- * tab under Server features): subscribing to creators, choosing the destination
- * channel, customizing the announcement embed and viewing history/health. This
- * command exists so admins who type `/youtube` in Discord are pointed at the
- * right place instead of getting an "unknown command" error — the same pattern
- * the Tickets feature uses. It does not modify any configuration.
+ * Configured from the PrimeBot dashboard (🎬 YouTube tab) OR from Discord with
+ * the prefix commands (`$youtube add|remove|list|channel|enable|disable|test|
+ * status`). Both surfaces edit the same `youtube_subscriptions` table. This
+ * slash command points admins at both options.
  */
 
-const DASHBOARD_NOTICE = '🎬 YouTube Notifications are configured from the PrimeBot dashboard (Server settings → 🎬 YouTube). There you can subscribe to creators, choose the announcement channel, customize the embed and view announcement history.';
+const DASHBOARD_NOTICE = '🎬 YouTube Notifications can be configured from the PrimeBot dashboard (Server settings → 🎬 YouTube) or from Discord with `$youtube` prefix commands — both edit the same subscriptions.';
 
 function dashboardUrl() {
     const base = (config.website || process.env.DASHBOARD_BASE_URL || 'https://primebot-online.vercel.app').replace(/\/$/, '');
@@ -22,7 +20,7 @@ function dashboardUrl() {
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('youtube')
-        .setDescription('YouTube upload notifications (configured from the dashboard)')
+        .setDescription('YouTube upload notifications — dashboard or $youtube prefix commands')
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
         .setDMPermission(false),
 
@@ -36,6 +34,7 @@ module.exports = {
                 .addFields(
                     { name: '📺 What it does', value: 'Announces new uploads from any public YouTube channel — no API key required. Existing videos are never announced; only new uploads after you subscribe.', inline: false },
                     { name: '🎛️ Configure it', value: `[Open the PrimeBot dashboard](${url})`, inline: false },
+                    { name: '💬 Or from Discord', value: '`$youtube add <channel|@handle|UC…> [#channel]`\n`$youtube list` • `$youtube remove <id|name>`\n`$youtube channel <#channel>` • `$youtube test <id|name>`', inline: false },
                 )
                 .setFooter({ text: `PrimeBot v${config.version}` })
                 .setTimestamp();

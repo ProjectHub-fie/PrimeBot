@@ -26,6 +26,16 @@ module.exports = {
                 });
         }
 
+        // Utility: restore AFK statuses into memory and re-arm the persisted
+        // reminders. Only the active node is ready, so reminders are never
+        // scheduled twice (and a claim still guards against a restart race).
+        try {
+            require('../utils/utility').initialize(client)
+                .catch(err => console.warn('[UTILITY] Startup restore failed:', err.message));
+        } catch (err) {
+            console.warn('[UTILITY] Startup restore failed:', err.message);
+        }
+
         // Giveaway application emojis: resolve the animated `gift` + `giveaway`
         // emojis at boot (verifies animated=true) so the first giveaway is not
         // delayed and a missing/static emoji is visible in the logs.

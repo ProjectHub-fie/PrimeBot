@@ -136,18 +136,19 @@ function docCommandCard(prefix, cmd) {
 }
 
 function docsPage({ clientId, user } = {}) {
-    const { commands, categories } = commandDocs.buildCommandDocs();
+    const { commands, categories, withAliases } = commandDocs.buildCommandDocs();
     const prefix = '$'; // default server prefix for usage examples
 
     const sections = categories
         .map((cat) => {
             const cmds = commands.filter((c) => c.category === cat.name);
             if (!cmds.length) return '';
+            const count = commandDocs.countWithAliases(cmds);
             return `<section class="doc-cat" data-category="${esc(cat.name.toLowerCase())}">
       <div class="doc-cat-head">
         <span class="doc-cat-icon">${svgIcon(cat.icon)}</span>
         <h2>${esc(cat.name)}</h2>
-        <span class="doc-cat-count">${cmds.length} command${cmds.length === 1 ? '' : 's'}</span>
+        <span class="doc-cat-count">${count} command${count === 1 ? '' : 's'}</span>
       </div>
       <div class="doc-cmd-grid">
         ${cmds.map((cmd) => docCommandCard(prefix, cmd)).join('\n        ')}
@@ -176,7 +177,7 @@ function docsPage({ clientId, user } = {}) {
         <input id="docs-search" class="docs-search" type="search" placeholder="Search commands, categories, permissions…" autocomplete="off" aria-label="Search commands" />
       </div>
       <div class="docs-meta-row">
-        <span id="docs-count">${commands.length} commands</span>
+        <span id="docs-count">${withAliases} commands</span>
         <span class="docs-meta-hint">Press <kbd>/</kbd> to search</span>
       </div>
 

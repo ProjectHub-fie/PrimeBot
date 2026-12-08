@@ -12,16 +12,13 @@ const ROOT = path.join(__dirname, '..');
 
 test('commandStats counts canonical commands and every alias', () => {
     let commands = 0;
-    let withAliases = 0;
     for (const key of help.CATEGORY_ORDER) {
-        for (const cmd of help.CATALOG[key].commands) {
-            commands += 1;
-            withAliases += cmd.names.length;
-        }
+        for (const cmd of help.CATALOG[key].commands) commands += 1;
     }
     const stats = help.commandStats();
+    const docs = require('../dashboard/commandDocs').buildCommandDocs();
     assert.equal(stats.commands, commands);
-    assert.equal(stats.withAliases, withAliases);
+    assert.equal(stats.withAliases, docs.withAliases);
     assert.ok(stats.withAliases >= stats.commands, 'aliases can only add names');
     assert.equal(stats.categories, help.CATEGORY_ORDER.length);
 });
@@ -54,7 +51,6 @@ test('the main menu and every category page start with the stats line', () => {
     const expected = help.helpStatsLine(options).split('\n');
     const menu = help.mainMenuText(options).split('\n');
     assert.deepEqual(menu.slice(0, expected.length), expected);
-    assert.equal(menu[expected.length], '', 'blank line before the categories');
 
     for (const key of help.CATEGORY_ORDER) {
         const lines = help.categoryText(key, options).split('\n');

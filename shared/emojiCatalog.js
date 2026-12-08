@@ -325,7 +325,7 @@ const EMOJI_FALLBACKS = Object.freeze({
     mute: '🔇', volumemiddle: '🔉', volumelow: '🔈', shuffle: '🔀',
     rewind: '⏪', queue: '🎶', playlist: '💽', pause: '⏸️', loop: '🔁',
     forward: '⏩', filter: '🎛️', addsong: '🎶', replay: '🔁',
-    extra: '✨', role: '🎭', delete: '🗑️', left: '◀️', right: '▶️',
+    extra: '✨', shop: '🛒', role: '🎭', delete: '🗑️', left: '◀️', right: '▶️',
     tick: '✅', cross: '❌', dot: '🎵', warn: '⚠️', search: '🔎',
     jump: '⏭️', loading: '⏳', config: '⚙️', information: 'ℹ️',
     home: '🏠', ignore: '🔕', profile: '👤', premium: '💎', dnd: '🔴',
@@ -350,6 +350,8 @@ const EMOJI_FALLBACKS = Object.freeze({
  * drill-down titles.
  */
 const HELP_CATEGORY_EMOJI = Object.freeze({
+    core: 'home',
+    special: 'premium',
     general: 'home',
     ai: 'extra',
     information: 'information',
@@ -357,6 +359,11 @@ const HELP_CATEGORY_EMOJI = Object.freeze({
     birthdays: 'extra',
     leveling: 'profile',
     games: 'fun',
+    economy: 'extra',
+    shop: 'shop',
+    giveaway: 'welc',
+    social: 'loveone',
+    funny: 'fun',
     community: 'extra',
     invite: 'extra',
     extra: 'extra',

@@ -348,21 +348,26 @@ test('help menu renders category emojis in headings, fields and select options',
             makeEmoji(LINIX_EMOJI_CATALOG.information.id, 'information'),
             makeEmoji(LINIX_EMOJI_CATALOG.autoresponder.id, 'autoresponder'),
             makeEmoji(LINIX_EMOJI_CATALOG.antinuke.id, 'antinuke'),
+            makeEmoji(LINIX_EMOJI_CATALOG.loveone.id, 'love'),
         ],
     });
     const manager = buildManager(makeClient([guildA]));
     await manager.refresh({ force: true });
     globalThis.__primebotEmojiManager = manager;
 
-    const { mainMenuEmbed, categorySelectRow, categoryEmbed, CATEGORY_ORDER } = require('../utils/prefixHelp');
+    const { mainMenuEmbed, categorySelectRow, categoryEmbed, categoryIcon, CATEGORY_ORDER, ALL_CATEGORY_KEYS } = require('../utils/prefixHelp');
     const menu = mainMenuEmbed('$', null);
     assert.equal(menu.data.fields, undefined);
+    assert.ok(menu.data.description.includes('\nCore\n'));
     assert.ok(menu.data.description.includes(`<:home:${LINIX_EMOJI_CATALOG.home.id}> –> General`));
 
     const select = categorySelectRow().toJSON().components[0].options;
-    assert.equal(select.length, CATEGORY_ORDER.length);
-    assert.ok(select.every(o => o.emoji && o.emoji.id));
+    assert.equal(select.length, ALL_CATEGORY_KEYS.length);
+    // Categories without a validated custom emoji fall back to Unicode (Shop).
+    assert.ok(select.every(o => o.emoji && (o.emoji.id || o.emoji.name)));
     assert.equal(select[0].label, '–> General');
+    const shopOption = select.find(o => o.label.endsWith('Shop'));
+    assert.equal(shopOption.emoji.name, '🛒');
 
     const general = categoryEmbed('general', '$');
     assert.match(general.data.title, /^<:home:/);

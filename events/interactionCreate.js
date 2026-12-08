@@ -31,9 +31,9 @@ async function showMainHelpUpdate(interaction) {
  * Helper function to show category help for button interactions
  */
 function buildSashCategories(prefix) {
-    const { CATALOG, CATEGORY_ORDER, categoryIcon, CATEGORY_SEPARATOR } = require('../utils/prefixHelp');
+    const { CATALOG, CATEGORY_ORDER, MENU_ORDER, categoryIcon, CATEGORY_SEPARATOR } = require('../utils/prefixHelp');
     const out = {};
-    for (const key of CATEGORY_ORDER) {
+    for (const key of [...MENU_ORDER, ...CATEGORY_ORDER]) {
         const cat = CATALOG[key];
         if (!cat) continue;
         out[key] = {
@@ -41,7 +41,8 @@ function buildSashCategories(prefix) {
             label: `${CATEGORY_SEPARATOR} ${cat.label}`,
             title: `${categoryIcon(key, cat.icon)} ${CATEGORY_SEPARATOR} ${cat.label}`,
             color: cat.color,
-            fields: cat.commands.map(c => {
+            members: cat.members || [],
+            fields: (cat.commands || []).map(c => {
                 // A row with `display` documents one subcommand (e.g.
                 // "invite config") — show that, and only list aliases for the
                 // canonical row so subcommand rows don't repeat them.
@@ -61,7 +62,7 @@ async function showSashHelp(interaction, page) {
     const category = page || 'main';
     const prefix = config.prefix;
     const SASH_CATEGORIES = buildSashCategories(prefix);
-    const ORDER = Object.keys(SASH_CATEGORIES);
+    const ORDER = require('../utils/prefixHelp').MENU_ORDER;
     const {
         buildHelpPayload,
         mainMenuText,
@@ -95,13 +96,21 @@ async function showSashHelp(interaction, page) {
                     .setEmoji(SASH_CATEGORIES[k].icon))
             ));
         }
-        rows.push(new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-                .setCustomId('help_back')
-                .setLabel('Back to Categories')
-                .setStyle(ButtonStyle.Secondary)
-                .setEmoji(emoji('left', '↩️'))
-        ));
+        const backToCategories = new ButtonBuilder()
+            .setCustomId('help_back')
+            .setLabel('Back to Categories')
+            .setStyle(ButtonStyle.Secondary)
+            .setEmoji(emoji('left', '↩️'));
+
+        // Discord caps a message at 5 action rows. With 21 categories the last
+        // category row holds a single button, so the back button shares it
+        // instead of opening a sixth row.
+        const lastRow = rows[rows.length - 1];
+        if (lastRow && lastRow.components.length < 5) {
+            lastRow.addComponents(backToCategories);
+        } else {
+            rows.push(new ActionRowBuilder().addComponents(backToCategories));
+        }
 
         await interaction.update(buildHelpPayload({ text: mainMenuText({ prefix, client: interaction.client }), rows }));
         scheduleComponentExpiry(interaction.message);
@@ -118,10 +127,26 @@ async function showSashHelp(interaction, page) {
         return;
     }
 
+    const memberRows = [];
+    if (cat.members?.length) {
+        for (let i = 0; i < cat.members.length; i += 5) {
+            memberRows.push(new ActionRowBuilder().addComponents(
+                cat.members.slice(i, i + 5).map((memberKey) => {
+                    const member = SASH_CATEGORIES[memberKey];
+                    return new ButtonBuilder()
+                        .setCustomId(`help_sash_${memberKey}`)
+                        .setLabel((member?.label || memberKey).slice(0, 80))
+                        .setStyle(ButtonStyle.Secondary)
+                        .setEmoji(member?.icon || categoryIcon(memberKey));
+                })
+            ));
+        }
+    }
+
     await interaction.update(buildHelpPayload({
         title: categoryTitle(category),
         text: categoryText(category, { prefix, client: interaction.client }),
-        rows: [backButton],
+        rows: [...memberRows, backButton],
     }));
     scheduleComponentExpiry(interaction.message);
 }
@@ -288,10 +313,31 @@ module.exports = {
                 return;
             }
 
+            // Mini Games — buttons and select menus (accept, moves, votes, rematch).
+            if (interaction.isButton() || interaction.isStringSelectMenu()) {
+                if (await require('../utils/games').handleInteraction(interaction)) return;
+            }
+
+            // Global Prime Credits economy — hub navigation, pagination, shop
+            // category select, quest claim buttons and one-tap games. The
+            // handler verifies the component owner before doing anything.
+            if ((interaction.isButton() || interaction.isStringSelectMenu()) && interaction.customId.startsWith('econ:')) {
+                const handled = await require('../utils/economy/commands').handleInteraction(interaction, client);
+                if (handled) return;
+            }
+
             // Handle buttons
             if (interaction.isButton()) {
                 // Get the full customId
                 const customId = interaction.customId;
+
+                // Social Interaction proposals (marry / adopt / duel) are owned
+                // by the collector attached to the proposal message. A live
+                // proposal must be left untouched so the collector can answer;
+                // only a stale/expired button is replied to here.
+                if (require('../utils/socialFun').isSocialCustomId(customId)) {
+                    return require('../utils/socialFun').handleStaleInteraction(interaction);
+                }
 
                 // Log ALL button interactions for debugging
                 // Handle voting buttons IMMEDIATELY before any other processing
@@ -654,7 +700,7 @@ module.exports = {
                         if (category === 'back') {
                             // Show main help menu
                             await showMainHelpUpdate(interaction);
-                        } else if (require('../utils/prefixHelp').CATEGORY_ORDER.includes(category)) {
+                        } else if (Object.prototype.hasOwnProperty.call(require('../utils/prefixHelp').CATALOG, category)) {
                             // Show category help
                             await showCategoryHelpUpdate(interaction, category);
                         } else if (category === 'prefix' || category === 'sash') {

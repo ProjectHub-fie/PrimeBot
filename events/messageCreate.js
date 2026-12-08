@@ -133,6 +133,17 @@ module.exports = {
                 if (automodHit) return; // message was actioned (e.g. deleted) — stop processing
             }
 
+            // Utility: AFK auto-return + mention notices. Only in-memory lookups
+            // run here (the DB delete is fire-and-forget), so this stays cheap on
+            // the message hot path and never blocks command handling.
+            if (message.guild) {
+                try {
+                    await require('../utils/utility').handleMessage(message, { prefix });
+                } catch (err) {
+                    console.error('[UTILITY] AFK hook failed:', err?.message || err);
+                }
+            }
+
             // Mentions — two behaviours:
             //  • a bare mention renders the interactive help card (Components V2)
             //  • a mention with text (or a reply to one of the bot's answers) goes
@@ -1590,9 +1601,9 @@ module.exports = {
 
                 case "commands": {
                     // `$commands [category]` — category browser.
-                    const { CATEGORY_ORDER: _catOrder, showPrefixCategoryHelp: _showCat } = require('../utils/prefixHelp');
+                    const { CATALOG: _catCatalog, showPrefixCategoryHelp: _showCat } = require('../utils/prefixHelp');
                     const _reqCat = args[0]?.toLowerCase();
-                    if (_reqCat && _catOrder.includes(_reqCat)) {
+                    if (_reqCat && _catCatalog[_reqCat]) {
                         return _showCat(message, _reqCat, prefix);
                     }
                     return _showCat(message, null, prefix);
@@ -1604,7 +1615,7 @@ module.exports = {
                     // category browser. Plays a short loading sequence before
                     // revealing the menu (or a specific category's commands).
                     const {
-                        CATEGORY_ORDER,
+                        CATALOG,
                         showPrefixCategoryHelp,
                         buildHelpPayload,
                         mainMenuText,
@@ -1632,7 +1643,7 @@ module.exports = {
                     }
 
                     // Specific category requested → show that category's commands.
-                    if (requestedCategory && CATEGORY_ORDER.includes(requestedCategory)) {
+                    if (requestedCategory && CATALOG[requestedCategory]) {
                         await animMsg?.delete().catch(() => {});
                         return showPrefixCategoryHelp(message, requestedCategory, prefix);
                     }
@@ -4895,17 +4906,12 @@ module.exports = {
                 case "ticket":
                     return message.reply('🎫 Ticket feature can only be used by dashboard. Configure ticket panels from the PrimeBot dashboard (🎫 Tickets tab).');
 
-                // YouTube Notifications — configurable only from the dashboard.
+                // YouTube Notifications — configurable from Discord (prefix)
+                // and the dashboard. Both surfaces edit the same table.
                 case "youtube":
                 case "yt": {
-                    const ytBase = (config.website || process.env.DASHBOARD_BASE_URL || 'https://primebot-online.vercel.app').replace(/\/$/, '');
-                    const ytEmbed = new EmbedBuilder()
-                        .setColor(0xFF0000)
-                        .setTitle('🎬 YouTube Notifications')
-                        .setDescription('🎬 YouTube Notifications are configured from the PrimeBot dashboard (Server settings → 🎬 YouTube). Subscribe to creators, choose the announcement channel and customize the embed there.')
-                        .addFields({ name: 'Configure it', value: `[Open the PrimeBot dashboard](${ytBase})`, inline: false })
-                        .setFooter({ text: `PrimeBot v${config.version}` });
-                    return message.reply({ embeds: [ytEmbed] });
+                    const { handleYoutubePrefix } = require('../utils/youtube/youtubeCommands');
+                    return handleYoutubePrefix({ client, message, args, prefix });
                 }
                 // About Command
                 case "si":
@@ -5602,6 +5608,396 @@ module.exports = {
                         safeBetaReply(message, '❌ An error occurred running the betaserver command. Check the bot logs for details.').catch(() => {});
                     }
                     break;
+                }
+
+                // Social Interaction + Funny & Random — PREFIX ONLY.
+                // Every command routes through the shared utils/socialFun
+                // dispatcher (one implementation per command). No slash
+                // command is registered for any of these.
+                case "ship":
+                case "lovemeter":
+                case "compatibility":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "hug":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "kiss":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "pat":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "slap":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "highfive":
+                case "hf":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "cuddle":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "bonk":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "poke":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "handshake":
+                case "shake":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "marry":
+                case "propose":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "divorce":
+                case "breakup":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "adopt":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "duel":
+                case "fight":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "roast":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "compliment":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "simp":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "iq":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "rate":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "pp":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "howgay":
+                case "gayrate":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "hack":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "shipname":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "predict":
+                case "prediction":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "fortune":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "8ball":
+                case "eightball":
+                case "8b":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "reverse":
+                case "rev":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "mock":
+                case "spongebob":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "emoji":
+                case "emojify":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "eject":
+                case "airlock":
+                {
+                    return require('../utils/socialFun').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                // Utility — PREFIX ONLY. Every command routes through the shared
+                // utils/utility dispatcher; nothing is registered as a slash command.
+                // Existing commands that already cover a proposed feature (poll, ping,
+                // si/serverinfo, snipe, invite tracking) are NOT duplicated here.
+                case "afk":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "remind":
+                case "reminder":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "avatar":
+                case "av":
+                case "pfp":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "banner":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "userinfo":
+                case "ui":
+                case "whois":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "membercount":
+                case "mc":
+                case "members":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "roleinfo":
+                case "ri":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "channelinfo":
+                case "ci":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "firstmessage":
+                case "fm":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "editsnipe":
+                case "esnipe":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "uptime":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "botinfo":
+                case "bi":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "botinvite":
+                case "invitebot":
+                case "addbot":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "calculate":
+                case "calc":
+                case "math":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                case "translate":
+                case "tr":
+                {
+                    return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
+                }
+
+                // Mini Games — prefix-only, handled by the shared game framework.
+                case "rps":
+                case "connect4":
+                case "fourinarow":
+                case "hangman":
+                case "wordle":
+                case "minesweeper":
+                case "memory":
+                case "2048":
+                case "sudoku":
+                case "mastermind":
+                case "coinflip":
+                case "dice":
+                case "guess":
+                case "trivia":
+                case "reactiontest":
+                case "fasttype":
+                case "unscramble":
+                case "oddoneout":
+                case "higherlower":
+                case "anagram":
+                case "chess":
+                case "checkers":
+                case "battleship":
+                case "blackjack":
+                case "solitaire":
+                case "gomoku":
+                case "reversi":
+                case "dotsboxes":
+                case "nim":
+                case "quiz":
+                case "racer":
+                case "wordrace":
+                case "mathrace":
+                case "typingrace":
+                case "bingo":
+                case "auction":
+                case "survival":
+                case "tournament":
+                case "story":
+                case "emojiquiz":
+                case "guessmovie":
+                case "guesssong":
+                case "guesscharacter":
+                case "caption":
+                case "wouldyourather":
+                case "mostlikely":
+                case "draw":
+                case "pictionary":
+                {
+                    await require('../utils/games').handleCommand({ message, args, prefix, client, commandName });
+                    break;
+                }
+
+                // ── Global Prime Credits economy ──────────────────────────
+                // Every case below is one command surface, but they all share
+                // the same global account (keyed on the Discord user id, never
+                // guild+user) and the same Postgres-backed cooldowns, so a
+                // member's balance and claims follow them across every server.
+                case "balance":
+                case "bal":
+                case "wallet":
+                case "daily":
+                case "weekly":
+                case "monthly":
+                case "deposit":
+                case "withdraw":
+                case "pay":
+                case "transfer":
+                case "transactions":
+                case "tx":
+                case "history":
+                case "economy":
+                case "job":
+                case "work":
+                case "beg":
+                case "fish":
+                case "mine":
+                case "hunt":
+                case "farm":
+                case "collect":
+                case "craft":
+                case "quest":
+                case "quests":
+                case "shop":
+                case "buy":
+                case "sell":
+                case "inventory":
+                case "inv":
+                case "items":
+                case "use":
+                case "gift":
+                case "iteminfo":
+                case "item":
+                case "pet":
+                case "adoptpet":
+                case "petshop":
+                case "feed":
+                case "playpet":
+                case "trainpet":
+                case "collection":
+                case "scratchcard":
+                case "treasure":
+                case "economylevel":
+                case "econlevel":
+                case "achievements":
+                case "achieve": {
+                    if (!client.economyManager) {
+                        return message.reply({ content: 'The economy is starting up — try again in a moment.' }).catch(() => {});
+                    }
+                    try {
+                        const { handlePrefix } = require('../utils/economy/commands');
+                        return await handlePrefix({
+                            manager: client.economyManager,
+                            message,
+                            commandName,
+                            args,
+                            prefix,
+                        });
+                    } catch (err) {
+                        console.error('[ECONOMY] Command failed:', err?.message || err);
+                        return message.reply({ content: 'The economy could not process that command right now.' }).catch(() => {});
+                    }
                 }
 
                 case "compile": {

@@ -372,6 +372,26 @@ The `/help` → **💬 Sash** menu (`events/interactionCreate.js` `showSashHelp(
 - **Layout:** the main menu lists every category with a live command count and one button per category, chunked to Discord's **5-buttons-per-row** limit (`for (let i = 0; i < ORDER.length; i += 5)`), plus a final "Back to Categories" row. Drill-down routes are `help_sash_<category>` (routed in the `customId.startsWith('help_')` branch), and the drill-down pages' back button targets `help_sash`.
 - **Tests:** `tests/sashMenu.test.js` (catalog link, absence of the old literal, no menu-vs-switch drift, component limits, drill-down routes) and the sash case in `tests/embedSendCommand.test.js`.
 
+### Static giveaways are a top-level help category
+
+`utils/games/constants.js` now exports `GIVEAWAY` separately from `ALL`. `utils/prefixHelp.js` renders it as the **Giveaways** category (`giveaway` key, icon `welc`, placed after `economy`), so `giveaway`/`gstart`, `end`/`gend` and `reroll` are no longer listed under Games. The `/docs` page already had a `Giveaways` category, so it keeps that metadata; only the help-menu placement moved. Dispatch is unchanged in `events/messageCreate.js` (the same switch cases still handle them). `tests/games.test.js` pins the split.
+
+## Help menu: Core + Special supersets
+
+The help menu is split into two sections. `utils/prefixHelp.js` keeps `CATEGORY_ORDER` (all real categories, so `$help economy` and direct category pages still work), adds `CORE_CATEGORY_KEYS` / `SPECIAL_CATEGORY_KEYS` / `ALL_CATEGORY_KEYS`, and `MENU_ORDER = ['core', 'special']` for the Sash buttons.
+
+- **Main menu:** the stats block is followed by `Core`, its member categories (`<emoji> –> Label`), then `Special`, its member categories. `categoryLines()` builds those two headings; the select menu lists all `ALL_CATEGORY_KEYS` in Core-then-Special order.
+- **Core members:** `general, information, leveling, giveaway, invite, birthdays, music, tickets, youtube, welcome, moderation, antinuke, automation, developer, admin`.
+- **Special members:** every remaining category (`ai, games, social, funny, utility, economy, shop, community, extra`/Channel).
+- **Directory pages:** `CATALOG.core` / `CATALOG.special` are still `directory: true` with a `members` list, so `$help core` / `$help special` render the member-category directory; the Sash Core/Special drill-downs render the same text plus member buttons (`help_sash_<member>`).
+- **Command count is docs-sourced:** `commandStats().withAliases` reads `dashboard/commandDocs.js` `buildCommandDocs().withAliases` (unique command names + aliases, parsed from the real dispatcher + music tree), so `$help`, `/help` and `$stats` show the same total as `/docs`. `countWithAliases()` sums each docs entry plus its alias list, and the docs `#docs-count`/per-category counts use it. Current total: **514** (259 documented entries + 255 alias rows; the unique-name set is 375).
+- **Untracked commands are in help:** `broadcast` (Administration), `np`/`noprefix` (Developer), `steal`/`stealemoji` (Utility) and `td` (truthdare alias) now exist in both the help catalog and docs, so their unique name sets match exactly.
+- **Tests:** `tests/helpSupersetCategories.test.js`, `tests/commandDocs.test.js` (help/docs count + name-set parity, untracked commands), plus updated `helpMenuNoCategoryDescriptions`, `emojiCatalog`, `sashMenu`, `socialFun`, `utility`, `aiAssistant`, `helpStatsLine` and `embedSendCommand` assertions.
+
+## Help category: Channel (was Extra)
+
+The `extra` help category (quick channel/category management: `$cp`, `$cv`, `$mkdir`, `$hmkdir`) is labelled **Channel** in the help menu and `/docs`. The internal key stays `extra` for back-compat with `CATEGORY_ORDER`, `HELP_CATEGORY_EMOJI` and `getCategoryPermissionLevel`.
+
 ## Dashboard layout: back button
 
 The top-nav back button is only rendered on sub-pages, NOT on the **Servers** page (`/`, the server-selection landing page after login). `dashboard/render/layout.js` `render()`/`navHTML()` take a `hideBack` option; `dashboard/render/pages.js` `overviewPage` (the Servers page) passes `hideBack: true`. The back button is redundant on the landing page (there's nothing to go back to) and was visually confusing.
@@ -441,6 +461,8 @@ A **🎂 Birthdays** tab (sidebar key `birthdays`, icon `cake`) at `/guild/:guil
 - **Custom image:** new `embed_image_url` column on `birthdays_guilds` (migration `migrations/0019_add_birthday_embed_image.sql`; self-created via `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` in both the bot's `_ensureTables()` and the dashboard's `ensureBirthdayTables()`, and in `shared/schema.js` as `embedImageUrl`). `BirthdayManager.setEmbedImage(guildId, url|null)` write-throughs to DB + cache; `sendBirthdayCelebration` applies `guildData.imageUrl` as `embed.setImage()` after picking the rotating built-in style, so a configured URL wins on every embed. The same custom URL also overrides the image on the `/birthday list` / `$birthday list` embed: `BirthdayManager.getListImageUrl(guildId)` returns the custom `imageUrl` when set, otherwise the hardcoded `DEFAULT_LIST_IMAGE_URL` (module const + static on the class). The hardcoded celebration/list images are permanent fallbacks — never removed; a cleared custom URL just reverts to them.
 - **Bot reload:** `BirthdayManager` now re-reads the tables on a `setInterval` (`BIRTHDAY_RELOAD_INTERVAL_MS`, default **5s**) so dashboard edits (settings, image, added/removed birthdays) take effect without a bot restart; all timers are `unref`'d. `setBirthday` also accepts the options-object call shape (`{ guildId, userId, month, day, year }`) used by the slash command, and `setAnnouncementChannel`/`setBirthdayRole` aliases exist for the command paths.
 - **Dashboard API:** `GET`/`PATCH` `/api/guilds/:guildId/birthdays` (settings: `channelId`, `roleId`, `imageUrl` — http(s)-validated, empty clears), `POST /api/guilds/:guildId/birthdays` (add by userId+month+day+optional year, upsert on `(guild_id, user_id)`), `DELETE /api/guilds/:guildId/birthdays/:userId`. All guarded by `requireAuth` + `requireGuildAdmin` and recorded in the audit log (`recordWebsiteLog`). `getGuildConfig` now also returns `birthdaySettings` + `birthdays` so the page pre-populates server-side.
+- **Help:** the Birthdays help category lists every `$birthday` subcommand (`set`, `remove`, `list`, `check`, `channel`, `role`) as its own row via `display` entries in `utils/prefixHelp.js`.
+
 - **Page/client:** `dashboard/render/guild-pages.js` `birthdaysPage` (SVG icons only — `cake`, `calendar`, `userPlus`; channel/role selects via `data-channel-select`/`data-role-select`, live image preview) + `dashboard/public/js/birthdays.js` (list render, add/remove, `saveBar.register`/`track` for the settings fields). Styles: `.bd-add-form`, `.bd-image-preview-wrap`, `.bd-table` in `styles.css`.
 - **Env vars:** `BIRTHDAY_DATABASE_URL` (optional, falls back to `FALLBACK_DATABASE_URL`/`DATABASE_URL`), `BIRTHDAY_RELOAD_INTERVAL_MS` (optional, default 5000). Set in Vercel → Environment Variables.
 - **Tests:** `tests/birthdaysDashboard.test.js` (page render + SVG icons + pre-population; manager `setEmbedImage` write-through, custom-image embed override, object-style `setBirthday`, reload-loop startup — pg pool stubbed, same pattern as `serverSettingsInit.test.js`); `birthdaysPage` is in the `redesignSmoke.test.js` guild-page loop.
@@ -1169,9 +1191,17 @@ Already-open dashboard tabs pick up a new Vercel deployment without a manual ref
 - **Layout wiring:** `render/layout.js` injects `window.__PRIMEBOT_DEPLOY__` + `?v=` on asset URLs and loads `auto-update.js`. `common.js` `SaveBar` exposes `isDirty()` and `registerUnsavedSignal(fn)` so the auto-updater can defer during edits.
 - **Tests:** `tests/deployUpdate.test.js` (30) — version resolution + local fallback, the build script, `/version.json` + HTML + `/api` cache headers, and a vm-sandbox of `auto-update.js` (reload on change, route preservation, no reload loop, hidden-tab pause, network-error tolerance, deferral during unsaved edits).
 
-## YouTube Notifications (Creator Hub) — dashboard-only
+## YouTube Notifications (Creator Hub) — dashboard + bot
+### Bot-side configuration ($youtube / $yt)
 
-Announces new uploads from public YouTube channels. Configured **only** from the dashboard's **🎬 YouTube** tab (`/guild/:id/youtube`); `/youtube` and `$youtube`/`$yt` just reply with a pointer to the dashboard (Tickets pattern).
+`utils/youtube/youtubeCommands.js` (`handleYoutubePrefix`) is the single prefix handler, dispatched from `events/messageCreate.js`. `utils/youtube/youtubeConfig.js` is the bot's CRUD layer over `youtubePool` (add/list/find/update/remove/setAllChannels/stats/recent) — it does NOT import dashboard code. Requires **Manage Server**; every destination channel is validated to belong to the guild and to be text/announcement with View Channel + Send Messages + Embed Links.
+
+Subcommands: `$youtube` (overview), `list`, `add <channel|@handle|UC…> [#channel]` (defaults to the current channel), `remove <id|name|UC…>`, `channel <#channel>` (all subscriptions) or `channel <id|name> <#channel>`, `enable|disable|pause|resume <id|name>`, `test <id|name> [#channel]`, `status`. `test` calls `client.youtubeManager.sendTestAnnouncement` with the raw DB row. The `/youtube` slash command now points at both the dashboard and these prefix commands.
+
+The help catalog (`utils/prefixHelp.js` CATALOG.youtube) lists every subcommand with `display`, and `/docs` has a dedicated **YouTube** category (`dashboard/commandDocs.js` METADATA.youtube). Tests: `tests/youtubeBotConfig.test.js`.
+
+
+Announces new uploads from public YouTube channels. Configured from the dashboard's **🎬 YouTube** tab (`/guild/:id/youtube`) **or** from Discord with the prefix commands `$youtube` / `$yt` (sash menu → YouTube). Both surfaces read/write the same `youtube_subscriptions` table, so a change from either is visible to the polling manager on every node.
 
 - **No API key / no login.** Detection uses the public RSS/Atom feed `https://www.youtube.com/feeds/videos.xml?channel_id=<UC…>`. `utils/youtubeFeed.js` resolves URLs/`@handles` to a stable channel id (`parseChannelReference` in `shared/youtubeConstants.js` handles `/channel/`, `/@handle`, `/user/`, `/c/`, bare id, bare handle; a video URL is explicitly *not* a channel). **SSRF guard:** `assertAllowed(url)` refuses any host not in `ALLOWED_HOSTS` (youtube.com/youtu.be variants) and any non-https URL before the socket opens; handles/legacy URLs are resolved by fetching the channel page and reading `channelId`/`og:title`/`og:image` (never arbitrary user URLs).
 - **Storage — `YOUTUBE_DATABASE_URL`** (`server/youtubeDb.js` → `youtubePool`, falls back `FALLBACK_DATABASE_URL` → `DATABASE_URL`; covered by the `server/*Db.js` static audit in `tests/fallbackDatabaseUrl.test.js`). Tables: `youtube_subscriptions` (UNIQUE `(guild_id, youtube_channel_id)`), `youtube_announcements` (UNIQUE `(guild_id, youtube_channel_id, video_id)` = the cross-node duplicate guard), `youtube_poll_lease` (single row, id=1). Self-created via `ensureYoutubeTables()`; migration `migrations/0030_add_youtube_notifications.sql` + `shared/schema.js` mirror the shape. **Same-DB requirement:** the dashboard AND all three shard nodes must share it.
@@ -2618,3 +2648,274 @@ A per-server `/guild/:guildId/integrations` page (sidebar **Integrations**, top-
 - **Permissions:** `integration_permissions(guild_id, permission, enabled)` with keys `read|execute|manage|webhooks|logs|shell`; enforced by `requireIntegrationPermission()` on every API route (not just hidden in the UI). Owner-only shell template/kill-switch routes use `botRoles.isConfigOwner`.
 - **Guild isolation:** every repo function takes `guildId` and binds it in SQL; credential reads JOIN `integrations` on `guild_id`; guild ids come only from the authenticated route. Tested in `tests/integrationRepo.test.js`.
 - **Tests:** `tests/integrationRepo.test.js` (11), `tests/integrationSecurity.test.js` (40), `tests/integrationHttp.test.js` (37). The security suite stubs only the repo module (no Postgres) and injects the transport/DNS seams so the real guards run without network. **Gotcha:** a new API route must be added to the `ROUTES` list in `integrationHttp.test.js` or its 401 guard is untested.
+
+## Social Interaction + Funny & Random (prefix-only)
+
+Two help categories backed by one shared dispatcher: **Social Interaction**
+(`ship, hug, kiss, pat, slap, highfive, cuddle, bonk, poke, handshake, marry,
+divorce, adopt, duel`) and **Funny & Random** (`roast, compliment, simp, iq,
+rate, pp, howgay, hack, shipname, predict, fortune, 8ball, reverse, mock,
+emoji, eject`). **None of them is a slash command** — `commands/` is untouched
+and `deploy-commands.js` never sees them.
+
+- **Dispatch:** every case in `events/messageCreate.js`'s `switch (commandName)`
+  calls `utils/socialFun` `handleCommand({ message, args, prefix, commandName,
+  client })`. Aliases live in `utils/socialFun/constants.js` `ALIASES`
+  (`lovemeter`/`compatibility` → ship, `hf`, `shake`, `propose`, `breakup`,
+  `fight`, `eightball`/`8b`, `prediction`, `rev`, `spongebob`, `emojify`,
+  `airlock`, `gayrate`). Add a command = one handler + one `ALIASES`/`USAGE`
+  entry + one `case` + one `CATALOG` entry (help) + one `METADATA` entry (docs).
+- **Help icons:** `HELP_CATEGORY_EMOJI.social = 'loveone'` (custom emoji
+  **love**, id `1222100917206388766`, static) and `.funny = 'fun'`
+  (id `1231172370929156106`, static). Both come from `shared/emojiCatalog.js`
+  `LINIX_EMOJI_CATALOG`; never invent ids. `entryIsBeta()` + `noBeta: true`
+  keeps `$emoji` from being tagged 🧪 (the legacy `#emoji` store commands are
+  the beta feature, `$emoji <text>` is not).
+- **State is in memory** (`utils/socialFun/store.js`): marriages and adoptions
+  are per-guild maps, proposals/cooldowns are capped + pruned on each dispatch.
+  No database table, no timers on the hot path. A restart clears relationships.
+- **Interactive commands** (`marry`, `adopt`, `duel`) post Accept/Decline
+  buttons (`social:<type>:<accept|decline>:<pendingId>`) and a
+  `createMessageComponentCollector` on that message. Only the target can
+  answer; anyone else gets an ephemeral "only X can answer" reply. Proposals
+  expire (`PROPOSAL_TTL_MS` 60s, duels 45s) and the message is edited to an
+  expired card. `events/interactionCreate.js` early-returns for `social:` ids —
+  a live proposal belongs to its collector, and a stale button gets one
+  ephemeral "expired" reply instead of the generic "not functional" fallback.
+- **`ship` is deterministic** (sha256 of `guildId|sortedUserIdA|sortedUserIdB`)
+  so the same pair always gets the same percentage inside one server.
+- **`eject` is entertainment only.** `utils/socialFun/ejectCard.js` draws an
+  original space scene with `@napi-rs/canvas` (already installed via
+  `canvacard`/`musicard`; the require is lazy and returns `null` when absent):
+  stars, ringed planet, ship, tumbling crewmate with motion trail, avatar
+  circle, result text. The embed always says the result is fictional and that
+  nobody was kicked/banned/timed out. `tests/socialFun.test.js` asserts at
+  runtime (member stub whose `ban/kick/timeout/setMute/setDeaf/roles.*` throw)
+  and by source audit that no moderation API is referenced.
+- **Text safety:** `sanitizeText()` strips control chars, collapses whitespace,
+  hard-truncates and zero-widths `@everyone`/`@here`; every reply sets
+  `allowedMentions: { parse: [], repliedUser: false }`.
+- **Optional GIFs:** none are hardcoded. `SOCIAL_GIFS` (JSON `{action: url}`) or
+  `SOCIAL_GIF_<ACTION>` are accepted only for https URLs on an allowlist
+  (`cdn.discordapp.com`, `media.tenor.com`, `media.giphy.com`, …); otherwise the
+  embed is sent without an image.
+- **Tests:** `tests/socialFun.test.js` (82) — every command happy path, missing
+  mention/id, self/bot targets, cooldowns, deterministic ship, marriage /
+  adoption / duel accept-decline-expiry (including "wrong user cannot accept"),
+  duplicate + reverse proposals, eject outcomes/no-moderation/art-fallback,
+  help category + emoji assertions, prefix-only audit, docs coverage and
+  bounded-memory checks.
+
+## Utility prefix commands (audit-first)
+
+A **Utility** help category was added after auditing every proposed command
+against the existing prefix system. **Nothing was duplicated**: commands that
+already existed keep their implementation and their original help category.
+
+| Proposed | Audit result | Action |
+|---|---|---|
+| `afk` | Missing | Added (`utils/utility`) |
+| `steal` | Existing — separate `events/stealCommand.js` listener + `utils/stealEmoji.js` | Preserved; added to the Utility help list (it had no help entry) |
+| `remind` | Missing | Added (persisted) |
+| `poll` | Existing (`games`, interactive timer) | Preserved in Games — **not** duplicated |
+| `avatar` / `banner` | Missing | Added |
+| `userinfo` | Missing | Added |
+| `serverinfo` | Existing (`si`/`serverinfo`/`server`) | Preserved in Information |
+| `membercount` | Missing | Added |
+| `roleinfo` / `channelinfo` | Missing | Added |
+| `firstmessage` | Missing | Added |
+| `snipe` | Existing (`client.snipeManager`) | Preserved in Moderation |
+| `editsnipe` | Missing (manager stored deletions only) | Added + `SnipeManager.storeEdit` wired in `messageUpdate` |
+| `ping` | Existing (already separates RTT from gateway ping) | Preserved in Information |
+| `uptime` / `botinfo` | Missing | Added |
+| `invite` (bot link) | Name taken by invite tracking; link only existed as `/invite` | Added as `botinvite` (+`invitebot`, `addbot`) |
+| `calculate` | Missing | Added (hand-written parser, **no eval/Function**) |
+| `translate` | Missing (`$ai translate` is an AI subcommand, not a translator) | Added |
+
+- **Dispatcher:** `utils/utility/index.js` (`handleCommand`, `handleMessage`,
+  `initialize`). Every command is one `case` group in
+  `events/messageCreate.js` → `handleCommand`; nothing is registered as a slash
+  command (`commands/` and `deploy-commands.js` untouched).
+- **AFK** (`utils/utility/store.js`): in-memory cache + `utility_afk` table, so
+  the message hot path performs **zero** queries. `handleMessage` (called before
+  command dispatch) clears the status on the next message and notifies people
+  who mention an AFK member (60s per-channel-per-user cooldown, max 3 per
+  message). Optional duration (`$afk lunch 30m`).
+- **Reminders:** persisted in `utility_reminders`, scheduled with **per-reminder
+  timers** (no polling loop, so Neon can suspend). Delivery claims the row
+  atomically (`UPDATE … WHERE delivered_at IS NULL`) before sending, so two
+  shard nodes can never deliver twice; DM first, channel mention fallback, then
+  `delivery='failed'`. `initialize(client)` runs from `events/ready.js`.
+- **Storage:** the existing COMMUNITY pool (`server/communityDb.js` →
+  `COMMUNITY_DATABASE_URL` → `FALLBACK_DATABASE_URL` → `DATABASE_URL`). No new
+  pool, no new database; DDL memoized with `server/schemaBootstrap`.
+- **`editsnipe`:** `utils/snipeManager.js` gained a bounded (`maxEntries=1000`)
+  `lastEdited` map + `storeEdit`/`getEdit`; `events/messageUpdate.js` records
+  the edit. An uncached "before" is reported as unknown, never invented.
+- **`calculate`:** recursive-descent parser (`utils/utility/math.js`) supporting
+  `+ - * / % ^`, parentheses, unary signs, `sqrt/abs/round/floor/ceil/log/ln`,
+  `pi`/`e`; length/depth/exponent caps; division by zero and non-finite results
+  rejected.
+- **`translate`:** validated language table (`normalizeLanguage`); uses
+  `TRANSLATE_API_URL` (LibreTranslate-compatible, optional
+  `TRANSLATE_API_KEY`) when set, else the existing AI providers. Keys are never
+  rendered or logged; every failure message is generic.
+- **Help:** `CATALOG.utility` (icon `utility` → custom emoji
+  `<:utility:1232983033871728651>`, static) sits after Funny & Random.
+  `CATEGORY_ORDER` is now 21 categories — the Sash menu puts the
+  "Back to Categories" button in the last category row when it has spare slots
+  (Discord's 5-row cap). The Developer category now lists `compile run`,
+  `compile languages` and `compile help`.
+- **Tests:** `tests/utility.test.js` (66) — registry/aliases/no-duplicates,
+  prefix-switch and prefix-only audits, help + emoji + docs, every command,
+  AFK auto-return/mentions/expiry, reminder validation/persistence/claim/delivery
+  fallbacks, calculator safety (incl. an `eval` source audit), translation
+  validation/not-configured/provider/LibreTranslate, cooldowns, bounded state and
+  the snipe manager.
+
+## Mini Games (49 games in the existing Games category)
+
+The **Games** help category (renamed from "Games & Activities") now holds every
+game. The five game groups are **sections inside that one category**, never new
+top-level categories. `$help` renders them from `CATALOG.games.groups`;
+`categoryText()` renders one block per group (plus a "More" block for anything
+unassigned), so `$help`, `/help` and the Sash drill-down all agree.
+
+- **Catalogue:** `utils/games/constants.js` — `GAMES` (48 entries: group, usage,
+  description), `EXISTING` (the pre-existing tictactoe/move/poll/giveaway…),
+  `GROUPS`. `CATALOG.games.commands` and `/docs` are **generated** from it, so a
+  new game = one constants entry + one handler.
+- **Framework:** `utils/games/framework.js` — in-memory sessions keyed by id and
+  message id, `mount`/`bindMessage`, `refresh` (edits the game message),
+  `schedule` (tracked, unref'd timers), `listen` (one-shot message collector that
+  re-arms on invalid input), player/turn guards, and a **single 60s sweeper**
+  that expires sessions (pending 2 min, active 15 min, finished 5 min), edits the
+  message to a "Game expired" card with no components, and drops the indexes.
+  `shutdown()` clears everything (tests use it).
+- **Router:** `events/interactionCreate.js` sends every `game:*` button **and
+  select menu** to `utils/games.handleInteraction` before its own handlers; a
+  stale session answers ephemerally ("This game has expired"), never silently.
+  A game the bot no longer knows about is rejected the same way.
+- **Dispatch:** 48 `case` labels share one block in `events/messageCreate.js`
+  before `case "compile"`; `handleCommand` applies a 3s per-user/per-guild
+  cooldown and replies with a generic error if a handler throws. **Prefix-only** —
+  `commands/` and `deploy-commands.js` are untouched.
+- **Two-player games** (`connect4`/`fourinarow`, `chess`, `checkers`, `gomoku`,
+  `reversi`, `dotsboxes`, `quiz`, `racer`, `wordrace`, `mathrace`,
+  `typingrace`) use `utils/games/pvp.js`: an Accept/Decline invitation only the
+  invited member can answer, `guardTurn` on every move, and Rematch/Quit.
+- **Existing behaviour preserved:** `tictactoe`/`move` still use
+  `client.ticTacToeManager`; `duel` stays in Social Interaction (it was already
+  implemented — adding a second duel would duplicate it). `poll`, `giveaway`,
+  `truthdare`, counting and `snipe` keep their handlers, now grouped under
+  "Activities" inside Games.
+- **Four in a Row** is `registry.fourinarow = classic.connect4` — one engine,
+  two names (explicitly allowed by the brief).
+- **No moderation:** the games never call ban/kick/timeout/permission edits
+  (asserted by a static test). Blackjack and Auction use **fictional points
+  only**.
+- **Known simplifications (documented in-game):** chess has no castling/en
+  passant (promotions auto-queen); checkers enforces mandatory captures but not
+  multi-jumps; minesweeper is 5×5/4 mines (25 buttons); sudoku validates against
+  the generated solution; wordle accepts any five-letter word as a guess.
+- **Docs:** `dashboard/commandDocs.js` builds `GAME_METADATA` from the catalogue
+  and expands the shared switch group into one `/docs` entry per game.
+- **Emoji:** the configured emoji servers have **no gaming/controller emoji**, so
+  the category keeps the existing `fun` custom emoji
+  (`<:fun:1231172370929156106>`, static) rather than inventing an id.
+- **Tests:** `tests/games.test.js` (50) — registration/duplicate/prefix-only
+  audits, tictactoe preservation, help groups + emoji, invitations
+  (accept/decline/outsider), turn ownership, invalid moves, win/draw detection,
+  expiry/sweep/shutdown, restart-stale sessions, unauthorized users, quit,
+  rematch, cooldowns, 200 concurrent games, and the board engines.
+
+## Global Prime Credits (PRC) virtual economy
+
+Prime Credits are a **global, entertainment-only** virtual currency: one account
+per Discord user, shared across every server and every shard node. PRC has no
+real-world value, cannot be bought or cashed out, and is never presented as an
+investment. The economy is implemented as modules under `utils/economy/` +
+`server/economyRepo.js` — **never** add a `guild_id` column to an economy table.
+
+### Identity, storage and atomicity
+
+- **`GAME_DATABASE_URL`** (`server/gameDb.js` → `gamePool`, falls back to
+  `FALLBACK_DATABASE_URL` → `DATABASE_URL`) holds every economy table. Every node
+  must resolve the same database or balances/cooldowns diverge.
+- Tables (self-created by `server/economyRepo.js` and migration
+  `0040_add_economy.sql`; mirrored in `shared/schema.js`): `economy_accounts`
+  (PK `user_id`), `economy_transactions` (ledger, UNIQUE `idempotency_key`),
+  `economy_inventory`, `economy_pets`, `economy_quests`, `economy_achievements`,
+  `economy_cooldowns`, `economy_buffs`, `economy_daily`, `economy_config`,
+  `economy_admin_log`.
+- **All SQL lives in `server/economyRepo.js`.** Balance changes run in a
+  transaction with `SELECT … FOR UPDATE`, conditional non-negative updates,
+  `CHECK (wallet >= 0)` / `CHECK (bank >= 0)` constraints and a unique ledger
+  idempotency key. Transfers lock both accounts in sorted order. Cooldowns are
+  claimed atomically with `INSERT … ON CONFLICT DO UPDATE … WHERE expires_at <= NOW()`,
+  so a second server/node cannot bypass them. Daily/weekly/monthly claims are
+  additionally keyed by a UTC period (`claim:<period>:<user>:<periodKey>`).
+- `utils/economy/manager.js` (`EconomyManager`, constructed in `index.js` as
+  `client.economyManager`) is the service layer. It caches the owner config for
+  60s (writes invalidate locally) and always reads balances/cooldowns from the DB.
+  It never builds SQL. Tests drive it with an in-memory repo that implements the
+  same contract (`tests/economy.test.js`); the real SQL is covered by
+  `tests/economyPostgres.test.js` when `ECONOMY_TEST_DATABASE_URL` is set.
+- **Do not use in-memory balances or cooldowns as the source of truth.** In-memory
+  state would let two nodes both pay out the same claim.
+
+### Commands and UI
+
+- Prefix commands are wired in `events/messageCreate.js` as one shared case block
+  (all names listed there) and routed by `utils/economy/commands.js`:
+  `balance/bal/wallet`, `daily`, `weekly`, `monthly`, `deposit`, `withdraw`,
+  `pay/transfer`, `transactions/tx/history`, `economy`, `job`, `work`, `beg`,
+  `fish`, `mine`, `hunt`, `farm`, `collect`, `craft`, `quest/quests`, `shop`,
+  `buy`, `sell`, `inventory/inv/items`, `use`, `gift`, `iteminfo/item`, `pet`,
+  `adoptpet`, `petshop`, `feed`, `playpet`, `trainpet`, `collection`,
+  `scratchcard`, `treasure`, `economylevel/econlevel`, `achievements/achieve`.
+- `economy` is the hub (wallet, jobs, shop, pets, games, progression, leaderboard)
+  with owner-gated admin subcommands: `setup|status`, `config`, `enable`,
+  `disable`, `game enable|disable <game|all>`, `set @user <amount> confirm`,
+  `grant`, `remove`, `reset @user confirm`, `resetall confirm RESET-ALL-ECONOMY`,
+  `logs`. `economy game <coinflip|blackjack|rps> <bet> [choice]` is a PLAYER
+  command — only `economy game enable|disable …` is admin. Admin access uses
+  `botRoles.isConfigOwner` (config `developerIds`); server admins never get it.
+  Every adjustment is written to `economy_admin_log` with the actor id + reason.
+- `utils/economy/view.js` builds the embeds/buttons/selects. Components carry the
+  invoking user id as their last customId segment (`econ:<action>:…:<userId>`);
+  `handleInteraction` refuses a click from anyone else. Pagination covers
+  inventory, shop, transactions and the leaderboard.
+- **Do not duplicate existing games.** The free `$coinflip`, `$blackjack` and
+  `$rps` from `utils/games/` remain untouched; PRC wagers are separate entry
+  points (`economy game …`, `$scratchcard`, `$treasure`). `$leaderboard` belongs
+  to leveling — the economy leaderboard is `economy leaderboard`.
+- Help: the **Economy** category in `utils/prefixHelp.js` (after Utility, so the
+  existing category-order assertions hold) and the Economy category + per-command
+  metadata in `dashboard/commandDocs.js`. `buildCommandDocs()` expands the shared
+  economy switch block into one `/docs` entry per command (same pattern as the
+  mini games).
+
+### Balancing / safeguards
+
+- Rewards/cooldowns/bank limits/shop prices (multiplier + per-item override)/transfer fee/daily caps/game costs and max wins
+  are all in `shared/economyCatalog.js` `DEFAULT_CONFIG`, clamped by
+  `normalizeEconomyConfig()` and editable only via owner `economy config`.
+- Activities are bounded (base range × bonus, hard cap) and share global
+  cooldowns. Tools give passive +10%, pets give up to +15%, buffs are timed.
+- Games are PRC-only, have min/max bets, per-game cooldowns, a daily loss cap and
+  a max payout. Scratchcard/treasure have negative expected value by design.
+- Achievements/quests reward meaningful participation once; daily quests are
+  deterministic per user+UTC day so every node agrees.
+- **PRC is entertainment only.** Keep the disclaimer in `CURRENCY.disclaimer`
+  and never add a purchase/cash-out/real-money path.
+
+### Tests
+
+- `tests/economy.test.js` (43) — global identity, cross-node shared account +
+  cooldown, concurrent claims/transfers, deposits/withdrawals, shop/inventory,
+  gifts, buffs, jobs/activities, pets, quests, games/limits, achievements, owner
+  auth/confirmations/reset, invalid input, DB failure, help/docs, SQL/static
+  audits (no `guild_id`, `FOR UPDATE`, unique idempotency key, migration parity).
+- `tests/economyPostgres.test.js` (13) — real PostgreSQL; skips unless
+  `ECONOMY_TEST_DATABASE_URL` is set. Verified locally against Postgres 16.

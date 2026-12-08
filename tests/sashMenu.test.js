@@ -13,7 +13,7 @@ const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
 const interactionSrc = fs.readFileSync(path.join(ROOT, 'events', 'interactionCreate.js'), 'utf8');
-const { CATALOG, CATEGORY_ORDER, categoryEmbed } = require('../utils/prefixHelp');
+const { CATALOG, CATEGORY_ORDER, MENU_ORDER, categoryEmbed } = require('../utils/prefixHelp');
 
 // Every command name the prefix switch in messageCreate.js accepts.
 function prefixSwitchNames() {
@@ -44,8 +44,8 @@ test('every catalogued command appears in the Sash menu, and nothing extra', () 
 
     // The builder maps CATALOG[k].commands -> fields with the primary name, so
     // asserting on the source is enough to guarantee they all render.
-    assert.match(interactionSrc, /for \(const key of CATEGORY_ORDER\)/);
-    assert.match(interactionSrc, /fields: cat\.commands\.map\(c => \{/);
+    assert.match(interactionSrc, /for \(const key of \[\.\.\.MENU_ORDER, \.\.\.CATEGORY_ORDER\]\)/);
+    assert.match(interactionSrc, /fields: \(cat\.commands \|\| \[\]\)\.map\(c => \{/);
     assert.match(interactionSrc, /out\[key\] = \{/);
 });
 
@@ -77,9 +77,10 @@ test('the main Sash menu stays within Discord component limits', () => {
     // appends exactly one "Back to Categories" row.
     assert.match(interactionSrc, /for \(let i = 0; i < ORDER\.length; i \+= 5\)/);
     assert.match(interactionSrc, /ORDER\.slice\(i, i \+ 5\)/);
-    assert.ok(CATEGORY_ORDER.length <= 20, `too many categories for one menu: ${CATEGORY_ORDER.length}`);
-    // Two category buttons rows (8 categories) + 1 back row = 3 rows ≤ 5.
-    assert.ok(Math.ceil(CATEGORY_ORDER.length / 5) + 1 <= 5, 'menu exceeds Discord 5-row cap');
+    // Category rows must fit in Discord's 5-row cap; when the last row has
+    // spare slots the back button shares it instead of adding a sixth row.
+    assert.ok(Math.ceil(MENU_ORDER.length / 5) <= 5, `too many categories: ${MENU_ORDER.length}`);
+    assert.match(interactionSrc, /lastRow\.components\.length < 5/);
 });
 
 test('the Sash drill-down routes still line up with the catalog keys', () => {
@@ -88,7 +89,7 @@ test('the Sash drill-down routes still line up with the catalog keys', () => {
     assert.match(interactionSrc, /help_sash_\$\{k\}/);
     assert.match(interactionSrc, /\.setCustomId\('help_sash'\)/);
     assert.match(interactionSrc, /category\.replace\('sash_', ''\)/);
-    for (const key of CATEGORY_ORDER) {
+    for (const key of MENU_ORDER) {
         assert.ok(CATALOG[key], `CATALOG missing "${key}" referenced by the menu`);
     }
 });

@@ -28,12 +28,18 @@ const CATEGORIES = [
     { name: 'Polls', icon: 'barChart' },
     { name: 'Giveaways', icon: 'gift' },
     { name: 'Games', icon: 'trophy' },
+    { name: 'Economy', icon: 'trophy' },
+    { name: 'Shop', icon: 'shoppingBag' },
+    { name: 'Social', icon: 'heart' },
+    { name: 'Fun', icon: 'sparkles' },
     { name: 'Tickets', icon: 'ticket' },
+    { name: 'Birthdays', icon: 'cake' },
+    { name: 'YouTube', icon: 'youtube' },
     { name: 'Automation', icon: 'zap' },
     { name: 'Music', icon: 'music' },
     { name: 'Engagement', icon: 'star' },
     { name: 'Invite', icon: 'tag' },
-    { name: 'Extra', icon: 'hash' },
+    { name: 'Channel', icon: 'hash' },
     { name: 'Utility', icon: 'terminal' },
     { name: 'Beta', icon: 'flask' },
 ];
@@ -101,22 +107,22 @@ const METADATA = {
         usage: ['role add @user @role', 'role remove @user @role', 'role create [name] [color] [hoist] [mentionable]', 'role list'],
     },
     cp: {
-        category: 'Extra', permission: MANAGE_CHANNELS,
+        category: 'Channel', permission: MANAGE_CHANNELS,
         description: 'Create a text channel — public or private, optionally inside an existing category.',
         usage: ['cp <name>', 'cp <name> private', 'cp <name> public <category>'],
     },
     cv: {
-        category: 'Extra', permission: MANAGE_CHANNELS,
+        category: 'Channel', permission: MANAGE_CHANNELS,
         description: 'Create a voice channel — public or private, optionally inside an existing category.',
         usage: ['cv <name>', 'cv <name> private', 'cv <name> public <category>'],
     },
     mkdir: {
-        category: 'Extra', permission: MANAGE_CHANNELS,
+        category: 'Channel', permission: MANAGE_CHANNELS,
         description: 'Create a channel category.',
         usage: ['mkdir <name>'],
     },
     hmkdir: {
-        category: 'Extra', permission: MANAGE_CHANNELS,
+        category: 'Channel', permission: MANAGE_CHANNELS,
         description: 'Delete a channel category. Channels inside it are kept and become uncategorised.',
         usage: ['hmkdir <category-name>'],
     },
@@ -265,10 +271,23 @@ const METADATA = {
                 'lgiveway list'],
     },
     birthday: {
-        category: 'Engagement',
+        category: 'Birthdays',
         description: 'Set your birthday, check someone\u2019s, or list upcoming birthdays. Admins can also set the announcement channel and the birthday role.',
         usage: ['birthday set <MM/DD/YYYY>', 'birthday remove', 'birthday list',
                 'birthday check [@user]', 'birthday channel [#channel]', 'birthday role [@role]'],
+    },
+    youtube: {
+        category: 'YouTube',
+        permission: MANAGE_GUILD,
+        description: 'Configure YouTube upload notifications from Discord or the dashboard. Subscriptions, destination channel, enable/disable, tests and health.',
+        usage: [
+            'youtube', 'youtube list',
+            'youtube add <channel|@handle|UC…> [#channel]',
+            'youtube remove <id|name|UC…>',
+            'youtube channel <#channel> | <id|name> <#channel>',
+            'youtube enable|disable|pause|resume <id|name>',
+            'youtube test <id|name> [#channel]', 'youtube status',
+        ],
     },
     event: {
         category: 'Engagement',
@@ -601,6 +620,136 @@ function extractCommandGroups() {
     return result;
 }
 
+// Social Interaction + Funny & Random — prefix-only commands. The dispatcher
+// lives in utils/socialFun; these entries only describe them for the docs page.
+const SOCIAL_FUN_METADATA = {
+    ship: { category: 'Social', permission: null, description: 'Compatibility percentage for two members. The score is deterministic for the same pair inside one server, so repeated use never changes the result.', usage: ['ship @user1 @user2'] },
+    hug: { category: 'Social', permission: null, description: 'Hug another member.', usage: ['hug @user'] },
+    kiss: { category: 'Social', permission: null, description: 'Give another member a friendly kiss.', usage: ['kiss @user'] },
+    pat: { category: 'Social', permission: null, description: 'Pat another member on the head.', usage: ['pat @user'] },
+    slap: { category: 'Social', permission: null, description: 'Playfully slap another member. Cartoon only — nothing real happens.', usage: ['slap @user'] },
+    highfive: { category: 'Social', permission: null, description: 'High-five another member.', usage: ['highfive @user', 'hf @user'] },
+    cuddle: { category: 'Social', permission: null, description: 'Cuddle up with another member.', usage: ['cuddle @user'] },
+    bonk: { category: 'Social', permission: null, description: 'Playfully bonk another member.', usage: ['bonk @user'] },
+    poke: { category: 'Social', permission: null, description: 'Poke another member.', usage: ['poke @user'] },
+    handshake: { category: 'Social', permission: null, description: 'Shake hands with another member.', usage: ['handshake @user', 'shake @user'] },
+    marry: { category: 'Social', permission: null, description: 'Propose marriage. The target must press Accept, and the marriage is specific to this server. Pending proposals expire automatically.', usage: ['marry @user', 'propose @user'] },
+    divorce: { category: 'Social', permission: null, description: 'End your bot marriage in this server.', usage: ['divorce', 'breakup'] },
+    adopt: { category: 'Social', permission: null, description: 'Request to adopt a member. The target must press Accept; adoption is specific to this server.', usage: ['adopt @user'] },
+    duel: { category: 'Social', permission: null, description: 'Challenge a member to a fun duel. The target must accept; the result is purely cosmetic.', usage: ['duel @user', 'fight @user'] },
+    roast: { category: 'Fun', permission: null, description: 'Playful roast of a member (or yourself). Never hateful or discriminatory.', usage: ['roast [@user]'] },
+    compliment: { category: 'Fun', permission: null, description: 'Genuine compliment for a member (or yourself).', usage: ['compliment [@user]'] },
+    simp: { category: 'Fun', permission: null, description: 'Humorous, clearly fictional simp score.', usage: ['simp [@user]'] },
+    iq: { category: 'Fun', permission: null, description: 'Fictional IQ score. It is a joke, not a measurement.', usage: ['iq [@user]'] },
+    rate: { category: 'Fun', permission: null, description: 'Random rating for a member or some text.', usage: ['rate <text|@user>'] },
+    pp: { category: 'Fun', permission: null, description: 'Fictional humorous measurement. Means nothing.', usage: ['pp [@user]'] },
+    howgay: { category: 'Fun', permission: null, description: 'Fictional random joke percentage. It is explicitly NOT an assessment of anyone’s sexual orientation.', usage: ['howgay [@user]', 'gayrate [@user]'] },
+    hack: { category: 'Fun', permission: null, description: 'Simulated terminal sequence. Nothing real is accessed, changed or exposed.', usage: ['hack @user'] },
+    shipname: { category: 'Fun', permission: null, description: 'Combine two members’ names into a ship name.', usage: ['shipname @user1 @user2'] },
+    predict: { category: 'Fun', permission: null, description: 'Random fictional prediction.', usage: ['predict [@user]', 'prediction [@user]'] },
+    fortune: { category: 'Fun', permission: null, description: 'Open a fictional fortune cookie.', usage: ['fortune'] },
+    '8ball': { category: 'Fun', permission: null, description: 'Ask the Magic 8-Ball a question.', usage: ['8ball <question>', 'eightball <question>'] },
+    reverse: { category: 'Fun', permission: null, description: 'Reverse some text.', usage: ['reverse <text>', 'rev <text>'] },
+    mock: { category: 'Fun', permission: null, description: 'Convert text to alternating case.', usage: ['mock <text>', 'spongebob <text>'] },
+    emoji: { category: 'Fun', permission: null, description: 'Turn text into emoji letters. This is the prefix command; the legacy #emoji store commands are separate.', usage: ['emoji <text>', 'emojify <text>'] },
+    eject: { category: 'Fun', permission: null, description: 'Among Us-inspired fictional ejection with original artwork. Entertainment only — it never kicks, bans, times out or changes permissions.', usage: ['eject @user', 'airlock @user'] },
+};
+Object.assign(METADATA, SOCIAL_FUN_METADATA);
+
+// Utility — prefix-only helpers. Commands that already had a home elsewhere
+// (`poll`, `ping`, `si`/`serverinfo`, `snipe`, `invite` tracking) are NOT listed
+// here; their existing entries are unchanged.
+const UTILITY_METADATA = {
+    afk: { category: 'Utility', permission: null, description: 'Mark yourself AFK with an optional reason and duration. Anyone who mentions you is told, and your status clears automatically when you next speak.', usage: ['afk [reason] [duration]'] },
+    remind: { category: 'Utility', permission: null, description: 'Create a personal reminder that survives a bot restart. Delivered by DM, with a channel fallback when DMs are closed.', usage: ['remind 10m stretch', 'remind list', 'remind cancel <id>', 'remind clear'] },
+    avatar: { category: 'Utility', permission: null, description: "Show a member's avatar (server avatar when set) with PNG/WEBP/GIF links.", usage: ['avatar [@user|id]'] },
+    banner: { category: 'Utility', permission: null, description: "Show a member's profile banner, or say clearly when they have none.", usage: ['banner [@user|id]'] },
+    userinfo: { category: 'Utility', permission: null, description: 'Account creation, server join date, roles, badges and key permissions for a member.', usage: ['userinfo [@user|id]'] },
+    membercount: { category: 'Utility', permission: null, description: 'Total members plus the human/bot split and boosts. Presence counts appear only when the member cache is complete.', usage: ['membercount'] },
+    roleinfo: { category: 'Utility', permission: null, description: 'Role colour, position, member count and permissions.', usage: ['roleinfo [@role|id|name]'] },
+    channelinfo: { category: 'Utility', permission: null, description: 'Channel type, category, topic, slowmode, NSFW flag and overwrite count.', usage: ['channelinfo [#channel|id|name]'] },
+    firstmessage: { category: 'Utility', permission: null, description: 'Find the oldest accessible message in a channel (needs Read Message History).', usage: ['firstmessage [#channel]'] },
+    editsnipe: { category: 'Utility', permission: null, description: 'Show the most recently edited message the bot has seen in this channel. Only edits observed while the bot is online are cached.', usage: ['editsnipe [#channel]'] },
+    uptime: { category: 'Utility', permission: null, description: 'Process uptime and how long the current gateway connection has been up.', usage: ['uptime'] },
+    botinfo: { category: 'Utility', permission: null, description: 'PrimeBot version, uptime, fleet server/member counts, channels, ping, memory and shards.', usage: ['botinfo'] },
+    botinvite: { category: 'Utility', permission: null, description: 'Get the PrimeBot invite link.', usage: ['botinvite'] },
+    calculate: { category: 'Utility', permission: null, description: 'Evaluate an arithmetic expression with a hand-written parser — no eval, no arbitrary code. Supports + - * / % ^, parentheses, sqrt/abs/round/floor/ceil/log/ln, pi and e.', usage: ['calculate (12 + 3) * 4 ^ 2', 'calc sqrt(144)'] },
+    translate: { category: 'Utility', permission: null, description: 'Translate text into a validated language. Uses a configured translation endpoint or the bot’s AI providers; API keys are never exposed.', usage: ['translate spanish hello there', 'translate french from english good morning', 'translate languages'] },
+    steal: { category: 'Utility', permission: 'Manage Expressions', description: 'Turn a replied/attached image or a custom emoji into a server emoji.', usage: ['steal [name]', 'stealemoji [name]'] },
+};
+Object.assign(METADATA, UTILITY_METADATA);
+// Mini Games — generated from the single catalogue in utils/games/constants so
+// /docs can never drift from the help menu. Existing entries win.
+const { ALL: GAME_COMMANDS, GIVEAWAY: GIVEAWAY_SOURCE } = require('../utils/games/constants');
+const GAME_METADATA = Object.fromEntries(Object.entries(GAME_COMMANDS).map(([name, meta]) => [name, {
+    category: 'Games',
+    permission: null,
+    description: meta.desc,
+    usage: [meta.usage ? `${name} ${meta.usage}` : name],
+}]));
+for (const [name, entry] of Object.entries(GAME_METADATA)) {
+    if (!METADATA[name]) METADATA[name] = entry;
+}
+
+// Static giveaway commands moved out of the Games group in the help menu; the
+// /docs "Giveaways" category already describes them, so reuse that metadata.
+const GIVEAWAY_DOC_COMMANDS = new Set(Object.keys(GIVEAWAY_SOURCE));
+
+// Global Prime Credits economy — one entry per prefix command so /docs shows
+// the full surface even though the switch uses one shared block.
+const ECONOMY_METADATA = {
+    balance: { category: 'Economy', permission: null, description: 'View your global PRC wallet, bank and level. The same account is used in every server.', usage: ['balance', 'balance @user', 'bal', 'wallet'] },
+    daily: { category: 'Economy', permission: null, description: 'Claim the global daily PRC reward. The claim is shared across every server and node.', usage: ['daily'] },
+    weekly: { category: 'Economy', permission: null, description: 'Claim the global weekly PRC reward.', usage: ['weekly'] },
+    monthly: { category: 'Economy', permission: null, description: 'Claim the global monthly PRC reward.', usage: ['monthly'] },
+    deposit: { category: 'Economy', permission: null, description: 'Move PRC from your wallet into your bank.', usage: ['deposit <amount|all|half>'] },
+    withdraw: { category: 'Economy', permission: null, description: 'Move PRC from your bank back into your wallet.', usage: ['withdraw <amount|all|half>'] },
+    pay: { category: 'Economy', permission: null, description: 'Transfer PRC to another member. Works across servers because accounts are global.', usage: ['pay @user <amount>', 'transfer @user <amount>'] },
+    transactions: { category: 'Economy', permission: null, description: 'View your global transaction ledger, newest first.', usage: ['transactions [page]', 'tx', 'history'] },
+    economy: { category: 'Economy', permission: null, description: 'Open the economy dashboard (wallet, jobs, shop, pets, games, progression). Owner-only subcommands manage the global economy.', usage: ['economy', 'economy leaderboard [page]', 'economy game coinflip|blackjack|rps <bet> [choice]', 'economy setup|config|enable|disable (owner)', 'economy set|grant|remove @user <amount> (owner)', 'economy reset @user confirm | resetall confirm RESET-ALL-ECONOMY (owner)', 'economy logs [page] (owner)'] },
+    job: { category: 'Economy', permission: null, description: 'View the job list or choose a job. Different jobs pay differently and have different cooldowns.', usage: ['job', 'job apply <job>'] },
+    work: { category: 'Economy', permission: null, description: 'Work your current job to earn PRC.', usage: ['work'] },
+    beg: { category: 'Economy', permission: null, description: 'Ask for a small random reward.', usage: ['beg'] },
+    fish: { category: 'Economy', permission: null, description: 'Go fishing for PRC and materials.', usage: ['fish'] },
+    mine: { category: 'Economy', permission: null, description: 'Go mining for PRC and ore.', usage: ['mine'] },
+    hunt: { category: 'Economy', permission: null, description: 'Go hunting for PRC and materials.', usage: ['hunt'] },
+    farm: { category: 'Economy', permission: null, description: 'Work the farm for PRC and materials.', usage: ['farm'] },
+    collect: { category: 'Economy', permission: null, description: 'Collect resources for PRC and materials.', usage: ['collect'] },
+    craft: { category: 'Economy', permission: null, description: 'Craft an item from materials gathered through activities.', usage: ['craft', 'craft <item>'] },
+    quest: { category: 'Economy', permission: null, description: 'View or claim your daily quests. Quests reset each UTC day.', usage: ['quest', 'quest claim <id>', 'quests'] },
+    shop: { category: 'Shop', permission: null, description: 'Browse the global shop by category.', usage: ['shop [category] [page]'] },
+    buy: { category: 'Shop', permission: null, description: 'Buy an item from the shop.', usage: ['buy <item> [qty]'] },
+    sell: { category: 'Shop', permission: null, description: 'Sell an item you own.', usage: ['sell <item> [qty]'] },
+    inventory: { category: 'Shop', permission: null, description: 'View the items you own globally.', usage: ['inventory [page]', 'inv', 'items'] },
+    use: { category: 'Shop', permission: null, description: 'Use a usable item (buff, pet supply or lootbox).', usage: ['use <item>'] },
+    gift: { category: 'Shop', permission: null, description: 'Gift an item to another member.', usage: ['gift @user <item> [qty]'] },
+    iteminfo: { category: 'Shop', permission: null, description: "View an item's category, rarity, price and effect.", usage: ['iteminfo <item>', 'item <item>'] },
+    pet: { category: 'Economy', permission: null, description: 'View your active pet.', usage: ['pet'] },
+    adoptpet: { category: 'Economy', permission: null, description: 'Adopt a pet. Pets are owned globally and can be levelled.', usage: ['adoptpet <pet> [name]'] },
+    petshop: { category: 'Economy', permission: null, description: 'Browse the pet shop.', usage: ['petshop'] },
+    feed: { category: 'Economy', permission: null, description: 'Feed your active pet.', usage: ['feed'] },
+    playpet: { category: 'Economy', permission: null, description: 'Play with your active pet.', usage: ['playpet'] },
+    trainpet: { category: 'Economy', permission: null, description: 'Train your active pet.', usage: ['trainpet'] },
+    collection: { category: 'Economy', permission: null, description: 'View your pets and collectibles.', usage: ['collection'] },
+    scratchcard: { category: 'Economy', permission: null, description: 'Play a PRC scratchcard with bounded payouts.', usage: ['scratchcard'] },
+    treasure: { category: 'Economy', permission: null, description: 'Open one of three treasure chests for a bounded reward.', usage: ['treasure [1-3]'] },
+    economylevel: { category: 'Economy', permission: null, description: 'View your economy level, XP and streaks.', usage: ['economylevel', 'econlevel'] },
+    achievements: { category: 'Economy', permission: null, description: 'View your economy achievements and progress.', usage: ['achievements', 'achieve'] },
+};
+for (const [name, entry] of Object.entries(ECONOMY_METADATA)) {
+    if (!METADATA[name]) METADATA[name] = entry;
+}
+const ECONOMY_ALIASES = {
+    bal: 'balance', wallet: 'balance', transfer: 'pay', tx: 'transactions', history: 'transactions',
+    quests: 'quest', inv: 'inventory', items: 'inventory', item: 'iteminfo',
+    econlevel: 'economylevel', achieve: 'achievements',
+};
+for (const [alias, primary] of Object.entries(ECONOMY_ALIASES)) {
+    if (!METADATA[alias]) METADATA[alias] = { ...METADATA[primary] };
+}
+const ECONOMY_COMMANDS = new Set([...Object.keys(ECONOMY_METADATA), ...Object.keys(ECONOMY_ALIASES)]);
+
+
 const CATEGORY_LOOKUP = new Map(CATEGORIES.map((c) => [c.name, c]));
 const DOCS_VERSION_ID = '_primebotCommandDocs'; // cache marker for test visibility
 
@@ -624,25 +773,57 @@ function extractMusicCommands() {
 }
 
 let _cache = null;
+function countWithAliases(commands = []) {
+    return commands.reduce((total, cmd) => total + 1 + (cmd.aliases?.length || 0), 0);
+}
+
+function docsEntry(name, aliases) {
+    const meta = METADATA[name] || {};
+    const category = CATEGORY_LOOKUP.get(meta.category) || CATEGORY_LOOKUP.get('Utility');
+    return {
+        name,
+        aliases,
+        category: category.name,
+        icon: category.icon,
+        description: meta.description || `Run the ${name} prefix command.`,
+        usage: meta.usage || [name],
+        permission: meta.permission || null,
+        note: meta.note || null,
+    };
+}
+
 function buildCommandDocs() {
     if (_cache) return _cache;
-    const cmds = extractCommandGroups().map(({ primary, aliases }) => {
-        const meta = METADATA[primary] || {};
-        const category = CATEGORY_LOOKUP.get(meta.category) || CATEGORY_LOOKUP.get('Utility');
-        return {
-            name: primary,
-            aliases,
-            category: category.name,
-            icon: category.icon,
-            description: meta.description || `Run the ${primary} prefix command.`,
-            usage: meta.usage || [primary],
-            permission: meta.permission || null,
-            note: meta.note || null,
-        };
-    });
+    const cmds = [];
+    for (const { primary, aliases } of extractCommandGroups()) {
+        // The Mini Games share one switch block (48 fallthrough cases), so the
+        // extractor reports them as aliases of a single command. Expand them
+        // back into one /docs entry per game.
+        const gameNames = aliases.filter(name => GAME_COMMANDS[name]);
+        if (gameNames.length > 1) {
+            for (const name of aliases) cmds.push(docsEntry(name, []));
+            continue;
+        }
+        // The economy commands also share one fallthrough block; expand them
+        // into one /docs entry per command so the page lists the full surface.
+        const economyNames = aliases.filter(name => ECONOMY_COMMANDS.has(name));
+        if (economyNames.length > 1) {
+            for (const name of aliases) cmds.push(docsEntry(name, []));
+            continue;
+        }
+        const giveawayNames = aliases.filter(name => GIVEAWAY_DOC_COMMANDS.has(name));
+        if (giveawayNames.length > 1) {
+            for (const name of aliases) cmds.push(docsEntry(name, []));
+            continue;
+        }
+        cmds.push(docsEntry(primary, aliases));
+    }
     cmds.push(...extractMusicCommands());
-    _cache = { id: DOCS_VERSION_ID, categories: CATEGORIES, commands: cmds };
+    const truthdare = cmds.find(c => c.name === 'truthdare');
+    if (truthdare && !truthdare.aliases.includes('td')) truthdare.aliases.push('td');
+    if (!cmds.some(c => c.name === 'steal')) cmds.push(docsEntry('steal', ['stealemoji']));
+    _cache = { id: DOCS_VERSION_ID, categories: CATEGORIES, commands: cmds, withAliases: countWithAliases(cmds) };
     return _cache;
 }
 
-module.exports = { buildCommandDocs, extractCommandGroups, CATEGORIES, EXCLUDE };
+module.exports = { buildCommandDocs, extractCommandGroups, countWithAliases, CATEGORIES, EXCLUDE };

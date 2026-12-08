@@ -360,7 +360,7 @@ test('sash help menu lists $embed under Administration', () => {
 
     const interactionSrc = fs.readFileSync(path.join(ROOT, 'events', 'interactionCreate.js'), 'utf8');
     // …and the sash renderer actually reads that catalog.
-    assert.match(interactionSrc, /fields: cat\.commands\.map\(c => \{/);
+    assert.match(interactionSrc, /fields: \(cat\.commands \|\| \[\]\)\.map\(c => \{/);
     assert.match(interactionSrc, /require\('\.\.\/utils\/prefixHelp'\)/);
 });
 
