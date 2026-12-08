@@ -660,6 +660,19 @@ const UTILITY_METADATA = {
     translate: { category: 'Utility', permission: null, description: 'Translate text into a validated language. Uses a configured translation endpoint or the bot’s AI providers; API keys are never exposed.', usage: ['translate spanish hello there', 'translate french from english good morning', 'translate languages'] },
 };
 Object.assign(METADATA, UTILITY_METADATA);
+// Mini Games — generated from the single catalogue in utils/games/constants so
+// /docs can never drift from the help menu. Existing entries win.
+const { ALL: GAME_COMMANDS } = require('../utils/games/constants');
+const GAME_METADATA = Object.fromEntries(Object.entries(GAME_COMMANDS).map(([name, meta]) => [name, {
+    category: 'Games',
+    permission: null,
+    description: meta.desc,
+    usage: [meta.usage ? `${name} ${meta.usage}` : name],
+}]));
+for (const [name, entry] of Object.entries(GAME_METADATA)) {
+    if (!METADATA[name]) METADATA[name] = entry;
+}
+
 
 const CATEGORY_LOOKUP = new Map(CATEGORIES.map((c) => [c.name, c]));
 const DOCS_VERSION_ID = '_primebotCommandDocs'; // cache marker for test visibility
@@ -684,22 +697,35 @@ function extractMusicCommands() {
 }
 
 let _cache = null;
+function docsEntry(name, aliases) {
+    const meta = METADATA[name] || {};
+    const category = CATEGORY_LOOKUP.get(meta.category) || CATEGORY_LOOKUP.get('Utility');
+    return {
+        name,
+        aliases,
+        category: category.name,
+        icon: category.icon,
+        description: meta.description || `Run the ${name} prefix command.`,
+        usage: meta.usage || [name],
+        permission: meta.permission || null,
+        note: meta.note || null,
+    };
+}
+
 function buildCommandDocs() {
     if (_cache) return _cache;
-    const cmds = extractCommandGroups().map(({ primary, aliases }) => {
-        const meta = METADATA[primary] || {};
-        const category = CATEGORY_LOOKUP.get(meta.category) || CATEGORY_LOOKUP.get('Utility');
-        return {
-            name: primary,
-            aliases,
-            category: category.name,
-            icon: category.icon,
-            description: meta.description || `Run the ${primary} prefix command.`,
-            usage: meta.usage || [primary],
-            permission: meta.permission || null,
-            note: meta.note || null,
-        };
-    });
+    const cmds = [];
+    for (const { primary, aliases } of extractCommandGroups()) {
+        // The Mini Games share one switch block (48 fallthrough cases), so the
+        // extractor reports them as aliases of a single command. Expand them
+        // back into one /docs entry per game.
+        const gameNames = aliases.filter(name => GAME_COMMANDS[name]);
+        if (gameNames.length > 1) {
+            for (const name of aliases) cmds.push(docsEntry(name, []));
+            continue;
+        }
+        cmds.push(docsEntry(primary, aliases));
+    }
     cmds.push(...extractMusicCommands());
     _cache = { id: DOCS_VERSION_ID, categories: CATEGORIES, commands: cmds };
     return _cache;

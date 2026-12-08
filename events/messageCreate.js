@@ -5880,6 +5880,60 @@ module.exports = {
                     return require('../utils/utility').handleCommand({ message, args, prefix, commandName, client });
                 }
 
+                // Mini Games — prefix-only, handled by the shared game framework.
+                case "rps":
+                case "connect4":
+                case "fourinarow":
+                case "hangman":
+                case "wordle":
+                case "minesweeper":
+                case "memory":
+                case "2048":
+                case "sudoku":
+                case "mastermind":
+                case "coinflip":
+                case "dice":
+                case "guess":
+                case "trivia":
+                case "reactiontest":
+                case "fasttype":
+                case "unscramble":
+                case "oddoneout":
+                case "higherlower":
+                case "anagram":
+                case "chess":
+                case "checkers":
+                case "battleship":
+                case "blackjack":
+                case "solitaire":
+                case "gomoku":
+                case "reversi":
+                case "dotsboxes":
+                case "nim":
+                case "quiz":
+                case "racer":
+                case "wordrace":
+                case "mathrace":
+                case "typingrace":
+                case "bingo":
+                case "auction":
+                case "survival":
+                case "tournament":
+                case "story":
+                case "emojiquiz":
+                case "guessmovie":
+                case "guesssong":
+                case "guesscharacter":
+                case "caption":
+                case "wouldyourather":
+                case "mostlikely":
+                case "draw":
+                case "pictionary":
+                {
+                    await require('../utils/games').handleCommand({ message, args, prefix, client, commandName });
+                    break;
+                }
+
                 case "compile": {
                     // Code Compile — same flow as /compile (Judge0 CE by
                     // default). `$compile help`, `$compile languages`, or

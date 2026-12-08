@@ -2742,3 +2742,59 @@ already existed keep their implementation and their original help category.
   fallbacks, calculator safety (incl. an `eval` source audit), translation
   validation/not-configured/provider/LibreTranslate, cooldowns, bounded state and
   the snipe manager.
+
+## Mini Games (49 games in the existing Games category)
+
+The **Games** help category (renamed from "Games & Activities") now holds every
+game. The five game groups are **sections inside that one category**, never new
+top-level categories. `$help` renders them from `CATALOG.games.groups`;
+`categoryText()` renders one block per group (plus a "More" block for anything
+unassigned), so `$help`, `/help` and the Sash drill-down all agree.
+
+- **Catalogue:** `utils/games/constants.js` — `GAMES` (48 entries: group, usage,
+  description), `EXISTING` (the pre-existing tictactoe/move/poll/giveaway…),
+  `GROUPS`. `CATALOG.games.commands` and `/docs` are **generated** from it, so a
+  new game = one constants entry + one handler.
+- **Framework:** `utils/games/framework.js` — in-memory sessions keyed by id and
+  message id, `mount`/`bindMessage`, `refresh` (edits the game message),
+  `schedule` (tracked, unref'd timers), `listen` (one-shot message collector that
+  re-arms on invalid input), player/turn guards, and a **single 60s sweeper**
+  that expires sessions (pending 2 min, active 15 min, finished 5 min), edits the
+  message to a "Game expired" card with no components, and drops the indexes.
+  `shutdown()` clears everything (tests use it).
+- **Router:** `events/interactionCreate.js` sends every `game:*` button **and
+  select menu** to `utils/games.handleInteraction` before its own handlers; a
+  stale session answers ephemerally ("This game has expired"), never silently.
+  A game the bot no longer knows about is rejected the same way.
+- **Dispatch:** 48 `case` labels share one block in `events/messageCreate.js`
+  before `case "compile"`; `handleCommand` applies a 3s per-user/per-guild
+  cooldown and replies with a generic error if a handler throws. **Prefix-only** —
+  `commands/` and `deploy-commands.js` are untouched.
+- **Two-player games** (`connect4`/`fourinarow`, `chess`, `checkers`, `gomoku`,
+  `reversi`, `dotsboxes`, `quiz`, `racer`, `wordrace`, `mathrace`,
+  `typingrace`) use `utils/games/pvp.js`: an Accept/Decline invitation only the
+  invited member can answer, `guardTurn` on every move, and Rematch/Quit.
+- **Existing behaviour preserved:** `tictactoe`/`move` still use
+  `client.ticTacToeManager`; `duel` stays in Social Interaction (it was already
+  implemented — adding a second duel would duplicate it). `poll`, `giveaway`,
+  `truthdare`, counting and `snipe` keep their handlers, now grouped under
+  "Activities" inside Games.
+- **Four in a Row** is `registry.fourinarow = classic.connect4` — one engine,
+  two names (explicitly allowed by the brief).
+- **No moderation:** the games never call ban/kick/timeout/permission edits
+  (asserted by a static test). Blackjack and Auction use **fictional points
+  only**.
+- **Known simplifications (documented in-game):** chess has no castling/en
+  passant (promotions auto-queen); checkers enforces mandatory captures but not
+  multi-jumps; minesweeper is 5×5/4 mines (25 buttons); sudoku validates against
+  the generated solution; wordle accepts any five-letter word as a guess.
+- **Docs:** `dashboard/commandDocs.js` builds `GAME_METADATA` from the catalogue
+  and expands the shared switch group into one `/docs` entry per game.
+- **Emoji:** the configured emoji servers have **no gaming/controller emoji**, so
+  the category keeps the existing `fun` custom emoji
+  (`<:fun:1231172370929156106>`, static) rather than inventing an id.
+- **Tests:** `tests/games.test.js` (50) — registration/duplicate/prefix-only
+  audits, tictactoe preservation, help groups + emoji, invitations
+  (accept/decline/outsider), turn ownership, invalid moves, win/draw detection,
+  expiry/sweep/shutdown, restart-stale sessions, unauthorized users, quit,
+  rematch, cooldowns, 200 concurrent games, and the board engines.

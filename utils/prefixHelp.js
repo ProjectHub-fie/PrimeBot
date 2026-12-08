@@ -9,6 +9,17 @@ const {
     MessageFlags,
 } = require('discord.js');
 const config = require('../config');
+const { ALL: GAME_ALL, GROUPS_BY_KEY: GAME_GROUPS_BY_KEY, GROUPS: GAME_GROUP_ORDER } = require('./games/constants');
+
+const GAME_ENTRIES = Object.entries(GAME_ALL).map(([name, meta]) => ({
+    names: [name, ...(meta.aliases || [])],
+    args: meta.usage || '',
+    desc: meta.desc,
+}));
+
+const GAME_GROUPS = GAME_GROUP_ORDER
+    .map(group => ({ label: group.label, names: GAME_GROUPS_BY_KEY[group.key].names }))
+    .filter(group => group.names.length);
 const { getFleetGuildCount: fleetGuildCount } = require('./fleetStats');
 const { emoji } = require('./emoji');
 const { HELP_CATEGORY_EMOJI, EMOJI_FALLBACKS } = require('../shared/emojiCatalog');
@@ -156,25 +167,14 @@ const CATALOG = {
 
     games: {
         icon: 'fun',
-        label: 'Games & Activities',
-        title: 'Games & Activities',
+        label: 'Games',
+        title: 'Games',
         color: config.colors.warning,
-        commands: [
-            { names: ['tictactoe', 'tictactoi'], args: '@user', desc: 'Start a Tic-Tac-Toe game' },
-            { names: ['move'], args: '[1-9]', desc: 'Make a move in an active Tic-Tac-Toe game' },
-            { names: ['tend'], desc: 'End the current Tic-Tac-Toe game' },
-            { names: ['truthdare'], desc: 'Interactive Truth or Dare game' },
-            { names: ['qadd'], args: '[type] [question]', desc: 'Add a custom truth/dare question' },
-            { names: ['cstart'], args: '[start] [goal]', desc: 'Start a number counting game' },
-            { names: ['cstatus'], desc: 'Check the counting game status' },
-            { names: ['cend'], desc: 'End the counting game (Admin)' },
-            { names: ['chelp'], desc: 'Counting game help' },
-            { names: ['poll'], args: '[time] [question] [options]', desc: 'Create an interactive poll with a timer' },
-            { names: ['endpoll'], args: '[id]', desc: 'End a poll early' },
-            { names: ['giveaway', 'gstart'], args: '[time] [winners] [prize]', desc: 'Create a giveaway' },
-            { names: ['end', 'gend'], args: '[id]', desc: 'End a giveaway' },
-            { names: ['reroll'], args: '[id]', desc: 'Reroll giveaway winners' },
-        ],
+        // The five game groups are sections INSIDE this category — never
+        // separate top-level help categories. `commands` stays the flat list so
+        // counts, the select menu and /docs all agree.
+        groups: GAME_GROUPS,
+        commands: GAME_ENTRIES,
     },
 
     social: {
@@ -529,8 +529,27 @@ function categoryCommandNames(category, options = {}) {
 }
 
 function categoryText(category, options = {}) {
-    const names = categoryCommandNames(category, options).map(name => `\`${name}\``);
-    const list = names.join(', ') || 'No commands found for this category.';
+    const cat = CATALOG[category];
+    const names = categoryCommandNames(category, options);
+
+    // Categories may declare `groups` (e.g. Games) — render one section per
+    // group, then any command not assigned to a group under "More".
+    if (cat && Array.isArray(cat.groups) && cat.groups.length) {
+        const shown = new Set();
+        const sections = [];
+        for (const group of cat.groups) {
+            const entries = group.names.filter(name => names.includes(name) && !shown.has(name));
+            entries.forEach(name => shown.add(name));
+            if (entries.length) {
+                sections.push(`**${group.label}**\n${entries.map(name => `\`${name}\``).join(', ')}`);
+            }
+        }
+        const rest = names.filter(name => !shown.has(name));
+        if (rest.length) sections.push(`**More**\n${rest.map(name => `\`${name}\``).join(', ')}`);
+        return `${helpStatsLine(options)}\n\n${sections.join('\n\n')}`;
+    }
+
+    const list = names.map(name => `\`${name}\``).join(', ') || 'No commands found for this category.';
     return `${helpStatsLine(options)}\n\n${list}`;
 }
 

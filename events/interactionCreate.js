@@ -296,6 +296,11 @@ module.exports = {
                 return;
             }
 
+            // Mini Games — buttons and select menus (accept, moves, votes, rematch).
+            if (interaction.isButton() || interaction.isStringSelectMenu()) {
+                if (await require('../utils/games').handleInteraction(interaction)) return;
+            }
+
             // Handle buttons
             if (interaction.isButton()) {
                 // Get the full customId
