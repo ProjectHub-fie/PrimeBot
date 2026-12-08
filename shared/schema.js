@@ -1,4 +1,4 @@
-const { pgTable, text, integer, timestamp, boolean, varchar, serial, jsonb, primaryKey } = require('drizzle-orm/pg-core');
+const { pgTable, text, integer, timestamp, boolean, varchar, serial, jsonb, primaryKey, bigint, date } = require('drizzle-orm/pg-core');
 const { relations } = require('drizzle-orm');
 
 // Live polls table
@@ -1240,7 +1240,131 @@ const integrationEndpointsRelations = relations(integrationEndpoints, ({ one }) 
   integration: one(integrations, { fields: [integrationEndpoints.integrationId], references: [integrations.id] }),
 }));
 
+
+// ── Global Prime Credits economy ────────────────────────────────────────────
+// Keyed on user_id only: one account per Discord user across every server.
+const economyAccounts = pgTable('economy_accounts', {
+  userId: varchar('user_id', { length: 32 }).primaryKey(),
+  wallet: bigint('wallet', { mode: 'number' }).notNull().default(0),
+  bank: bigint('bank', { mode: 'number' }).notNull().default(0),
+  xp: bigint('xp', { mode: 'number' }).notNull().default(0),
+  dailyStreak: integer('daily_streak').notNull().default(0),
+  weeklyStreak: integer('weekly_streak').notNull().default(0),
+  monthlyStreak: integer('monthly_streak').notNull().default(0),
+  lastDaily: timestamp('last_daily'),
+  lastWeekly: timestamp('last_weekly'),
+  lastMonthly: timestamp('last_monthly'),
+  job: varchar('job', { length: 40 }),
+  jobSince: timestamp('job_since'),
+  counters: jsonb('counters').notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+const economyTransactions = pgTable('economy_transactions', {
+  id: serial('id').primaryKey(),
+  userId: varchar('user_id', { length: 32 }).notNull(),
+  type: varchar('type', { length: 40 }).notNull(),
+  amount: bigint('amount', { mode: 'number' }).notNull(),
+  walletBefore: bigint('wallet_before', { mode: 'number' }),
+  walletAfter: bigint('wallet_after', { mode: 'number' }),
+  bankBefore: bigint('bank_before', { mode: 'number' }),
+  bankAfter: bigint('bank_after', { mode: 'number' }),
+  counterpartyId: varchar('counterparty_id', { length: 32 }),
+  actorId: varchar('actor_id', { length: 32 }),
+  reason: text('reason'),
+  idempotencyKey: varchar('idempotency_key', { length: 200 }).unique(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+const economyInventory = pgTable('economy_inventory', {
+  userId: varchar('user_id', { length: 32 }).notNull(),
+  itemId: varchar('item_id', { length: 60 }).notNull(),
+  quantity: integer('quantity').notNull(),
+  acquiredAt: timestamp('acquired_at').defaultNow(),
+}, (table) => ({ pk: primaryKey({ columns: [table.userId, table.itemId] }) }));
+
+const economyPets = pgTable('economy_pets', {
+  id: serial('id').primaryKey(),
+  userId: varchar('user_id', { length: 32 }).notNull(),
+  petId: varchar('pet_id', { length: 40 }).notNull(),
+  name: varchar('name', { length: 40 }).notNull(),
+  happiness: integer('happiness').notNull().default(100),
+  xp: bigint('xp', { mode: 'number' }).notNull().default(0),
+  level: integer('level').notNull().default(1),
+  active: boolean('active').notNull().default(true),
+  adoptedAt: timestamp('adopted_at').defaultNow(),
+  lastFed: timestamp('last_fed'),
+  lastPlayed: timestamp('last_played'),
+  lastTrained: timestamp('last_trained'),
+});
+
+const economyQuests = pgTable('economy_quests', {
+  userId: varchar('user_id', { length: 32 }).notNull(),
+  questId: varchar('quest_id', { length: 40 }).notNull(),
+  periodKey: varchar('period_key', { length: 20 }).notNull(),
+  progress: integer('progress').notNull().default(0),
+  target: integer('target').notNull(),
+  completed: boolean('completed').notNull().default(false),
+  claimed: boolean('claimed').notNull().default(false),
+  updatedAt: timestamp('updated_at').defaultNow(),
+}, (table) => ({ pk: primaryKey({ columns: [table.userId, table.questId, table.periodKey] }) }));
+
+const economyAchievements = pgTable('economy_achievements', {
+  userId: varchar('user_id', { length: 32 }).notNull(),
+  achievementId: varchar('achievement_id', { length: 40 }).notNull(),
+  unlockedAt: timestamp('unlocked_at').defaultNow(),
+}, (table) => ({ pk: primaryKey({ columns: [table.userId, table.achievementId] }) }));
+
+const economyCooldowns = pgTable('economy_cooldowns', {
+  userId: varchar('user_id', { length: 32 }).notNull(),
+  action: varchar('action', { length: 60 }).notNull(),
+  expiresAt: timestamp('expires_at').notNull(),
+}, (table) => ({ pk: primaryKey({ columns: [table.userId, table.action] }) }));
+
+const economyBuffs = pgTable('economy_buffs', {
+  userId: varchar('user_id', { length: 32 }).notNull(),
+  buff: varchar('buff', { length: 40 }).notNull(),
+  percent: integer('percent').notNull(),
+  expiresAt: timestamp('expires_at').notNull(),
+}, (table) => ({ pk: primaryKey({ columns: [table.userId, table.buff] }) }));
+
+const economyDaily = pgTable('economy_daily', {
+  userId: varchar('user_id', { length: 32 }).notNull(),
+  day: date('day').notNull(),
+  transferSent: bigint('transfer_sent', { mode: 'number' }).notNull().default(0),
+  gameLoss: bigint('game_loss', { mode: 'number' }).notNull().default(0),
+}, (table) => ({ pk: primaryKey({ columns: [table.userId, table.day] }) }));
+
+const economyConfig = pgTable('economy_config', {
+  id: integer('id').primaryKey(),
+  config: jsonb('config').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+const economyAdminLog = pgTable('economy_admin_log', {
+  id: serial('id').primaryKey(),
+  actorId: varchar('actor_id', { length: 32 }).notNull(),
+  action: varchar('action', { length: 40 }).notNull(),
+  targetUserId: varchar('target_user_id', { length: 32 }),
+  amount: bigint('amount', { mode: 'number' }),
+  reason: text('reason'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
 module.exports = {
+  economyAccounts,
+  economyTransactions,
+  economyInventory,
+  economyPets,
+  economyQuests,
+  economyAchievements,
+  economyCooldowns,
+  economyBuffs,
+  economyDaily,
+  economyConfig,
+  economyAdminLog,
+
   livePolls,
   livePollOptions,
   livePollVotes,

@@ -28,6 +28,7 @@ const CATEGORIES = [
     { name: 'Polls', icon: 'barChart' },
     { name: 'Giveaways', icon: 'gift' },
     { name: 'Games', icon: 'trophy' },
+    { name: 'Economy', icon: 'trophy' },
     { name: 'Social', icon: 'heart' },
     { name: 'Fun', icon: 'sparkles' },
     { name: 'Tickets', icon: 'ticket' },
@@ -673,6 +674,60 @@ for (const [name, entry] of Object.entries(GAME_METADATA)) {
     if (!METADATA[name]) METADATA[name] = entry;
 }
 
+// Global Prime Credits economy — one entry per prefix command so /docs shows
+// the full surface even though the switch uses one shared block.
+const ECONOMY_METADATA = {
+    balance: { category: 'Economy', permission: null, description: 'View your global PRC wallet, bank and level. The same account is used in every server.', usage: ['balance', 'balance @user', 'bal', 'wallet'] },
+    daily: { category: 'Economy', permission: null, description: 'Claim the global daily PRC reward. The claim is shared across every server and node.', usage: ['daily'] },
+    weekly: { category: 'Economy', permission: null, description: 'Claim the global weekly PRC reward.', usage: ['weekly'] },
+    monthly: { category: 'Economy', permission: null, description: 'Claim the global monthly PRC reward.', usage: ['monthly'] },
+    deposit: { category: 'Economy', permission: null, description: 'Move PRC from your wallet into your bank.', usage: ['deposit <amount|all|half>'] },
+    withdraw: { category: 'Economy', permission: null, description: 'Move PRC from your bank back into your wallet.', usage: ['withdraw <amount|all|half>'] },
+    pay: { category: 'Economy', permission: null, description: 'Transfer PRC to another member. Works across servers because accounts are global.', usage: ['pay @user <amount>', 'transfer @user <amount>'] },
+    transactions: { category: 'Economy', permission: null, description: 'View your global transaction ledger, newest first.', usage: ['transactions [page]', 'tx', 'history'] },
+    economy: { category: 'Economy', permission: null, description: 'Open the economy dashboard (wallet, jobs, shop, pets, games, progression). Owner-only subcommands manage the global economy.', usage: ['economy', 'economy leaderboard [page]', 'economy game coinflip|blackjack|rps <bet> [choice]', 'economy setup|config|enable|disable (owner)', 'economy set|grant|remove @user <amount> (owner)', 'economy reset @user confirm | resetall confirm RESET-ALL-ECONOMY (owner)', 'economy logs [page] (owner)'] },
+    job: { category: 'Economy', permission: null, description: 'View the job list or choose a job. Different jobs pay differently and have different cooldowns.', usage: ['job', 'job apply <job>'] },
+    work: { category: 'Economy', permission: null, description: 'Work your current job to earn PRC.', usage: ['work'] },
+    beg: { category: 'Economy', permission: null, description: 'Ask for a small random reward.', usage: ['beg'] },
+    fish: { category: 'Economy', permission: null, description: 'Go fishing for PRC and materials.', usage: ['fish'] },
+    mine: { category: 'Economy', permission: null, description: 'Go mining for PRC and ore.', usage: ['mine'] },
+    hunt: { category: 'Economy', permission: null, description: 'Go hunting for PRC and materials.', usage: ['hunt'] },
+    farm: { category: 'Economy', permission: null, description: 'Work the farm for PRC and materials.', usage: ['farm'] },
+    collect: { category: 'Economy', permission: null, description: 'Collect resources for PRC and materials.', usage: ['collect'] },
+    craft: { category: 'Economy', permission: null, description: 'Craft an item from materials gathered through activities.', usage: ['craft', 'craft <item>'] },
+    quest: { category: 'Economy', permission: null, description: 'View or claim your daily quests. Quests reset each UTC day.', usage: ['quest', 'quest claim <id>', 'quests'] },
+    shop: { category: 'Economy', permission: null, description: 'Browse the global shop by category.', usage: ['shop [category] [page]'] },
+    buy: { category: 'Economy', permission: null, description: 'Buy an item from the shop.', usage: ['buy <item> [qty]'] },
+    sell: { category: 'Economy', permission: null, description: 'Sell an item you own.', usage: ['sell <item> [qty]'] },
+    inventory: { category: 'Economy', permission: null, description: 'View the items you own globally.', usage: ['inventory [page]', 'inv', 'items'] },
+    use: { category: 'Economy', permission: null, description: 'Use a usable item (buff, pet supply or lootbox).', usage: ['use <item>'] },
+    gift: { category: 'Economy', permission: null, description: 'Gift an item to another member.', usage: ['gift @user <item> [qty]'] },
+    iteminfo: { category: 'Economy', permission: null, description: "View an item's category, rarity, price and effect.", usage: ['iteminfo <item>', 'item <item>'] },
+    pet: { category: 'Economy', permission: null, description: 'View your active pet.', usage: ['pet'] },
+    adoptpet: { category: 'Economy', permission: null, description: 'Adopt a pet. Pets are owned globally and can be levelled.', usage: ['adoptpet <pet> [name]'] },
+    petshop: { category: 'Economy', permission: null, description: 'Browse the pet shop.', usage: ['petshop'] },
+    feed: { category: 'Economy', permission: null, description: 'Feed your active pet.', usage: ['feed'] },
+    playpet: { category: 'Economy', permission: null, description: 'Play with your active pet.', usage: ['playpet'] },
+    trainpet: { category: 'Economy', permission: null, description: 'Train your active pet.', usage: ['trainpet'] },
+    collection: { category: 'Economy', permission: null, description: 'View your pets and collectibles.', usage: ['collection'] },
+    scratchcard: { category: 'Economy', permission: null, description: 'Play a PRC scratchcard with bounded payouts.', usage: ['scratchcard'] },
+    treasure: { category: 'Economy', permission: null, description: 'Open one of three treasure chests for a bounded reward.', usage: ['treasure [1-3]'] },
+    economylevel: { category: 'Economy', permission: null, description: 'View your economy level, XP and streaks.', usage: ['economylevel', 'econlevel'] },
+    achievements: { category: 'Economy', permission: null, description: 'View your economy achievements and progress.', usage: ['achievements', 'achieve'] },
+};
+for (const [name, entry] of Object.entries(ECONOMY_METADATA)) {
+    if (!METADATA[name]) METADATA[name] = entry;
+}
+const ECONOMY_ALIASES = {
+    bal: 'balance', wallet: 'balance', transfer: 'pay', tx: 'transactions', history: 'transactions',
+    quests: 'quest', inv: 'inventory', items: 'inventory', item: 'iteminfo',
+    econlevel: 'economylevel', achieve: 'achievements',
+};
+for (const [alias, primary] of Object.entries(ECONOMY_ALIASES)) {
+    if (!METADATA[alias]) METADATA[alias] = { ...METADATA[primary] };
+}
+const ECONOMY_COMMANDS = new Set([...Object.keys(ECONOMY_METADATA), ...Object.keys(ECONOMY_ALIASES)]);
+
 
 const CATEGORY_LOOKUP = new Map(CATEGORIES.map((c) => [c.name, c]));
 const DOCS_VERSION_ID = '_primebotCommandDocs'; // cache marker for test visibility
@@ -721,6 +776,13 @@ function buildCommandDocs() {
         // back into one /docs entry per game.
         const gameNames = aliases.filter(name => GAME_COMMANDS[name]);
         if (gameNames.length > 1) {
+            for (const name of aliases) cmds.push(docsEntry(name, []));
+            continue;
+        }
+        // The economy commands also share one fallthrough block; expand them
+        // into one /docs entry per command so the page lists the full surface.
+        const economyNames = aliases.filter(name => ECONOMY_COMMANDS.has(name));
+        if (economyNames.length > 1) {
             for (const name of aliases) cmds.push(docsEntry(name, []));
             continue;
         }

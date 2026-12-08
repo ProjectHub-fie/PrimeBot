@@ -5934,6 +5934,77 @@ module.exports = {
                     break;
                 }
 
+                // ── Global Prime Credits economy ──────────────────────────
+                // Every case below is one command surface, but they all share
+                // the same global account (keyed on the Discord user id, never
+                // guild+user) and the same Postgres-backed cooldowns, so a
+                // member's balance and claims follow them across every server.
+                case "balance":
+                case "bal":
+                case "wallet":
+                case "daily":
+                case "weekly":
+                case "monthly":
+                case "deposit":
+                case "withdraw":
+                case "pay":
+                case "transfer":
+                case "transactions":
+                case "tx":
+                case "history":
+                case "economy":
+                case "job":
+                case "work":
+                case "beg":
+                case "fish":
+                case "mine":
+                case "hunt":
+                case "farm":
+                case "collect":
+                case "craft":
+                case "quest":
+                case "quests":
+                case "shop":
+                case "buy":
+                case "sell":
+                case "inventory":
+                case "inv":
+                case "items":
+                case "use":
+                case "gift":
+                case "iteminfo":
+                case "item":
+                case "pet":
+                case "adoptpet":
+                case "petshop":
+                case "feed":
+                case "playpet":
+                case "trainpet":
+                case "collection":
+                case "scratchcard":
+                case "treasure":
+                case "economylevel":
+                case "econlevel":
+                case "achievements":
+                case "achieve": {
+                    if (!client.economyManager) {
+                        return message.reply({ content: 'The economy is starting up — try again in a moment.' }).catch(() => {});
+                    }
+                    try {
+                        const { handlePrefix } = require('../utils/economy/commands');
+                        return await handlePrefix({
+                            manager: client.economyManager,
+                            message,
+                            commandName,
+                            args,
+                            prefix,
+                        });
+                    } catch (err) {
+                        console.error('[ECONOMY] Command failed:', err?.message || err);
+                        return message.reply({ content: 'The economy could not process that command right now.' }).catch(() => {});
+                    }
+                }
+
                 case "compile": {
                     // Code Compile — same flow as /compile (Judge0 CE by
                     // default). `$compile help`, `$compile languages`, or

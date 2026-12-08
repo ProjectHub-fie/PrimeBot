@@ -509,6 +509,17 @@ async function initializeManagers() {
         console.error('[MANAGERS] Failed to load BirthdayManager:', err.message);
     }
 
+    // Global Prime Credits economy. The manager is stateless (accounts,
+    // cooldowns and the ledger live in GAME_DATABASE_URL), so every node reads
+    // and writes the same global data. No background loop is started.
+    try {
+        const { EconomyManager } = require('./utils/economy/manager');
+        client.economyManager = new EconomyManager();
+        console.log('[MANAGERS] EconomyManager loaded (global Prime Credits).');
+    } catch (err) {
+        console.error('[MANAGERS] Failed to load EconomyManager:', err.message);
+    }
+
     // Music + 24/7 Radio — the complete Linix music system (Kazagumo/Shoukaku
     // on an authorized Lavalink node). It owns the prefix command tree
     // (`$play`, `$skip`, `$filter`, `$247`, `$playlist`, …), the slash command

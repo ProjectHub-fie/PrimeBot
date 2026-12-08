@@ -177,6 +177,58 @@ const CATALOG = {
         commands: GAME_ENTRIES,
     },
 
+    economy: {
+        icon: 'trophy',
+        label: 'Economy',
+        title: 'Prime Credits — Global Economy',
+        color: config.colors.Gold,
+        commands: [
+            { names: ['balance', 'bal', 'wallet'], args: '[@user]', desc: 'View your global PRC wallet and bank (shared across every server)' },
+            { names: ['daily'], desc: 'Claim the global daily reward' },
+            { names: ['weekly'], desc: 'Claim the global weekly reward' },
+            { names: ['monthly'], desc: 'Claim the global monthly reward' },
+            { names: ['deposit'], args: '<amount|all|half>', desc: 'Deposit PRC into your bank' },
+            { names: ['withdraw'], args: '<amount|all|half>', desc: 'Withdraw PRC from your bank' },
+            { names: ['pay', 'transfer'], args: '@user <amount>', desc: 'Transfer PRC to another member (global)' },
+            { names: ['transactions', 'tx', 'history'], args: '[page]', desc: 'View your transaction ledger' },
+            { names: ['economy'], args: '[leaderboard|game|help]', desc: 'Open the economy dashboard' },
+            { names: ['job'], args: '[apply <job>]', desc: 'View jobs or choose one' },
+            { names: ['work'], desc: 'Work your job for PRC' },
+            { names: ['beg'], desc: 'Ask for a small random reward' },
+            { names: ['fish'], desc: 'Go fishing' },
+            { names: ['mine'], desc: 'Go mining' },
+            { names: ['hunt'], desc: 'Go hunting' },
+            { names: ['farm'], desc: 'Work the farm' },
+            { names: ['collect'], desc: 'Collect resources' },
+            { names: ['craft'], args: '[item]', desc: 'Craft an item from materials' },
+            { names: ['quest', 'quests'], args: '[claim <id>]', desc: 'View or claim daily quests' },
+            { names: ['shop'], args: '[category]', desc: 'Browse the shop' },
+            { names: ['buy'], args: '<item> [qty]', desc: 'Buy an item' },
+            { names: ['sell'], args: '<item> [qty]', desc: 'Sell an item you own' },
+            { names: ['inventory', 'inv', 'items'], args: '[page]', desc: 'View your global inventory' },
+            { names: ['use'], args: '<item>', desc: 'Use a usable item' },
+            { names: ['gift'], args: '@user <item> [qty]', desc: 'Gift an item to another member' },
+            { names: ['iteminfo', 'item'], args: '<item>', desc: 'View item details' },
+            { names: ['pet'], desc: 'View your active pet' },
+            { names: ['adoptpet'], args: '<pet> [name]', desc: 'Adopt a pet' },
+            { names: ['petshop'], desc: 'Browse available pets' },
+            { names: ['feed'], desc: 'Feed your pet' },
+            { names: ['playpet'], desc: 'Play with your pet' },
+            { names: ['trainpet'], desc: 'Train your pet' },
+            { names: ['collection'], desc: 'View your pets and collectibles' },
+            { names: ['scratchcard'], desc: 'Play a PRC scratchcard' },
+            { names: ['treasure'], args: '[1-3]', desc: 'Open a treasure chest' },
+            { names: ['economylevel', 'econlevel'], desc: 'View your economy level and streaks' },
+            { names: ['achievements', 'achieve'], desc: 'View your achievements' },
+            { names: ['economy'], display: 'economy leaderboard', args: '[page]', desc: 'Global PRC leaderboard' },
+            { names: ['economy'], display: 'economy game', args: 'coinflip|blackjack|rps <bet> [choice]', desc: 'Play a PRC wager game' },
+            { names: ['economy'], display: 'economy setup', args: 'setup|config|enable|disable', desc: 'Economy administration (bot owner only)' },
+            { names: ['economy'], display: 'economy set|grant|remove', args: '@user <amount>', desc: 'Adjust a global balance (bot owner only)' },
+            { names: ['economy'], display: 'economy reset|resetall', args: '@user confirm | confirm RESET-ALL-ECONOMY', desc: 'Reset an account or the whole economy (bot owner only)' },
+            { names: ['economy'], display: 'economy logs', args: '[page]', desc: 'View administrative economy logs (bot owner only)' },
+        ],
+    },
+
     social: {
         icon: 'loveone',
         label: 'Social Interaction',
@@ -427,7 +479,7 @@ const CATALOG = {
     },
 };
 
-const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'social', 'funny', 'utility', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
+const CATEGORY_ORDER = ['general', 'information', 'ai', 'leveling', 'games', 'social', 'funny', 'utility', 'economy', 'community', 'invite', 'birthdays', 'music', 'tickets', 'youtube', 'welcome', 'moderation', 'automation', 'antinuke', 'extra', 'developer', 'admin'];
 
 const BETA_TAG = '🧪';
 

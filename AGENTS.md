@@ -2798,3 +2798,94 @@ unassigned), so `$help`, `/help` and the Sash drill-down all agree.
   (accept/decline/outsider), turn ownership, invalid moves, win/draw detection,
   expiry/sweep/shutdown, restart-stale sessions, unauthorized users, quit,
   rematch, cooldowns, 200 concurrent games, and the board engines.
+
+## Global Prime Credits (PRC) virtual economy
+
+Prime Credits are a **global, entertainment-only** virtual currency: one account
+per Discord user, shared across every server and every shard node. PRC has no
+real-world value, cannot be bought or cashed out, and is never presented as an
+investment. The economy is implemented as modules under `utils/economy/` +
+`server/economyRepo.js` — **never** add a `guild_id` column to an economy table.
+
+### Identity, storage and atomicity
+
+- **`GAME_DATABASE_URL`** (`server/gameDb.js` → `gamePool`, falls back to
+  `FALLBACK_DATABASE_URL` → `DATABASE_URL`) holds every economy table. Every node
+  must resolve the same database or balances/cooldowns diverge.
+- Tables (self-created by `server/economyRepo.js` and migration
+  `0040_add_economy.sql`; mirrored in `shared/schema.js`): `economy_accounts`
+  (PK `user_id`), `economy_transactions` (ledger, UNIQUE `idempotency_key`),
+  `economy_inventory`, `economy_pets`, `economy_quests`, `economy_achievements`,
+  `economy_cooldowns`, `economy_buffs`, `economy_daily`, `economy_config`,
+  `economy_admin_log`.
+- **All SQL lives in `server/economyRepo.js`.** Balance changes run in a
+  transaction with `SELECT … FOR UPDATE`, conditional non-negative updates,
+  `CHECK (wallet >= 0)` / `CHECK (bank >= 0)` constraints and a unique ledger
+  idempotency key. Transfers lock both accounts in sorted order. Cooldowns are
+  claimed atomically with `INSERT … ON CONFLICT DO UPDATE … WHERE expires_at <= NOW()`,
+  so a second server/node cannot bypass them. Daily/weekly/monthly claims are
+  additionally keyed by a UTC period (`claim:<period>:<user>:<periodKey>`).
+- `utils/economy/manager.js` (`EconomyManager`, constructed in `index.js` as
+  `client.economyManager`) is the service layer. It caches the owner config for
+  60s (writes invalidate locally) and always reads balances/cooldowns from the DB.
+  It never builds SQL. Tests drive it with an in-memory repo that implements the
+  same contract (`tests/economy.test.js`); the real SQL is covered by
+  `tests/economyPostgres.test.js` when `ECONOMY_TEST_DATABASE_URL` is set.
+- **Do not use in-memory balances or cooldowns as the source of truth.** In-memory
+  state would let two nodes both pay out the same claim.
+
+### Commands and UI
+
+- Prefix commands are wired in `events/messageCreate.js` as one shared case block
+  (all names listed there) and routed by `utils/economy/commands.js`:
+  `balance/bal/wallet`, `daily`, `weekly`, `monthly`, `deposit`, `withdraw`,
+  `pay/transfer`, `transactions/tx/history`, `economy`, `job`, `work`, `beg`,
+  `fish`, `mine`, `hunt`, `farm`, `collect`, `craft`, `quest/quests`, `shop`,
+  `buy`, `sell`, `inventory/inv/items`, `use`, `gift`, `iteminfo/item`, `pet`,
+  `adoptpet`, `petshop`, `feed`, `playpet`, `trainpet`, `collection`,
+  `scratchcard`, `treasure`, `economylevel/econlevel`, `achievements/achieve`.
+- `economy` is the hub (wallet, jobs, shop, pets, games, progression, leaderboard)
+  with owner-gated admin subcommands: `setup|status`, `config`, `enable`,
+  `disable`, `game enable|disable <game|all>`, `set @user <amount> confirm`,
+  `grant`, `remove`, `reset @user confirm`, `resetall confirm RESET-ALL-ECONOMY`,
+  `logs`. `economy game <coinflip|blackjack|rps> <bet> [choice]` is a PLAYER
+  command — only `economy game enable|disable …` is admin. Admin access uses
+  `botRoles.isConfigOwner` (config `developerIds`); server admins never get it.
+  Every adjustment is written to `economy_admin_log` with the actor id + reason.
+- `utils/economy/view.js` builds the embeds/buttons/selects. Components carry the
+  invoking user id as their last customId segment (`econ:<action>:…:<userId>`);
+  `handleInteraction` refuses a click from anyone else. Pagination covers
+  inventory, shop, transactions and the leaderboard.
+- **Do not duplicate existing games.** The free `$coinflip`, `$blackjack` and
+  `$rps` from `utils/games/` remain untouched; PRC wagers are separate entry
+  points (`economy game …`, `$scratchcard`, `$treasure`). `$leaderboard` belongs
+  to leveling — the economy leaderboard is `economy leaderboard`.
+- Help: the **Economy** category in `utils/prefixHelp.js` (after Utility, so the
+  existing category-order assertions hold) and the Economy category + per-command
+  metadata in `dashboard/commandDocs.js`. `buildCommandDocs()` expands the shared
+  economy switch block into one `/docs` entry per command (same pattern as the
+  mini games).
+
+### Balancing / safeguards
+
+- Rewards/cooldowns/bank limits/shop prices (multiplier + per-item override)/transfer fee/daily caps/game costs and max wins
+  are all in `shared/economyCatalog.js` `DEFAULT_CONFIG`, clamped by
+  `normalizeEconomyConfig()` and editable only via owner `economy config`.
+- Activities are bounded (base range × bonus, hard cap) and share global
+  cooldowns. Tools give passive +10%, pets give up to +15%, buffs are timed.
+- Games are PRC-only, have min/max bets, per-game cooldowns, a daily loss cap and
+  a max payout. Scratchcard/treasure have negative expected value by design.
+- Achievements/quests reward meaningful participation once; daily quests are
+  deterministic per user+UTC day so every node agrees.
+- **PRC is entertainment only.** Keep the disclaimer in `CURRENCY.disclaimer`
+  and never add a purchase/cash-out/real-money path.
+
+### Tests
+
+- `tests/economy.test.js` (43) — global identity, cross-node shared account +
+  cooldown, concurrent claims/transfers, deposits/withdrawals, shop/inventory,
+  gifts, buffs, jobs/activities, pets, quests, games/limits, achievements, owner
+  auth/confirmations/reset, invalid input, DB failure, help/docs, SQL/static
+  audits (no `guild_id`, `FOR UPDATE`, unique idempotency key, migration parity).
+- `tests/economyPostgres.test.js` (13) — real PostgreSQL; skips unless
+  `ECONOMY_TEST_DATABASE_URL` is set. Verified locally against Postgres 16.

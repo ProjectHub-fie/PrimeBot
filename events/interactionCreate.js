@@ -301,6 +301,14 @@ module.exports = {
                 if (await require('../utils/games').handleInteraction(interaction)) return;
             }
 
+            // Global Prime Credits economy — hub navigation, pagination, shop
+            // category select, quest claim buttons and one-tap games. The
+            // handler verifies the component owner before doing anything.
+            if ((interaction.isButton() || interaction.isStringSelectMenu()) && interaction.customId.startsWith('econ:')) {
+                const handled = await require('../utils/economy/commands').handleInteraction(interaction, client);
+                if (handled) return;
+            }
+
             // Handle buttons
             if (interaction.isButton()) {
                 // Get the full customId
