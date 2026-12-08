@@ -703,3 +703,49 @@ test('every registered handler exposes run()', () => {
         if (mod.onAction) assert.equal(typeof mod.onAction, 'function', `${name}.onAction`);
     }
 });
+
+// ── Every command: valid run + DM rejection ───────────────────────────────
+
+test('every game starts and replies (valid invocation)', async () => {
+    for (const name of Object.keys(GAMES)) {
+        const msg = makeMessage(A, { mentions: [B] });
+        await runGame(name, msg, []);
+        const payload = msg._sent.last;
+        assert.ok(payload, `${name} produced no reply`);
+        const hasContent = (payload.embeds && payload.embeds.length) || (payload.components && payload.components.length);
+        assert.ok(hasContent, `${name} replied without an embed or components`);
+    }
+});
+
+test('every game refuses to run in a DM', async () => {
+    for (const name of Object.keys(GAMES)) {
+        const msg = makeMessage(A);
+        msg.guild = null;
+        await games.handleCommand({ message: msg, args: [], prefix: '$', client: msg.client, commandName: name });
+        assert.match(JSON.stringify(msg._sent.last), /inside a server/i, `${name} allowed in DMs`);
+    }
+});
+
+test('invalid arguments produce a usage/error reply, never a throw', async () => {
+    const dice = makeMessage(A);
+    await runGame('dice', dice, ['notdice']);
+    assert.match(JSON.stringify(dice._sent.last), /dice 2d20|NdM/i);
+
+    const sudoku = makeMessage(A);
+    await runGame('sudoku', sudoku, []);
+    assert.ok(sudoku._sent.last.embeds.length);
+});
+
+test('pictionary: DMs the secret word to the drawer', async () => {
+    let dm = null;
+    const drawer = { ...makeUser(B.id, 'bob'), send: async payload => { dm = payload; return payload; } };
+    const msg = makeMessage(A, { mentions: [B] });
+    msg.client.users.fetch = async id => (id === B.id ? drawer : makeUser(id));
+    await runGame('pictionary', msg);
+
+    const session = lastSession('pictionary');
+    assert.ok(session, 'session created');
+    assert.equal(session.state.drawer, B.id, 'the mentioned member draws');
+    assert.ok(dm && dm.content.includes(session.state.word), 'the drawer received the word by DM');
+    assert.ok(!JSON.stringify(msg._sent.last).includes(session.state.word), 'the word is not posted publicly');
+});
