@@ -66,7 +66,7 @@ const GAMES = {
     chess: { group: 'board', usage: '@user', desc: 'Chess — legal moves, check and checkmate (type `e2 e4`)' },
     checkers: { group: 'board', usage: '@user', desc: 'Checkers with mandatory captures (type `c3 d4`)' },
     battleship: { group: 'board', usage: '', desc: 'Find and sink the hidden fleet' },
-    blackjack: { group: 'board', usage: '', desc: 'Blackjack against the dealer — fictional chips only' },
+    blackjack: { group: 'board', usage: '[bet]', desc: 'Blackjack against the dealer using your global PRC wallet' },
     solitaire: { group: 'board', usage: '', desc: 'Klondike solitaire (`d` draw, `m t1 t2` move)' },
     gomoku: { group: 'board', usage: '@user', desc: 'Five in a row on a 9×9 board (type `E5`)' },
     reversi: { group: 'board', usage: '@user', desc: 'Reversi / Othello — flip the most discs (type `d3`)' },

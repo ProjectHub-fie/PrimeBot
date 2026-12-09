@@ -2812,8 +2812,8 @@ unassigned), so `$help`, `/help` and the Sash drill-down all agree.
 - **Four in a Row** is `registry.fourinarow = classic.connect4` — one engine,
   two names (explicitly allowed by the brief).
 - **No moderation:** the games never call ban/kick/timeout/permission edits
-  (asserted by a static test). Blackjack and Auction use **fictional points
-  only**.
+  (asserted by a static test). Blackjack wagers the global **PRC** wallet;
+  Auction still uses in-game fictional points only.
 - **Known simplifications (documented in-game):** chess has no castling/en
   passant (promotions auto-queen); checkers enforces mandatory captures but not
   multi-jumps; minesweeper is 5×5/4 mines (25 buttons); sudoku validates against
@@ -2886,10 +2886,11 @@ investment. The economy is implemented as modules under `utils/economy/` +
   invoking user id as their last customId segment (`econ:<action>:…:<userId>`);
   `handleInteraction` refuses a click from anyone else. Pagination covers
   inventory, shop, transactions and the leaderboard.
-- **Do not duplicate existing games.** The free `$coinflip`, `$blackjack` and
-  `$rps` from `utils/games/` remain untouched; PRC wagers are separate entry
-  points (`economy game …`, `$scratchcard`, `$treasure`). `$leaderboard` belongs
-  to leveling — the economy leaderboard is `economy leaderboard`.
+- **Do not duplicate existing games.** The free `$coinflip` and `$rps` games
+  remain no-wager; `$blackjack` now debits/settles the global PRC wallet through
+  `EconomyManager.startWager`/`settleWager`. `economy game …`, `$scratchcard`
+  and `$treasure` are separate PRC entry points. `$leaderboard` belongs to
+  leveling — the economy leaderboard is `economy leaderboard`.
 - Help: the **Economy** category in `utils/prefixHelp.js` (after Utility, so the
   existing category-order assertions hold) and the Economy category + per-command
   metadata in `dashboard/commandDocs.js`. `buildCommandDocs()` expands the shared

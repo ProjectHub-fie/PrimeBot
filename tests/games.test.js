@@ -578,6 +578,15 @@ test('bingo: a completed row is a line', () => {
     assert.equal(bingoLines(card, column), 1, 'a full column is one line');
 });
 
+test('blackjack wagers the global PRC wallet instead of fictional chips', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'utils', 'games', 'games', 'board.js'), 'utf8');
+    assert.match(src, /startWager\(/);
+    assert.match(src, /settleWager\(/);
+    assert.doesNotMatch(src, /chips/);
+    const constants = require('../utils/games/constants');
+    assert.match(constants.ALL.blackjack.desc, /PRC/);
+});
+
 test('blackjack: hand values handle aces', () => {
     const { bjValue } = require('../utils/games/games/board')._internal;
     assert.equal(bjValue([{ rank: 'A', suit: '♠' }, { rank: 'K', suit: '♥' }]), 21);
