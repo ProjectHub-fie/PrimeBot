@@ -16,6 +16,7 @@ const CURRENCY = Object.freeze({
     name: 'Prime Credits',
     symbol: 'PRC',
     short: 'PRC',
+    emoji: 'cash',
     disclaimer: 'Prime Credits are a free, entertainment-only virtual currency. They have no real-world value and cannot be bought, sold or cashed out.',
 });
 

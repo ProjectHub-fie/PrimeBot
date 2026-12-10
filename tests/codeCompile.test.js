@@ -657,7 +657,7 @@ test('the progress card uses the prc application emoji, with a Unicode fallback'
 
 test('EmojiManager discovers application emojis without hardcoded ids', async () => {
     const appEmojis = new Collection();
-    for (const [id, name] of [['900000000000000001', 'prc'], ['900000000000000002', 'crc'], ['900000000000000003', 'clc']]) {
+    for (const [id, name] of [['900000000000000001', 'prc'], ['900000000000000002', 'crc'], ['900000000000000003', 'clc'], ['900000000000000004', 'cash']]) {
         appEmojis.set(id, { id, name, animated: false, available: true });
     }
     const emptyGuild = id => ({
@@ -681,6 +681,7 @@ test('EmojiManager discovers application emojis without hardcoded ids', async ()
     assert.equal(manager.emoji('prc'), '<:prc:900000000000000001>');
     assert.equal(manager.emoji('crc'), '<:crc:900000000000000002>');
     assert.equal(manager.emoji('clc'), '<:clc:900000000000000003>');
+    assert.equal(manager.emoji('cash'), '<:cash:900000000000000004>');
     assert.equal(EmojiManager.fallbackFor('prc'), '⏳');
     assert.equal(EmojiManager.fallbackFor('crc'), '✅');
     assert.equal(EmojiManager.fallbackFor('clc'), '❌');

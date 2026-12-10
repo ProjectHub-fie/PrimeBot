@@ -15,6 +15,8 @@ const path = require('node:path');
 const { EconomyManager } = require('../utils/economy/manager');
 const { handlePrefix, economyHelp } = require('../utils/economy/commands');
 const catalog = require('../shared/economyCatalog');
+const economyView = require('../utils/economy/view');
+const currency = require('../utils/economy/currency');
 const config = require('../config');
 const commandDocs = require('../dashboard/commandDocs');
 
@@ -1016,6 +1018,40 @@ test('migration 0040 ships every economy table', () => {
         assert.match(sql, new RegExp(`CREATE TABLE IF NOT EXISTS ${table}`));
     }
     assert.doesNotMatch(sql, /guild_id/i);
+});
+
+test('Prime Credits use the verified cash application emoji, never a guessed id', () => {
+    const manager = {
+        resolve(name) {
+            return name === 'cash'
+                ? { id: '900000000000000004', name: 'cash', animated: true, raw: '<a:cash:900000000000000004>' }
+                : null;
+        },
+        emoji(name, fallback) {
+            const entry = this.resolve(name);
+            return entry ? entry.raw : fallback;
+        },
+    };
+    globalThis.__primebotEmojiManager = manager;
+    try {
+        assert.equal(currency.cashEmoji(), '<a:cash:900000000000000004>');
+        assert.equal(currency.formatCredits(2500), '2,500 <a:cash:900000000000000004> PRC');
+        assert.equal(economyView.credits(150), '150 <a:cash:900000000000000004> PRC');
+    } finally {
+        delete globalThis.__primebotEmojiManager;
+    }
+
+    // No emoji available: keep the textual identifier, never substitute another emoji.
+    assert.equal(currency.cashEmoji(), '');
+    assert.equal(currency.formatCredits(2500), '2,500 PRC');
+    assert.equal(economyView.credits(-75), '-75 PRC');
+});
+
+test('the economy catalog names the application emoji exactly cash', () => {
+    assert.equal(catalog.CURRENCY.emoji, 'cash');
+    const source = fs.readFileSync(path.join(ROOT, 'utils', 'economy', 'currency.js'), 'utf8');
+    assert.match(source, /emoji\(catalog\.CURRENCY\.emoji/);
+    assert.doesNotMatch(source, /<a?:cash:\d+/);
 });
 
 test('the currency is documented as entertainment-only', () => {

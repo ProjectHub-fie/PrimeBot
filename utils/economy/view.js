@@ -12,6 +12,7 @@ const {
     EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder,
 } = require('discord.js');
 const catalog = require('../../shared/economyCatalog');
+const currency = require('./currency');
 const { formatDuration } = require('./parse');
 
 const COLOR = {
@@ -24,7 +25,7 @@ const COLOR = {
 };
 
 function credits(amount) {
-    return catalog.formatCredits(amount);
+    return currency.formatCredits(amount);
 }
 
 function progressBar(current, total, size = 12) {

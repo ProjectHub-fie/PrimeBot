@@ -3,6 +3,7 @@
 const fw = require('../framework');
 const render = require('../render');
 const pvp = require('../pvp');
+const economyView = require('../../economy/view');
 const { pick, int, shuffle } = require('../rng');
 const { COLORS } = require('../constants');
 
@@ -306,7 +307,7 @@ function bjCard(card) {
 
 function bjReason(result = {}) {
     if (result.reason === 'insufficient' || result.reason === 'too_much') return 'You do not have enough PRC for that bet.';
-    if (result.reason === 'below_min') return `The minimum bet is **${result.min || 10} PRC**.`;
+    if (result.reason === 'below_min') return `The minimum bet is **${economyView.credits(result.min || 10)}**.`;
     if (result.reason === 'cooldown') return `Wait **${Math.ceil((result.remainingMs || 0) / 1000)}s** before playing again.`;
     if (result.reason === 'game_disabled') return 'Blackjack is disabled in the economy settings.';
     if (result.reason === 'games_disabled' || result.reason === 'disabled') return 'Economy games are currently disabled.';
@@ -317,7 +318,7 @@ function bjRender(session) {
     const s = session.state;
     const dealer = s.reveal ? s.dealer.map(bjCard).join(' ') : `${bjCard(s.dealer[0])} 🂠`;
     const player = s.player.map(bjCard).join(' ');
-    const money = `Wallet: **${s.wallet} PRC** · Bet: **${s.bet} PRC**`;
+    const money = `Wallet: **${economyView.credits(s.wallet)}** · Bet: **${economyView.credits(s.bet)}**`;
     const status = s.result
         ? `${s.result}\n\n${money}`
         : `**Your hand:** ${player} (${bjValue(s.player)})\n**Dealer:** ${dealer}${s.reveal ? ` (${bjValue(s.dealer)})` : ''}\n\n${money}\nHit or stand?`;
@@ -362,7 +363,7 @@ async function bjSettle(session, outcome, text) {
         ).catch(() => ({ ok: false, reason: 'error' }));
         if (result.ok) {
             s.wallet = result.account.wallet;
-            suffix = result.net > 0 ? `\n**+${result.net} PRC**` : result.net < 0 ? `\n**${result.net} PRC**` : '\nNo PRC change';
+            suffix = result.net > 0 ? `\n**+${economyView.credits(result.net)}**` : result.net < 0 ? `\n**${economyView.credits(result.net)}**` : '\nNo PRC change';
         } else {
             suffix = '\n⚠️ The PRC settlement could not be completed.';
         }

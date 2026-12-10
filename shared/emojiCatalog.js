@@ -342,6 +342,9 @@ const EMOJI_FALLBACKS = Object.freeze({
     y: '🇾', z: '🇿',
     // Code Compile status emojis (Discord application emojis; Unicode fallbacks).
     prc: '⏳', crc: '✅', clc: '❌',
+    // Prime Credits uses the application emoji named `cash`. No Unicode
+    // substitute is used; the formatter falls back to the `PRC` text instead.
+    cash: '',
 });
 
 /**

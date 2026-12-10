@@ -2841,6 +2841,24 @@ real-world value, cannot be bought or cashed out, and is never presented as an
 investment. The economy is implemented as modules under `utils/economy/` +
 `server/economyRepo.js` — **never** add a `guild_id` column to an economy table.
 
+### Currency emoji (`cash`)
+
+The official PRC visual icon is the Discord **application emoji named exactly
+`cash`**. Its id and animated flag are discovered at runtime from
+`client.application.emojis` by the central `EmojiManager`; **never hardcode or
+guess an emoji id** and never substitute an unrelated Unicode emoji.
+
+- `shared/economyCatalog.js` `CURRENCY.emoji = 'cash'` is the semantic key.
+- `utils/economy/currency.js` `formatCredits()` is the single display formatter:
+  it renders `2,500 <:cash:ID> PRC` / `<a:cash:ID> PRC` when the live emoji is
+  available, and falls back to `2,500 PRC` text when it is not.
+- `utils/economy/view.js` `credits()` delegates to that formatter, so wallet,
+  bank, daily/weekly/monthly, work/activity, transfers, shop, inventory,
+  transactions, leaderboard and admin embeds all use the same icon.
+- `npm run economy:emoji` logs in with the configured bot token and prints the
+  real name/id/animated status/syntax; it never prints the token. It exits 2 when
+  the application has no `cash` emoji.
+
 ### Identity, storage and atomicity
 
 - **`GAME_DATABASE_URL`** (`server/gameDb.js` → `gamePool`, falls back to

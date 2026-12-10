@@ -53,7 +53,7 @@ function rpsResult(mine, theirs) {
 function rpsPayload(result, session = null, settled = null) {
     const sessionId = session?.id || '0';
     const money = session
-        ? `Bet: **${session.state.bet} PRC** · Wallet: **${session.state.wallet} PRC**`
+        ? `Bet: **${economyView.credits(session.state.bet)}** · Wallet: **${economyView.credits(session.state.wallet)}**`
         : '';
     const base = {
         embeds: [],
@@ -65,7 +65,7 @@ function rpsPayload(result, session = null, settled = null) {
     }
     const { mine, theirs, outcome } = result;
     const netLine = settled
-        ? settled.net > 0 ? `\n**+${settled.net} PRC**` : settled.net < 0 ? `\n**${settled.net} PRC**` : '\nNo PRC change'
+        ? settled.net > 0 ? `\n**+${economyView.credits(settled.net)}**` : settled.net < 0 ? `\n**${economyView.credits(settled.net)}**` : '\nNo PRC change'
         : '';
     const text = [
         `You played ${RPS_EMOJI[mine]} **${mine}**`,
