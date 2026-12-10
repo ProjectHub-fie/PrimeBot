@@ -17,6 +17,7 @@
     "vercel-build": "node scripts/write-version.js",
     "lavalink:probe": "node scripts/lavalink-probe.js",
     "giveaway:emoji": "node scripts/giveaway-emoji-check.js",
+    "economy:emoji": "node scripts/economy-emoji-check.js",
     "integrations:keygen": "node scripts/integration-keygen.js",
     "profile": "node scripts/cpu-profile.js"
   },

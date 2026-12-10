@@ -2737,10 +2737,14 @@ already existed keep their implementation and their original help category.
   `events/messageCreate.js` → `handleCommand`; nothing is registered as a slash
   command (`commands/` and `deploy-commands.js` untouched).
 - **AFK** (`utils/utility/store.js`): in-memory cache + `utility_afk` table, so
-  the message hot path performs **zero** queries. `handleMessage` (called before
-  command dispatch) clears the status on the next message and notifies people
-  who mention an AFK member (60s per-channel-per-user cooldown, max 3 per
-  message). Optional duration (`$afk lunch 30m`).
+  the message hot path performs **zero** queries. `$afk` replies with **Server
+  only** / **Global** buttons (`afk_scope:<scope>:<userId>`), routed through
+  `utils/utility` `handleAfkInteraction`. Server scope stores `guild_id:user_id`;
+  global scope stores the `__global__` sentinel and is visible in every guild.
+  `handleMessage` (called before command dispatch) clears the matching status on
+  the next message and notifies people who mention an AFK member (60s
+  per-channel-per-user cooldown, max 3 per message). Optional duration
+  (`$afk lunch 30m`).
 - **Reminders:** persisted in `utility_reminders`, scheduled with **per-reminder
   timers** (no polling loop, so Neon can suspend). Delivery claims the row
   atomically (`UPDATE … WHERE delivered_at IS NULL`) before sending, so two
@@ -2812,8 +2816,8 @@ unassigned), so `$help`, `/help` and the Sash drill-down all agree.
 - **Four in a Row** is `registry.fourinarow = classic.connect4` — one engine,
   two names (explicitly allowed by the brief).
 - **No moderation:** the games never call ban/kick/timeout/permission edits
-  (asserted by a static test). Blackjack and Auction use **fictional points
-  only**.
+  (asserted by a static test). Blackjack, Coinflip and RPS all wager the global
+  **PRC** wallet; Auction still uses in-game fictional points only.
 - **Known simplifications (documented in-game):** chess has no castling/en
   passant (promotions auto-queen); checkers enforces mandatory captures but not
   multi-jumps; minesweeper is 5×5/4 mines (25 buttons); sudoku validates against
@@ -2836,6 +2840,89 @@ per Discord user, shared across every server and every shard node. PRC has no
 real-world value, cannot be bought or cashed out, and is never presented as an
 investment. The economy is implemented as modules under `utils/economy/` +
 `server/economyRepo.js` — **never** add a `guild_id` column to an economy table.
+
+## PrimeX — the premium identity of the global economy
+
+PrimeX is the official user-facing name of the existing global PRC economy. It is
+**not** a second economy: every PrimeX action calls the same `EconomyManager` /
+`EconomyAdvancedManager` methods and the same `GAME_DATABASE_URL` tables. `$profile`
+is deliberately untouched and independent.
+
+- **`$primex`** (`utils/economy/primex.js`) opens a server-rendered interactive
+  dashboard (embed + select menu + buttons) showing real wallet, bank, net worth,
+  level/XP, daily streak, occupation and work availability. The select menu covers
+  Overview / Work / Daily Chain / Business / Banking / Adventures / Inventory /
+  Pets / Marketplace / Achievements / Leaderboards; quick buttons are Work Now,
+  Daily Claim, Shop, Inventory and a safe Profile pointer (`$profile` is not
+  invoked or modified). Prefix subcommands (`$primex work`, `$primex daily`, …)
+  delegate to the existing economy handlers.
+- **Interaction security:** `primex:*` customIds carry the owner id; every
+  interaction rejects another user ephemerally. Work uses `manager.work()`, Daily
+  uses `manager.claimReward('daily')`, so global cooldowns and atomic claims are
+  unchanged. `events/interactionCreate.js` routes `primex:` before the generic
+  `econ:` handler.
+- **Branding:** help category label/title, the economy hub title, the command guide
+  and `/docs` describe the system as PrimeX while keeping the PRC currency name.
+- **Tests:** `tests/primex.test.js` (dashboard real values + cash emoji, every page
+  within Discord component limits, Work/Daily execution, unauthorized rejection,
+  navigation, prefix subcommands, `$profile` untouched).
+
+## Advanced economy modules
+
+The advanced life-simulation layer lives in `shared/economyAdvancedCatalog.js`,
+`server/economyAdvancedRepo.js`, `utils/economy/advancedManager.js`,
+`utils/economy/advancedView.js` and `utils/economy/advancedCommands.js`. It uses the
+same global `GAME_DATABASE_URL` pool and user-id identity (no guild columns).
+
+- **Storage:** `economy_advanced_state` (one JSONB document per user: career,
+  businesses, properties, vehicles, resources, titles, showcase, loans,
+  investments, vault, prestige, season), plus normalized global
+  `economy_trades`, `economy_market_listings`, `economy_auctions` and
+  `economy_auction_bids` tables. Balance changes, item reservations and state
+  updates share one transaction; listings/auctions/trades remove the item at
+  creation so two nodes cannot duplicate it.
+- **Careers:** 12 careers with Trainee → Executive ranks, salaries, career XP,
+  shift/gig/freelance cooldowns, promotion and bonus.
+- **Businesses:** 10 types, passive income calculated from elapsed time with a
+  stored cap, upgrades, staff, franchises, collection and sale.
+- **Properties/vehicles:** buy/upgrade/sell/decorate, simulated rent, garage,
+  travel.
+- **Adventure:** six exploration locations, resources, dig/chop/cook, treasure
+  hunt, non-graphic dungeon runs and museum.
+- **Trading/market/auctions:** atomic offers, marketplace listings/purchases,
+  auctions with bid refunds and settlement.
+- **Achievements/titles:** `shared/economyCatalog.js` now has career, streak,
+  wealth, business, property, adventure, trading and hidden achievements with
+  six rarities and achievement points; titles and showcase are cosmetic only.
+- **Progression/finance:** milestones, prestige, weekly quests, season/pass,
+  net worth, simulated loans, investments, vault, credit score and tax — all
+  entertainment-only, no real financial product.
+- **Commands:** routed through `events/messageCreate.js` and the economy help
+  catalog; `$auction` keeps the existing game when called with no subcommand and
+  routes economy auction actions when arguments are present. `$rank` remains the
+  leveling rank command; use `economy rank` for the economy rank.
+- **Tests:** `tests/economyAdvanced.test.js` covers catalog coverage, career,
+  business income/upgrade/sale, property/vehicle persistence, adventure/net worth,
+  achievements/titles/showcase, simulated finance, schema global-key audit and
+  command/help wiring.
+
+### Currency emoji (`cash`)
+
+The official PRC visual icon is the Discord **application emoji named exactly
+`cash`**. Its id and animated flag are discovered at runtime from
+`client.application.emojis` by the central `EmojiManager`; **never hardcode or
+guess an emoji id** and never substitute an unrelated Unicode emoji.
+
+- `shared/economyCatalog.js` `CURRENCY.emoji = 'cash'` is the semantic key.
+- `utils/economy/currency.js` `formatCredits()` is the single display formatter:
+  it renders `2,500 <:cash:ID> PRC` / `<a:cash:ID> PRC` when the live emoji is
+  available, and falls back to `2,500 PRC` text when it is not.
+- `utils/economy/view.js` `credits()` delegates to that formatter, so wallet,
+  bank, daily/weekly/monthly, work/activity, transfers, shop, inventory,
+  transactions, leaderboard and admin embeds all use the same icon.
+- `npm run economy:emoji` logs in with the configured bot token and prints the
+  real name/id/animated status/syntax; it never prints the token. It exits 2 when
+  the application has no `cash` emoji.
 
 ### Identity, storage and atomicity
 
@@ -2886,10 +2973,11 @@ investment. The economy is implemented as modules under `utils/economy/` +
   invoking user id as their last customId segment (`econ:<action>:…:<userId>`);
   `handleInteraction` refuses a click from anyone else. Pagination covers
   inventory, shop, transactions and the leaderboard.
-- **Do not duplicate existing games.** The free `$coinflip`, `$blackjack` and
-  `$rps` from `utils/games/` remain untouched; PRC wagers are separate entry
-  points (`economy game …`, `$scratchcard`, `$treasure`). `$leaderboard` belongs
-  to leveling — the economy leaderboard is `economy leaderboard`.
+- **Do not duplicate existing games.** `$coinflip` uses
+  `EconomyManager.playGame`, while `$rps` and `$blackjack` debit/settle the
+  global PRC wallet through `startWager`/`settleWager`. `economy game …`,
+  `$scratchcard` and `$treasure` are separate PRC entry points. `$leaderboard`
+  belongs to leveling — the economy leaderboard is `economy leaderboard`.
 - Help: the **Economy** category in `utils/prefixHelp.js` (after Utility, so the
   existing category-order assertions hold) and the Economy category + per-command
   metadata in `dashboard/commandDocs.js`. `buildCommandDocs()` expands the shared

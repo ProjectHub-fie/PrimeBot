@@ -514,8 +514,10 @@ async function initializeManagers() {
     // and writes the same global data. No background loop is started.
     try {
         const { EconomyManager } = require('./utils/economy/manager');
+        const { EconomyAdvancedManager } = require('./utils/economy/advancedManager');
         client.economyManager = new EconomyManager();
-        console.log('[MANAGERS] EconomyManager loaded (global Prime Credits).');
+        client.economyManager.advanced = new EconomyAdvancedManager(client.economyManager);
+        console.log('[MANAGERS] EconomyManager loaded (global Prime Credits + advanced modules).');
     } catch (err) {
         console.error('[MANAGERS] Failed to load EconomyManager:', err.message);
     }

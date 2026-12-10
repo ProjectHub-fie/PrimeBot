@@ -3,6 +3,7 @@
 const fw = require('../framework');
 const render = require('../render');
 const pvp = require('../pvp');
+const economyView = require('../../economy/view');
 const { pick, int, shuffle } = require('../rng');
 const { COLORS, LIMITS } = require('../constants');
 
@@ -49,20 +50,33 @@ function rpsResult(mine, theirs) {
     return 'lose';
 }
 
-function rpsPayload(result) {
-    const base = { embeds: [], components: [render.row(RPS.map(c => render.btn(c, ButtonStyle.Primary, `game:rps:pick:0:${c}`, RPS_EMOJI[c])))] };
+function rpsPayload(result, session = null, settled = null) {
+    const sessionId = session?.id || '0';
+    const money = session
+        ? `Bet: **${economyView.credits(session.state.bet)}** · Wallet: **${economyView.credits(session.state.wallet)}**`
+        : '';
+    const base = {
+        embeds: [],
+        components: [render.row(RPS.map(c => render.btn(c, ButtonStyle.Primary, `game:rps:pick:${sessionId}:${c}`, RPS_EMOJI[c])))],
+    };
     if (!result) {
-        base.embeds = [render.embed('Rock Paper Scissors', 'Pick your move — the bot picks at the same time.')];
+        base.embeds = [render.embed('Rock Paper Scissors', `Pick your move — the bot picks at the same time.\n\n${money}\n-# Prime Credits only — no real currency.`)];
         return base;
     }
     const { mine, theirs, outcome } = result;
+    const netLine = settled
+        ? settled.net > 0 ? `\n**+${economyView.credits(settled.net)}**` : settled.net < 0 ? `\n**${economyView.credits(settled.net)}**` : '\nNo PRC change'
+        : '';
     const text = [
         `You played ${RPS_EMOJI[mine]} **${mine}**`,
         `The bot played ${RPS_EMOJI[theirs]} **${theirs}**`,
         '',
         outcome === 'win' ? '🎉 **You win!**' : outcome === 'lose' ? '💀 **You lose.**' : '🤝 **It is a draw.**',
-    ].join('\n');
-    base.embeds = [render.embed('Rock Paper Scissors', text, outcome === 'win' ? COLORS.success : outcome === 'lose' ? COLORS.danger : COLORS.neutral)];
+        netLine,
+        money,
+    ].filter(Boolean).join('\n');
+    base.embeds = [render.embed('Rock Paper Scissors', `${text}\n-# Prime Credits only — no real currency.`, outcome === 'win' ? COLORS.success : outcome === 'lose' ? COLORS.danger : COLORS.neutral)];
+    base.components = [];
     return base;
 }
 
@@ -551,14 +565,47 @@ function mastermindRender(session) {
 
 const rps = {
     async run(ctx) {
-        return ctx.reply(rpsPayload(null));
+        const manager = ctx.client?.economyManager;
+        if (!manager) {
+            return ctx.reply({ embeds: [render.errorEmbed('The economy is unavailable right now.')] });
+        }
+        const start = await manager.startWager(ctx.message.author.id, 'rps', String((ctx.args || [])[0] || '10'));
+        if (!start.ok) {
+            return ctx.reply({ embeds: [economyView.errorEmbed(start.reason, start)] });
+        }
+        const session = fw.createSession({
+            game: 'rps',
+            message: ctx.message,
+            players: [ctx.message.author.id],
+            meta: { economyManager: manager, userId: ctx.message.author.id },
+            state: { bet: start.bet, wallet: start.account.wallet, settled: false },
+        });
+        session.view = () => rpsPayload(null, session);
+        const sent = await ctx.reply(rpsPayload(null, session));
+        fw.bindMessage(session, sent);
+        return session;
     },
-    async onAction({ interaction, action, args }) {
+    async onAction({ interaction, session, action, args }) {
         if (action !== 'pick') return;
+        if (!session) return fw.deny(interaction, 'This game has expired. Start a new one.');
+        if (!(await fw.guardPlayer(interaction, session))) return;
+        if (session.state.settled) return fw.deny(interaction, 'This round is already finished.');
         const mine = String(args[0] || '').toLowerCase();
         if (!RPS.includes(mine)) return fw.deny(interaction, 'Pick rock, paper or scissors.');
         const theirs = pick(RPS);
-        await interaction.update(rpsPayload({ mine, theirs, outcome: rpsResult(mine, theirs) }));
+        const outcome = rpsResult(mine, theirs);
+        const settled = await session.meta.economyManager.settleWager(
+            session.meta.userId,
+            'rps',
+            session.state.bet,
+            outcome === 'win' ? 'win' : outcome === 'draw' ? 'push' : 'lose',
+            `game:rps:settle:${session.id}`,
+        );
+        if (!settled.ok) return fw.deny(interaction, 'The PRC wager could not be settled. Please try again.');
+        session.state.wallet = settled.account.wallet;
+        session.state.settled = true;
+        fw.finish(session);
+        await interaction.update(rpsPayload({ mine, theirs, outcome }, session, settled));
     },
 };
 

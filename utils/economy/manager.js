@@ -786,16 +786,25 @@ class EconomyManager {
         const maxPetLevel = pets.reduce((max, pet) => Math.max(max, pet.level), 0);
         return Object.values(catalog.ACHIEVEMENTS).map((achievement) => {
             const value = this.achievementValue(achievement, account, maxPetLevel, config);
+            const meta = unlocked.find((entry) => entry.achievementId === achievement.id);
             return {
                 ...achievement,
+                rarity: achievement.rarity || 'common',
+                points: catalog.achievementPoints(achievement),
+                category: achievement.category || 'special',
+                hidden: achievement.hidden === true,
                 unlocked: unlockedIds.has(achievement.id),
+                unlockedAt: meta?.unlockedAt || null,
                 progress: Math.min(value, achievement.target),
             };
         });
     }
 
     achievementValue(achievement, account, maxPetLevel, config) {
-        if (achievement.metric === 'net_worth') return account.wallet + account.bank;
+        if (achievement.metric === 'net_worth') {
+            return Math.max(account.wallet + account.bank, Number(account.counters?.net_worth || 0));
+        }
+        if (achievement.metric === 'daily_streak') return Number(account.dailyStreak || 0);
         if (achievement.metric === 'level') return catalog.levelFromXp(account.xp, config).level;
         if (achievement.metric === 'pet_level') return maxPetLevel;
         return Number(account.counters?.[achievement.metric] || 0);
@@ -847,6 +856,75 @@ class EconomyManager {
         if (game === 'scratchcard') return this._scratchcard(userId, config, settings);
         if (game === 'treasure') return this._treasure(userId, config, settings, args.chest);
         return this._wagerGame(userId, config, settings, game, args);
+    }
+
+    /**
+     * Interactive wager games (currently blackjack) debit the stake up front,
+     * then settle once the round ends. Both steps are atomic ledger writes.
+     */
+    async startWager(userId, game, betInput) {
+        const config = await this.getConfig();
+        if (!config.enabled) return { ok: false, reason: 'disabled' };
+        if (!config.games.enabled) return { ok: false, reason: 'games_disabled' };
+        const settings = config.games[game];
+        if (!settings) return { ok: false, reason: 'unknown_game' };
+        if (!settings.enabled) return { ok: false, reason: 'game_disabled', game };
+
+        const account = await this.getAccount(userId);
+        const parsed = parseAmount(betInput, account.wallet, { max: settings.maxBet });
+        if (!parsed.ok) return parsed;
+        if (parsed.amount < settings.minBet) return { ok: false, reason: 'below_min', min: settings.minBet };
+
+        const cooldown = await this.repo.claimCooldown(userId, `game:${game}`, settings.cooldownMs);
+        if (!cooldown.ok) return { ok: false, reason: 'cooldown', remainingMs: cooldown.remainingMs };
+
+        const result = await this.repo.mutate(userId, {
+            type: 'game_bet',
+            amount: -parsed.amount,
+            walletDelta: -parsed.amount,
+            reason: `${game} bet`,
+            idempotencyKey: `game:${game}:bet:${userId}:${cooldown.expiresAt}:${crypto.randomUUID()}`,
+            counterDeltas: { games_played: 1, transactions: 1 },
+            walletLimit: config.walletLimit,
+        });
+        if (!result.ok) return result;
+        const after = await this._afterAction(userId, result.account, [{ metric: 'games_played', delta: 1 }]);
+        return { ok: true, bet: parsed.amount, account: this.describeAccount(after.account), settings, cooldown };
+    }
+
+    async settleWager(userId, game, bet, outcome, idempotencyKey) {
+        const config = await this.getConfig();
+        const stake = Math.max(0, Math.floor(bet));
+        const walletDelta = outcome === 'win' ? stake * 2
+            : outcome === 'blackjack' ? Math.floor(stake * 2.5)
+                : outcome === 'push' ? stake : 0;
+        const amount = outcome === 'win' ? stake
+            : outcome === 'blackjack' ? Math.floor(stake * 1.5)
+                : outcome === 'push' ? 0 : -stake;
+        const type = outcome === 'win' || outcome === 'blackjack' ? 'game_win'
+            : outcome === 'push' ? 'game_draw' : 'game_loss';
+
+        const result = await this.repo.mutate(userId, {
+            type,
+            amount,
+            walletDelta,
+            reason: `${game} (${outcome})`,
+            idempotencyKey,
+            counterDeltas: outcome === 'win' || outcome === 'blackjack' ? { games_won: 1 } : {},
+            walletLimit: config.walletLimit,
+        });
+        if (!result.ok) return result;
+        const after = await this._afterAction(userId, result.account,
+            outcome === 'win' || outcome === 'blackjack' ? [{ metric: 'games_won', delta: 1 }] : []);
+        return {
+            ok: true,
+            game,
+            outcome,
+            bet: stake,
+            net: walletDelta - stake,
+            account: this.describeAccount(after.account),
+            unlocked: after.unlocked,
+        };
     }
 
     async _wagerGame(userId, config, settings, game, args) {

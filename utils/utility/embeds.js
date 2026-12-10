@@ -45,11 +45,23 @@ function cooldownEmbed(remainingMs) {
 
 // ── AFK ─────────────────────────────────────────────────────────────────────
 
-function afkSetEmbed({ reason, expiresAt }) {
+function afkScopePromptEmbed({ reason, expiresAt }) {
+    return base(COLORS.info)
+        .setTitle(`${icon('clock', '💤')} AFK Scope`)
+        .setDescription(
+            `Where should your AFK status apply?\n\n` +
+            `**Reason:** ${reason}\n` +
+            (expiresAt ? `**Until:** ${discordTime(expiresAt, 'R')}` : '**Until:** you send your next message') +
+            `\n\n**Server only** — only this server.\n**Global** — every server PrimeBot is in.`,
+        )
+        .setFooter(footer());
+}
+
+function afkSetEmbed({ reason, expiresAt, scope = 'server' }) {
     const embed = base()
         .setTitle(`${icon('clock', '💤')} AFK Enabled`)
         .setDescription(
-            `You are now marked **AFK**.\n` +
+            `You are now marked **AFK** ${scope === 'global' ? '**globally**' : '**in this server**'}.\n` +
             `**Reason:** ${reason}\n` +
             (expiresAt ? `**Until:** ${discordTime(expiresAt, 'R')}` : '**Until:** you send your next message') +
             `\n\n-# I will tell anyone who mentions you, and welcome you back automatically.`,
@@ -407,6 +419,7 @@ module.exports = {
     usageEmbed,
     cooldownEmbed,
     afkSetEmbed,
+    afkScopePromptEmbed,
     afkWelcomeBackEmbed,
     afkMentionEmbed,
     reminderSetEmbed,

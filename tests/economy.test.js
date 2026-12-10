@@ -15,6 +15,8 @@ const path = require('node:path');
 const { EconomyManager } = require('../utils/economy/manager');
 const { handlePrefix, economyHelp } = require('../utils/economy/commands');
 const catalog = require('../shared/economyCatalog');
+const economyView = require('../utils/economy/view');
+const currency = require('../utils/economy/currency');
 const config = require('../config');
 const commandDocs = require('../dashboard/commandDocs');
 
@@ -712,6 +714,55 @@ test('wager games enforce bet bounds and per-game cooldowns', async () => {
     assert.equal((await manager.playGame(id, 'coinflip', { bet: '100', choice: 'heads' })).reason, 'cooldown');
 });
 
+test('interactive blackjack wagers debit and settle the global PRC wallet', async () => {
+    const { manager } = makeManager();
+    const prep = async (id) => {
+        await manager.getAccount(id);
+        await manager.repo.unlockAchievementWithReward(id, 'first_steps', { reward: 0, xp: 0 });
+    };
+    const winId = '202020202020202020';
+    await prep(winId);
+    const winStart = await manager.startWager(winId, 'blackjack', '100');
+    assert.equal(winStart.ok, true);
+    assert.equal(winStart.account.wallet, 150);
+    const win = await manager.settleWager(winId, 'blackjack', 100, 'win', 'settle-win');
+    assert.equal(win.ok, true);
+    assert.equal(win.net, 100);
+    assert.equal(win.account.wallet, 350);
+
+    const lossId = '222222222222222222';
+    await prep(lossId);
+    await manager.startWager(lossId, 'blackjack', '100');
+    const loss = await manager.settleWager(lossId, 'blackjack', 100, 'lose', 'settle-loss');
+    assert.equal(loss.ok, true);
+    assert.equal(loss.net, -100);
+    assert.equal(loss.account.wallet, 150);
+
+    const pushId = '232323232323232323';
+    await prep(pushId);
+    await manager.startWager(pushId, 'blackjack', '100');
+    const push = await manager.settleWager(pushId, 'blackjack', 100, 'push', 'settle-push');
+    assert.equal(push.ok, true);
+    assert.equal(push.account.wallet, 250);
+
+    const bjId = '242424242424242424';
+    await prep(bjId);
+    await manager.startWager(bjId, 'blackjack', '100');
+    const blackjack = await manager.settleWager(bjId, 'blackjack', 100, 'blackjack', 'settle-blackjack');
+    assert.equal(blackjack.ok, true);
+    assert.equal(blackjack.net, 150);
+    assert.equal(blackjack.account.wallet, 400);
+});
+
+test('interactive wagers reject invalid bets and enforce the cooldown', async () => {
+    const { manager } = makeManager();
+    const id = '252525252525252525';
+    assert.equal((await manager.startWager(id, 'blackjack', '1')).reason, 'below_min');
+    assert.equal((await manager.startWager(id, 'blackjack', '999999')).reason, 'too_much');
+    assert.equal((await manager.startWager(id, 'blackjack', '100')).ok, true);
+    assert.equal((await manager.startWager(id, 'blackjack', '100')).reason, 'cooldown');
+});
+
 test('a disabled game cannot be played', async () => {
     const { manager } = makeManager();
     const id = '181818181818181818';
@@ -967,6 +1018,40 @@ test('migration 0040 ships every economy table', () => {
         assert.match(sql, new RegExp(`CREATE TABLE IF NOT EXISTS ${table}`));
     }
     assert.doesNotMatch(sql, /guild_id/i);
+});
+
+test('Prime Credits use the verified cash application emoji, never a guessed id', () => {
+    const manager = {
+        resolve(name) {
+            return name === 'cash'
+                ? { id: '900000000000000004', name: 'cash', animated: true, raw: '<a:cash:900000000000000004>' }
+                : null;
+        },
+        emoji(name, fallback) {
+            const entry = this.resolve(name);
+            return entry ? entry.raw : fallback;
+        },
+    };
+    globalThis.__primebotEmojiManager = manager;
+    try {
+        assert.equal(currency.cashEmoji(), '<a:cash:900000000000000004>');
+        assert.equal(currency.formatCredits(2500), '2,500 <a:cash:900000000000000004> PRC');
+        assert.equal(economyView.credits(150), '150 <a:cash:900000000000000004> PRC');
+    } finally {
+        delete globalThis.__primebotEmojiManager;
+    }
+
+    // No emoji available: keep the textual identifier, never substitute another emoji.
+    assert.equal(currency.cashEmoji(), '');
+    assert.equal(currency.formatCredits(2500), '2,500 PRC');
+    assert.equal(economyView.credits(-75), '-75 PRC');
+});
+
+test('the economy catalog names the application emoji exactly cash', () => {
+    assert.equal(catalog.CURRENCY.emoji, 'cash');
+    const source = fs.readFileSync(path.join(ROOT, 'utils', 'economy', 'currency.js'), 'utf8');
+    assert.match(source, /emoji\(catalog\.CURRENCY\.emoji/);
+    assert.doesNotMatch(source, /<a?:cash:\d+/);
 });
 
 test('the currency is documented as entertainment-only', () => {

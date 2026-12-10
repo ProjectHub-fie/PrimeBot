@@ -7,6 +7,7 @@
  * hook is called from the same handler before command dispatch.
  */
 
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const config = require('../../config');
 const embeds = require('./embeds');
 const store = require('./store');
@@ -64,6 +65,8 @@ function resolveCanonical(name) {
 // ── Cooldowns ───────────────────────────────────────────────────────────────
 
 const cooldowns = new Map();
+const pendingAfk = new Map(); // prompt message id -> { userId, guildId, reason, expiresAt, createdAt }
+const AFK_PROMPT_TTL_MS = 15 * 60 * 1000;
 
 function cooldownFor(command) {
     if (Number.isFinite(options.cooldownMs)) return options.cooldownMs;
@@ -216,6 +219,29 @@ async function handleMessage(message, { prefix } = {}) {
 
 const handlers = {};
 
+function afkScopeRow(userId) {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`afk_scope:server:${userId}`)
+            .setLabel('Server only')
+            .setStyle(ButtonStyle.Primary),
+        new ButtonBuilder()
+            .setCustomId(`afk_scope:global:${userId}`)
+            .setLabel('Global')
+            .setStyle(ButtonStyle.Secondary),
+    );
+}
+
+function prunePendingAfk(now = Date.now()) {
+    for (const [key, entry] of pendingAfk) {
+        if (now - entry.createdAt > AFK_PROMPT_TTL_MS) pendingAfk.delete(key);
+    }
+    if (pendingAfk.size > 5000) {
+        const oldest = pendingAfk.keys().next().value;
+        if (oldest) pendingAfk.delete(oldest);
+    }
+}
+
 handlers.afk = async ({ message, args }) => {
     if (!message.guild) return fail(message, 'AFK works inside a server.');
 
@@ -235,14 +261,21 @@ handlers.afk = async ({ message, args }) => {
 
     const reason = sanitize(words.join(' '), 200) || 'AFK';
     const expiresAt = durationMs ? Date.now() + durationMs : null;
-    const entry = await store.setAfk({
-        guildId: message.guild.id,
-        userId: message.author.id,
-        reason,
-        expiresAt,
+    prunePendingAfk();
+    const sent = await send(message, {
+        embeds: [embeds.afkScopePromptEmbed({ reason, expiresAt })],
+        components: [afkScopeRow(message.author.id)],
     });
-
-    return send(message, { embeds: [embeds.afkSetEmbed({ reason: entry.reason, expiresAt: entry.expiresAt })] });
+    if (sent?.id) {
+        pendingAfk.set(sent.id, {
+            userId: message.author.id,
+            guildId: message.guild.id,
+            reason,
+            expiresAt,
+            createdAt: Date.now(),
+        });
+    }
+    return sent;
 };
 
 handlers.remind = async ({ message, args, prefix, client }) => {
@@ -555,9 +588,47 @@ async function handleCommand({ message, args = [], prefix = config.prefix, comma
     return true;
 }
 
+function isAfkCustomId(customId) {
+    return String(customId || '').startsWith('afk_scope:');
+}
+
+async function handleAfkInteraction(interaction) {
+    if (!interaction?.isButton?.() || !isAfkCustomId(interaction.customId)) return false;
+    const [, scope, userId] = String(interaction.customId).split(':');
+    if (!['server', 'global'].includes(scope) || !userId) return false;
+
+    if (interaction.user?.id !== userId) {
+        await interaction.reply({ content: 'This AFK prompt belongs to someone else.', ephemeral: true });
+        return true;
+    }
+
+    prunePendingAfk();
+    const pending = pendingAfk.get(interaction.message?.id);
+    if (!pending) {
+        await interaction.reply({ content: 'This AFK prompt expired. Run `$afk` again.', ephemeral: true });
+        return true;
+    }
+    pendingAfk.delete(interaction.message.id);
+
+    const entry = await store.setAfk({
+        guildId: pending.guildId,
+        userId,
+        reason: pending.reason,
+        expiresAt: pending.expiresAt,
+        scope,
+    });
+    await interaction.update({
+        embeds: [embeds.afkSetEmbed({ reason: entry.reason, expiresAt: entry.expiresAt, scope })],
+        components: [],
+    });
+    return true;
+}
+
 module.exports = {
     handleCommand,
     handleMessage,
+    isAfkCustomId,
+    handleAfkInteraction,
     initialize,
     shutdown,
     resolveCanonical,
@@ -579,5 +650,6 @@ module.exports = {
         },
         get timers() { return timers; },
         get activeClient() { return activeClient; },
+        get pendingAfk() { return pendingAfk; },
     },
 };

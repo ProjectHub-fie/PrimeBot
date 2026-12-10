@@ -140,6 +140,20 @@ function makeSentMessage() {
     return sent;
 }
 
+function makeAfkInteraction(user, customId, messageId, guildId = 'guild-1') {
+    const calls = { updates: [], replies: [] };
+    return {
+        user,
+        customId,
+        guildId,
+        message: { id: messageId },
+        isButton: () => true,
+        calls,
+        async update(payload) { calls.updates.push(payload); return payload; },
+        async reply(payload) { calls.replies.push(payload); return payload; },
+    };
+}
+
 function makeMessage({
     content = '', author = null, guild = null, channel = null, mentions = [], client = null, member = null,
 } = {}) {
@@ -397,14 +411,81 @@ test('docs page documents all new commands', () => {
 
 // ── AFK ─────────────────────────────────────────────────────────────────────
 
-test('afk sets a status with reason and optional duration', async () => {
-    stubStore({ setAfk: async ({ reason, expiresAt }) => ({ reason, expiresAt }) });
+test('afk asks for Server only or Global scope with reason and duration', async () => {
     const message = makeMessage({ guild: GUILD, client: makeClient() });
     await run('afk', message, ['lunch', '30m']);
     const text = embedText(lastEmbed(message));
-    assert.match(text, /AFK Enabled/);
+    assert.match(text, /AFK Scope/);
     assert.match(text, /lunch/);
     assert.match(text, /Until/);
+    const buttons = message.replies[0].payload.components[0].components;
+    assert.deepEqual(buttons.map(b => b.data.label), ['Server only', 'Global']);
+    assert.equal(buttons[0].data.custom_id, `afk_scope:server:${alice.id}`);
+    assert.equal(buttons[1].data.custom_id, `afk_scope:global:${alice.id}`);
+});
+
+test('afk Server only stores the status for that guild', async () => {
+    const message = makeMessage({ guild: GUILD, client: makeClient() });
+    await run('afk', message, ['lunch']);
+    const sentId = message.replies[0].sent.id;
+    const interaction = makeAfkInteraction(alice, `afk_scope:server:${alice.id}`, sentId);
+    assert.equal(await utility.handleAfkInteraction(interaction), true);
+    assert.equal(store.getAfk('guild-1', alice.id).reason, 'lunch');
+    assert.equal(store.getAfk('guild-2', alice.id), null);
+    assert.match(embedText(interaction.calls.updates[0].embeds[0]), /in this server/);
+    assert.deepEqual(interaction.calls.updates[0].components, []);
+});
+
+test('afk Global stores one status visible in every guild', async () => {
+    const message = makeMessage({ guild: GUILD, client: makeClient() });
+    await run('afk', message, ['travelling']);
+    const sentId = message.replies[0].sent.id;
+    const interaction = makeAfkInteraction(alice, `afk_scope:global:${alice.id}`, sentId);
+    assert.equal(await utility.handleAfkInteraction(interaction), true);
+    assert.equal(store.getAfk('guild-1', alice.id).reason, 'travelling');
+    assert.equal(store.getAfk('guild-2', alice.id).reason, 'travelling');
+    assert.equal(store.getAfk('guild-1', alice.id), store.getAfk('guild-2', alice.id));
+    assert.match(embedText(interaction.calls.updates[0].embeds[0]), /globally/);
+});
+
+test('afk scope buttons are private to the requester and expire', async () => {
+    const message = makeMessage({ guild: GUILD, client: makeClient() });
+    await run('afk', message, ['lunch']);
+    const sentId = message.replies[0].sent.id;
+    const wrongUser = makeAfkInteraction(bobUser, `afk_scope:global:${alice.id}`, sentId);
+    await utility.handleAfkInteraction(wrongUser);
+    assert.match(wrongUser.calls.replies[0].content, /belongs to someone else/);
+    assert.equal(store.getAfk('guild-1', alice.id), null);
+
+    const expired = makeAfkInteraction(alice, `afk_scope:global:${alice.id}`, 'missing-prompt');
+    await utility.handleAfkInteraction(expired);
+    assert.match(expired.calls.replies[0].content, /expired/);
+});
+
+test('a global afk status auto-returns from any guild', async () => {
+    store._state.afkCache.set(`${store.GLOBAL_GUILD_ID}:${alice.id}`, {
+        reason: 'travelling', createdAt: Date.now() - 60000, expiresAt: null,
+    });
+    const message = makeMessage({ guild: GUILD, client: makeClient() });
+    await utility.handleMessage(message, { prefix: '$' });
+    assert.match(embedText(lastEmbed(message)), /Welcome back/i);
+    assert.equal(store.getAfk('guild-1', alice.id), null);
+    assert.equal(store.getAfk('guild-2', alice.id), null);
+});
+
+test('a global afk status is mentioned in every guild', async () => {
+    store._state.afkCache.set(`${store.GLOBAL_GUILD_ID}:${bobUser.id}`, {
+        reason: 'travelling', createdAt: Date.now() - 5000, expiresAt: null,
+    });
+    const message = makeMessage({ guild: GUILD, client: makeClient(), mentions: [bob] });
+    await utility.handleMessage(message, { prefix: '$' });
+    assert.match(embedText(lastEmbed(message)), /travelling/);
+});
+
+test('the interaction router forwards AFK scope buttons to the utility handler', () => {
+    const src = fs.readFileSync(path.join(ROOT, 'events', 'interactionCreate.js'), 'utf8');
+    assert.match(src, /isAfkCustomId/);
+    assert.match(src, /handleAfkInteraction/);
 });
 
 test('afk without a guild is refused', async () => {

@@ -43,6 +43,8 @@ CREATE INDEX IF NOT EXISTS utility_reminders_user_idx
     ON utility_reminders (user_id, remind_at);
 `;
 
+const GLOBAL_GUILD_ID = '__global__';
+
 const afkCache = new Map(); // `${guildId}:${userId}` -> { reason, createdAt, expiresAt }
 const mentionNotices = new Map(); // `${guildId}:${channelId}:${userId}` -> lastNoticeAt
 
@@ -90,14 +92,18 @@ function toEntry(row) {
     };
 }
 
-function getAfk(guildId, userId) {
-    const entry = afkCache.get(afkKey(guildId, userId));
+function readAfk(key) {
+    const entry = afkCache.get(key);
     if (!entry) return null;
     if (entry.expiresAt && entry.expiresAt <= Date.now()) {
-        afkCache.delete(afkKey(guildId, userId));
+        afkCache.delete(key);
         return null;
     }
     return entry;
+}
+
+function getAfk(guildId, userId) {
+    return readAfk(afkKey(guildId, userId)) || readAfk(afkKey(GLOBAL_GUILD_ID, userId));
 }
 
 async function loadAfk() {
@@ -122,18 +128,28 @@ async function loadAfk() {
     return afkCache.size;
 }
 
-async function setAfk({ guildId, userId, reason, expiresAt = null }) {
+async function setAfk({ guildId, userId, reason, expiresAt = null, scope = 'server' }) {
+    const targetGuildId = scope === 'global' ? GLOBAL_GUILD_ID : guildId;
     const entry = {
         reason: String(reason || 'AFK').slice(0, 200),
         createdAt: Date.now(),
         expiresAt: expiresAt ? new Date(expiresAt).getTime() : null,
     };
-    afkCache.set(afkKey(guildId, userId), entry);
+
+    if (scope === 'global') {
+        for (const key of [...afkCache.keys()]) {
+            if (key.endsWith(`:${userId}`)) afkCache.delete(key);
+        }
+    }
+    afkCache.set(afkKey(targetGuildId, userId), entry);
     if (afkCache.size > LIMITS.afkEntries) {
         const oldest = afkCache.keys().next().value;
         if (oldest) afkCache.delete(oldest);
     }
 
+    if (scope === 'global') {
+        await run(`DELETE FROM utility_afk WHERE user_id = $1 AND guild_id <> $2`, [userId, GLOBAL_GUILD_ID]);
+    }
     await run(
         `INSERT INTO utility_afk (guild_id, user_id, reason, created_at, expires_at)
          VALUES ($1, $2, $3, NOW(), $4)
@@ -141,17 +157,20 @@ async function setAfk({ guildId, userId, reason, expiresAt = null }) {
          DO UPDATE SET reason = EXCLUDED.reason,
                        created_at = NOW(),
                        expires_at = EXCLUDED.expires_at`,
-        [guildId, userId, entry.reason, entry.expiresAt ? new Date(entry.expiresAt) : null],
+        [targetGuildId, userId, entry.reason, entry.expiresAt ? new Date(entry.expiresAt) : null],
     );
     return entry;
 }
 
 function clearAfk(guildId, userId) {
-    const key = afkKey(guildId, userId);
-    const entry = afkCache.get(key) || null;
-    afkCache.delete(key);
+    const localKey = afkKey(guildId, userId);
+    const globalKey = afkKey(GLOBAL_GUILD_ID, userId);
+    const local = afkCache.has(localKey);
+    const entry = afkCache.get(localKey) || afkCache.get(globalKey) || null;
+    const keyToClear = local ? localKey : globalKey;
+    afkCache.delete(keyToClear);
     // Fire-and-forget: the in-memory state is authoritative for this process.
-    run(`DELETE FROM utility_afk WHERE guild_id = $1 AND user_id = $2`, [guildId, userId])
+    run(`DELETE FROM utility_afk WHERE guild_id = $1 AND user_id = $2`, [local ? guildId : GLOBAL_GUILD_ID, userId])
         .catch(() => {});
     return entry;
 }
@@ -284,6 +303,7 @@ function reset() {
 }
 
 module.exports = {
+    GLOBAL_GUILD_ID,
     // AFK
     loadAfk,
     getAfk,
@@ -302,5 +322,5 @@ module.exports = {
     // Test/diagnostics
     reset,
     setPool,
-    _state: { afkCache, mentionNotices },
+    _state: { afkCache, mentionNotices, GLOBAL_GUILD_ID },
 };

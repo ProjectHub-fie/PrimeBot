@@ -40,7 +40,7 @@ const GIVEAWAY = {
 
 const GAMES = {
     // ── Classic ────────────────────────────────────────────────────────────
-    rps: { group: 'classic', usage: '', desc: 'Rock Paper Scissors against the bot' },
+    rps: { group: 'classic', usage: '[bet]', desc: 'Rock Paper Scissors against the bot using your global PRC wallet' },
     connect4: { group: 'classic', usage: '@user', desc: 'Connect Four — drop discs, four in a row wins' },
     hangman: { group: 'classic', usage: '', desc: 'Guess the hidden word before the drawing completes' },
     wordle: { group: 'classic', usage: '', desc: 'Six tries to guess the five-letter word' },
@@ -51,7 +51,7 @@ const GAMES = {
     mastermind: { group: 'classic', usage: '', desc: 'Break the four-colour code in ten guesses' },
 
     // ── Quick ──────────────────────────────────────────────────────────────
-    coinflip: { group: 'quick', usage: '[heads|tails]', desc: 'Flip a coin' },
+    coinflip: { group: 'quick', usage: '[bet] [heads|tails]', desc: 'Flip a coin using your global PRC wallet' },
     dice: { group: 'quick', usage: '[NdM]', desc: 'Roll dice (default 1d6)' },
     guess: { group: 'quick', usage: '', desc: 'Guess the number between 1 and 100' },
     trivia: { group: 'quick', usage: '', desc: 'Answer a trivia question' },
@@ -66,7 +66,7 @@ const GAMES = {
     chess: { group: 'board', usage: '@user', desc: 'Chess — legal moves, check and checkmate (type `e2 e4`)' },
     checkers: { group: 'board', usage: '@user', desc: 'Checkers with mandatory captures (type `c3 d4`)' },
     battleship: { group: 'board', usage: '', desc: 'Find and sink the hidden fleet' },
-    blackjack: { group: 'board', usage: '', desc: 'Blackjack against the dealer — fictional chips only' },
+    blackjack: { group: 'board', usage: '[bet]', desc: 'Blackjack against the dealer using your global PRC wallet' },
     solitaire: { group: 'board', usage: '', desc: 'Klondike solitaire (`d` draw, `m t1 t2` move)' },
     gomoku: { group: 'board', usage: '@user', desc: 'Five in a row on a 9×9 board (type `E5`)' },
     reversi: { group: 'board', usage: '@user', desc: 'Reversi / Othello — flip the most discs (type `d3`)' },

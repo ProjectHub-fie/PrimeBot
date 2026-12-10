@@ -3,6 +3,7 @@
 const fw = require('../framework');
 const render = require('../render');
 const pvp = require('../pvp');
+const economyView = require('../../economy/view');
 const { pick, int, shuffle } = require('../rng');
 const { COLORS } = require('../constants');
 
@@ -274,7 +275,7 @@ function bsRender(session) {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// Blackjack — fictional chips only
+// Blackjack — PRC wager against the dealer
 // ════════════════════════════════════════════════════════════════════════════
 
 const BJ_VALUES = { A: 11, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, 10: 10, J: 10, Q: 10, K: 10 };
@@ -304,23 +305,33 @@ function bjCard(card) {
     return `${card.rank}${card.suit}`;
 }
 
+function bjReason(result = {}) {
+    if (result.reason === 'insufficient' || result.reason === 'too_much') return 'You do not have enough PRC for that bet.';
+    if (result.reason === 'below_min') return `The minimum bet is **${economyView.credits(result.min || 10)}**.`;
+    if (result.reason === 'cooldown') return `Wait **${Math.ceil((result.remainingMs || 0) / 1000)}s** before playing again.`;
+    if (result.reason === 'game_disabled') return 'Blackjack is disabled in the economy settings.';
+    if (result.reason === 'games_disabled' || result.reason === 'disabled') return 'Economy games are currently disabled.';
+    return 'The economy is unavailable right now.';
+}
+
 function bjRender(session) {
     const s = session.state;
     const dealer = s.reveal ? s.dealer.map(bjCard).join(' ') : `${bjCard(s.dealer[0])} 🂠`;
     const player = s.player.map(bjCard).join(' ');
+    const money = `Wallet: **${economyView.credits(s.wallet)}** · Bet: **${economyView.credits(s.bet)}**`;
     const status = s.result
-        ? `${s.result}\n\nChips: **${s.chips}**`
-        : `**Your hand:** ${player} (${bjValue(s.player)})\n**Dealer:** ${dealer}${s.reveal ? ` (${bjValue(s.dealer)})` : ''}\n\nHit or stand?`;
+        ? `${s.result}\n\n${money}`
+        : `**Your hand:** ${player} (${bjValue(s.player)})\n**Dealer:** ${dealer}${s.reveal ? ` (${bjValue(s.dealer)})` : ''}\n\n${money}\nHit or stand?`;
     const components = s.result
         ? [render.row([render.btn('Play again', ButtonStyle.Primary, `game:blackjack:new:${session.id}`)])]
         : [render.row([
             render.btn('Hit', ButtonStyle.Success, `game:blackjack:hit:${session.id}`),
             render.btn('Stand', ButtonStyle.Secondary, `game:blackjack:stand:${session.id}`),
         ])];
-    return { embeds: [render.embed('Blackjack', `${status}\n-# Fictional chips only — no real currency.`)], components };
+    return { embeds: [render.embed('Blackjack', `${status}\n-# Prime Credits only — no real currency.`)], components };
 }
 
-function bjDeal(session) {
+async function bjDeal(session) {
     const s = session.state;
     if (s.deck.length < 10) s.deck = bjDeck();
     s.player = [s.deck.pop(), s.deck.pop()];
@@ -329,23 +340,35 @@ function bjDeal(session) {
     s.result = null;
     const p = bjValue(s.player);
     const d = bjValue(s.dealer);
-    if (p === 21 && d === 21) bjSettle(session, 'push', 'Both have blackjack — push.');
-    else if (p === 21) bjSettle(session, 'blackjack', '♠️ Blackjack! You win 3:2.');
-    else if (d === 21) bjSettle(session, 'lose', 'Dealer has blackjack.');
+    if (p === 21 && d === 21) await bjSettle(session, 'push', 'Both have blackjack — push.');
+    else if (p === 21) await bjSettle(session, 'blackjack', '♠️ Blackjack! You win 3:2.');
+    else if (d === 21) await bjSettle(session, 'lose', 'Dealer has blackjack.');
     return bjRender(session);
 }
 
-function bjSettle(session, outcome, text) {
+async function bjSettle(session, outcome, text) {
     const s = session.state;
+    if (s.settled) return;
+    s.settled = true;
     s.reveal = true;
-    if (outcome === 'win') s.chips += s.bet;
-    else if (outcome === 'blackjack') s.chips += Math.floor(s.bet * 1.5);
-    else if (outcome === 'lose') s.chips -= s.bet;
-    s.result = text;
-    if (s.chips <= 0) {
-        s.chips = 100;
-        s.result += '\nYou ran out of chips — the house gave you 100 more (fictional).';
+    let suffix = '';
+    const manager = session.meta?.economyManager;
+    if (manager) {
+        const result = await manager.settleWager(
+            session.meta.userId,
+            'blackjack',
+            s.bet,
+            outcome,
+            `game:blackjack:settle:${session.id}:${s.round}`,
+        ).catch(() => ({ ok: false, reason: 'error' }));
+        if (result.ok) {
+            s.wallet = result.account.wallet;
+            suffix = result.net > 0 ? `\n**+${economyView.credits(result.net)}**` : result.net < 0 ? `\n**${economyView.credits(result.net)}**` : '\nNo PRC change';
+        } else {
+            suffix = '\n⚠️ The PRC settlement could not be completed.';
+        }
     }
+    s.result = `${text}${suffix}`;
     fw.finish(session);
 }
 
@@ -717,47 +740,74 @@ const battleship = {
 
 const blackjack = {
     async run(ctx) {
+        const manager = ctx.client?.economyManager;
+        if (!manager) {
+            await ctx.reply({ embeds: [render.errorEmbed('The economy is unavailable right now.')] });
+            return;
+        }
+        const start = await manager.startWager(ctx.message.author.id, 'blackjack', ctx.args[0] || '10');
+        if (!start.ok) {
+            await ctx.reply({ embeds: [render.errorEmbed(bjReason(start))] });
+            return;
+        }
         const session = fw.createSession({
             game: 'blackjack',
             message: ctx.message,
             players: [ctx.message.author.id],
-            state: { deck: bjDeck(), chips: 100, bet: 10, player: [], dealer: [], reveal: false, result: null },
+            meta: { economyManager: manager, userId: ctx.message.author.id },
+            state: {
+                deck: bjDeck(), bet: start.bet, wallet: start.account.wallet, round: 1,
+                player: [], dealer: [], reveal: false, result: null, settled: false,
+            },
         });
         session.view = bjRender;
-        bjDeal(session);
+        await bjDeal(session);
         const sent = await ctx.reply(session.view(session));
         fw.bindMessage(session, sent);
         return session;
     },
     async onAction({ interaction, session, action }) {
+        const s = session.state;
         if (action === 'new') {
             if (!(await fw.guardPlayer(interaction, session))) return;
-            session.state.result = null;
+            const manager = session.meta?.economyManager;
+            const start = await manager.startWager(session.meta.userId, 'blackjack', String(s.bet));
+            if (!start.ok) {
+                s.result = `⚠️ ${bjReason(start)}`;
+                s.settled = true;
+                fw.finish(session);
+                await interaction.update(session.view(session));
+                return;
+            }
+            s.bet = start.bet;
+            s.wallet = start.account.wallet;
+            s.round += 1;
+            s.settled = false;
+            s.result = null;
             session.status = 'active';
-            bjDeal(session);
+            await bjDeal(session);
             await interaction.update(session.view(session));
             return;
         }
         if (!['hit', 'stand'].includes(action) || session.status !== 'active') return;
         if (!(await fw.guardPlayer(interaction, session))) return;
-        const s = session.state;
         if (action === 'hit') {
             s.player.push(s.deck.pop());
             const total = bjValue(s.player);
-            if (total > 21) bjSettle(session, 'lose', '💥 Bust — you went over 21.');
+            if (total > 21) await bjSettle(session, 'lose', '💥 Bust — you went over 21.');
             else if (total === 21) {
                 while (bjValue(s.dealer) < 17) s.dealer.push(s.deck.pop());
                 const d = bjValue(s.dealer);
-                bjSettle(session, d > 21 || d < 21 ? 'win' : 'push', d > 21 ? '🎉 Dealer busts — you win!' : d < 21 ? '🎉 21 beats the dealer!' : '🤝 Push.');
+                await bjSettle(session, d > 21 || d < 21 ? 'win' : 'push', d > 21 ? '🎉 Dealer busts — you win!' : d < 21 ? '🎉 21 beats the dealer!' : '🤝 Push.');
             }
         } else {
             while (bjValue(s.dealer) < 17) s.dealer.push(s.deck.pop());
             const p = bjValue(s.player);
             const d = bjValue(s.dealer);
-            if (d > 21) bjSettle(session, 'win', '🎉 Dealer busts — you win!');
-            else if (d > p) bjSettle(session, 'lose', `Dealer wins with ${d}.`);
-            else if (d < p) bjSettle(session, 'win', `🎉 You win with ${p}!`);
-            else bjSettle(session, 'push', '🤝 Push.');
+            if (d > 21) await bjSettle(session, 'win', '🎉 Dealer busts — you win!');
+            else if (d > p) await bjSettle(session, 'lose', `Dealer wins with ${d}.`);
+            else if (d < p) await bjSettle(session, 'win', `🎉 You win with ${p}!`);
+            else await bjSettle(session, 'push', '🤝 Push.');
         }
         await interaction.update(session.view(session));
     },
