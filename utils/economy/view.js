@@ -266,7 +266,7 @@ function gamesPage(config) {
         .setDescription(
             `${lines.join('\n')}\n\n`
             + `**Daily loss limit:** ${credits(config.games.dailyLossLimit)}\n`
-            + 'PRC games are for fun only. The free `coinflip` and `rps` games still exist without PRC wagers; `$blackjack` uses your PRC wallet.',
+            + 'PRC games are for fun only. `$coinflip`, `$rps` and `$blackjack` all use your PRC wallet.',
         )
         .setFooter({ text: 'Play responsibly — this is a virtual currency with no real value.' });
 }

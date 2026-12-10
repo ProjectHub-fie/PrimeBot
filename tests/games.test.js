@@ -62,7 +62,22 @@ function makeMessage(author, { mentions = [], channel = null } = {}) {
         channelId: 'chan-1',
         channel: chan,
         author,
-        client: { users: { fetch: async id => makeUser(id) } },
+        client: {
+            users: { fetch: async id => makeUser(id) },
+            economyManager: {
+                playGame: async (userId, game, args = {}) => ({
+                    ok: true, game, outcome: 'win', bet: Number(args.bet) || 10, net: 10, payout: 20,
+                    details: { choice: args.choice || 'heads', flip: 'heads', bot: 'rock' },
+                    account: { wallet: 260, bank: 0 }, unlocked: [],
+                }),
+                startWager: async (userId, game, betInput) => ({ ok: true, bet: Number(betInput) || 10, account: { wallet: 240 } }),
+                settleWager: async (userId, game, bet, outcome) => ({
+                    ok: true, game, outcome, bet,
+                    net: outcome === 'win' ? bet : outcome === 'push' ? 0 : -bet,
+                    account: { wallet: outcome === 'win' ? 260 : outcome === 'push' ? 250 : 230 },
+                }),
+            },
+        },
         mentions: { users: collection(mentions), members: collection([]) },
         reply: async payload => { sent.payloads = [...(sent.payloads || []), payload]; sent.last = payload; return sent; },
         _sent: sent,
@@ -420,18 +435,23 @@ test('cooldowns block rapid re-use', async () => {
 
 // ── Game logic ────────────────────────────────────────────────────────────
 
-test('rps: a pick updates the message and keeps the buttons', async () => {
+test('rps: a pick settles the PRC wager and clears the buttons', async () => {
     const msg = makeMessage(A);
     await runGame('rps', msg, []);
-    const interaction = makeInteraction(A, 'game:rps:pick:0:rock');
+    const session = lastSession('rps');
+    const interaction = makeInteraction(A, `game:rps:pick:${session.id}:rock`);
     await games.handleInteraction(interaction);
     assert.equal(interaction.calls.updates.length, 1);
     assert.match(embedText(interaction.calls.updates[0]), /rock/i);
-    assert.equal(interaction.calls.updates[0].components[0].components.length, 3);
+    assert.match(embedText(interaction.calls.updates[0]), /PRC/);
+    assert.equal(interaction.calls.updates[0].components.length, 0);
 });
 
 test('rps: an invalid choice is refused', async () => {
-    const interaction = makeInteraction(A, 'game:rps:pick:0:banana');
+    const msg = makeMessage(A);
+    await runGame('rps', msg, []);
+    const session = lastSession('rps');
+    const interaction = makeInteraction(A, `game:rps:pick:${session.id}:banana`);
     await games.handleInteraction(interaction);
     assert.equal(interaction.calls.updates.length, 0);
     assert.match(JSON.stringify(interaction.calls.replies), /rock, paper or scissors/i);
@@ -576,6 +596,17 @@ test('bingo: a completed row is a line', () => {
     assert.equal(bingoLines(card, new Set()), 0, 'the free centre alone is not a line');
     const column = new Set([card[0][0], card[0][1], card[0][2], card[0][3], card[0][4]]);
     assert.equal(bingoLines(card, column), 1, 'a full column is one line');
+});
+
+test('coinflip and rps wager the global PRC wallet', () => {
+    const quick = fs.readFileSync(path.join(__dirname, '..', 'utils', 'games', 'games', 'quick.js'), 'utf8');
+    const classic = fs.readFileSync(path.join(__dirname, '..', 'utils', 'games', 'games', 'classic.js'), 'utf8');
+    assert.match(quick, /playGame\([^)]*'coinflip'/);
+    assert.match(classic, /startWager\([^)]*'rps'/);
+    assert.match(classic, /settleWager\(/);
+    const constants = require('../utils/games/constants');
+    assert.match(constants.ALL.coinflip.desc, /PRC/);
+    assert.match(constants.ALL.rps.desc, /PRC/);
 });
 
 test('blackjack wagers the global PRC wallet instead of fictional chips', () => {

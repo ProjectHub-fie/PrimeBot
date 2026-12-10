@@ -2737,10 +2737,14 @@ already existed keep their implementation and their original help category.
   `events/messageCreate.js` → `handleCommand`; nothing is registered as a slash
   command (`commands/` and `deploy-commands.js` untouched).
 - **AFK** (`utils/utility/store.js`): in-memory cache + `utility_afk` table, so
-  the message hot path performs **zero** queries. `handleMessage` (called before
-  command dispatch) clears the status on the next message and notifies people
-  who mention an AFK member (60s per-channel-per-user cooldown, max 3 per
-  message). Optional duration (`$afk lunch 30m`).
+  the message hot path performs **zero** queries. `$afk` replies with **Server
+  only** / **Global** buttons (`afk_scope:<scope>:<userId>`), routed through
+  `utils/utility` `handleAfkInteraction`. Server scope stores `guild_id:user_id`;
+  global scope stores the `__global__` sentinel and is visible in every guild.
+  `handleMessage` (called before command dispatch) clears the matching status on
+  the next message and notifies people who mention an AFK member (60s
+  per-channel-per-user cooldown, max 3 per message). Optional duration
+  (`$afk lunch 30m`).
 - **Reminders:** persisted in `utility_reminders`, scheduled with **per-reminder
   timers** (no polling loop, so Neon can suspend). Delivery claims the row
   atomically (`UPDATE … WHERE delivered_at IS NULL`) before sending, so two
@@ -2812,8 +2816,8 @@ unassigned), so `$help`, `/help` and the Sash drill-down all agree.
 - **Four in a Row** is `registry.fourinarow = classic.connect4` — one engine,
   two names (explicitly allowed by the brief).
 - **No moderation:** the games never call ban/kick/timeout/permission edits
-  (asserted by a static test). Blackjack wagers the global **PRC** wallet;
-  Auction still uses in-game fictional points only.
+  (asserted by a static test). Blackjack, Coinflip and RPS all wager the global
+  **PRC** wallet; Auction still uses in-game fictional points only.
 - **Known simplifications (documented in-game):** chess has no castling/en
   passant (promotions auto-queen); checkers enforces mandatory captures but not
   multi-jumps; minesweeper is 5×5/4 mines (25 buttons); sudoku validates against
@@ -2886,11 +2890,11 @@ investment. The economy is implemented as modules under `utils/economy/` +
   invoking user id as their last customId segment (`econ:<action>:…:<userId>`);
   `handleInteraction` refuses a click from anyone else. Pagination covers
   inventory, shop, transactions and the leaderboard.
-- **Do not duplicate existing games.** The free `$coinflip` and `$rps` games
-  remain no-wager; `$blackjack` now debits/settles the global PRC wallet through
-  `EconomyManager.startWager`/`settleWager`. `economy game …`, `$scratchcard`
-  and `$treasure` are separate PRC entry points. `$leaderboard` belongs to
-  leveling — the economy leaderboard is `economy leaderboard`.
+- **Do not duplicate existing games.** `$coinflip` uses
+  `EconomyManager.playGame`, while `$rps` and `$blackjack` debit/settle the
+  global PRC wallet through `startWager`/`settleWager`. `economy game …`,
+  `$scratchcard` and `$treasure` are separate PRC entry points. `$leaderboard`
+  belongs to leveling — the economy leaderboard is `economy leaderboard`.
 - Help: the **Economy** category in `utils/prefixHelp.js` (after Utility, so the
   existing category-order assertions hold) and the Economy category + per-command
   metadata in `dashboard/commandDocs.js`. `buildCommandDocs()` expands the shared

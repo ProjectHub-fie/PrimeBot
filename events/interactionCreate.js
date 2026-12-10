@@ -335,6 +335,11 @@ module.exports = {
                 // by the collector attached to the proposal message. A live
                 // proposal must be left untouched so the collector can answer;
                 // only a stale/expired button is replied to here.
+                if (require('../utils/utility').isAfkCustomId(customId)) {
+                    await require('../utils/utility').handleAfkInteraction(interaction);
+                    return;
+                }
+
                 if (require('../utils/socialFun').isSocialCustomId(customId)) {
                     return require('../utils/socialFun').handleStaleInteraction(interaction);
                 }

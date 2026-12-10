@@ -265,10 +265,10 @@ const QUEST_TEMPLATES = Object.freeze([
 ]);
 
 // ───────────────────────────────────────────────────────────────────────────
-// Economy games (PRC only). The interactive `$blackjack` game now wagers the
-// same global PRC wallet; the free `$coinflip` / `$rps` games remain no-wager.
-// `$economy game …`, `$scratchcard` and `$treasure` are separate entry points,
-// so no command or alias is duplicated.
+// Economy games (PRC only). The interactive `$blackjack`, `$coinflip` and
+// `$rps` games all wager the same global PRC wallet. `$economy game …`,
+// `$scratchcard` and `$treasure` are separate entry points, so no command or
+// alias is duplicated.
 // ───────────────────────────────────────────────────────────────────────────
 const GAME_LABELS = Object.freeze({
     coinflip: 'Coinflip (wager)',

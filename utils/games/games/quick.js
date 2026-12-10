@@ -2,6 +2,7 @@
 
 const fw = require('../framework');
 const render = require('../render');
+const economyView = require('../../economy/view');
 const { pick, int, shuffle } = require('../rng');
 const { COLORS, LIMITS } = require('../constants');
 
@@ -131,17 +132,17 @@ function oddRender(session) {
 
 const coinflip = {
     async run(ctx) {
-        const guess = String(ctx.args[0] || '').toLowerCase();
-        const side = pick(['heads', 'tails']);
-        const emoji = side === 'heads' ? '🪙' : '🪙';
-        let text = `${emoji} The coin landed on **${side}**.`;
-        let color = COLORS.primary;
-        if (guess === 'heads' || guess === 'tails') {
-            const won = guess === side;
-            text += won ? '\n\n✅ You called it!' : `\n\n❌ You called **${guess}**.`;
-            color = won ? COLORS.success : COLORS.danger;
+        const manager = ctx.client?.economyManager;
+        if (!manager) {
+            return ctx.reply({ embeds: [render.errorEmbed('The economy is unavailable right now.')] });
         }
-        return ctx.reply({ embeds: [render.embed('Coin Flip', text, color)] });
+        const args = ctx.args || [];
+        const first = String(args[0] || '').toLowerCase();
+        const choice = ['heads', 'tails'].includes(first) ? first : String(args[1] || 'heads').toLowerCase();
+        const bet = ['heads', 'tails'].includes(first) ? String(args[1] || '10') : String(args[0] || '10');
+        const result = await manager.playGame(ctx.message.author.id, 'coinflip', { bet, choice });
+        if (!result.ok) return ctx.reply({ embeds: [economyView.errorEmbed(result.reason, result)] });
+        return ctx.reply({ embeds: [economyView.gameEmbed(result)] });
     },
 };
 
