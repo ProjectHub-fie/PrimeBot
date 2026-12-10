@@ -82,9 +82,13 @@ function reasonText(reason, extra = {}) {
         case 'insufficient_item': return 'You do not own enough of that item.';
         case 'not_usable': return 'That item is passive — it works while owned and cannot be used.';
         case 'no_pet': return 'You do not have an active pet. Use `adoptpet` first.';
-        case 'max_level': return 'Your pet is already at maximum level.';
+        case 'max_level': return 'That is already at maximum level.';
         case 'already_owned': return 'You already own that pet.';
-        case 'not_claimable': return 'That quest is not ready to claim.';
+        case 'not_claimable': return 'That is not ready to claim yet.';
+        case 'unknown_achievement': return 'That achievement does not exist.';
+        case 'limit_reached': return 'You reached the maximum number for that collection.';
+        case 'expired': return 'That offer has expired.';
+        case 'loan_active': return 'You already have an active simulated loan. Repay it first.';
         case 'missing_materials': return `Missing materials: ${(extra.missing || []).map((m) => `${m.itemId} ${m.owned}/${m.needed}`).join(', ')}`;
         case 'duplicate': return 'That action was already processed.';
         case 'no_account': return 'That account does not exist yet.';
@@ -150,7 +154,7 @@ function paginationRow(kind, page, pages, userId) {
 function hubEmbed(overview, config) {
     const { account, pet, quests } = overview;
     const completed = quests.filter((quest) => quest.completed && !quest.claimed).length;
-    const embed = baseEmbed('Prime Credits — Global Economy')
+    const embed = baseEmbed('PrimeX — Your World')
         .setDescription(
             `${balanceLines(account)}\n\n`
             + `**Level ${account.level}** ${progressBar(account.xpIntoLevel, account.xpForNext || 1)}\n`

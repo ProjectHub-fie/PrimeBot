@@ -318,6 +318,13 @@ module.exports = {
                 if (await require('../utils/games').handleInteraction(interaction)) return;
             }
 
+            // PrimeX — premium interactive economy dashboard. It delegates to
+            // the same EconomyManager handlers as the prefix commands.
+            if ((interaction.isButton() || interaction.isStringSelectMenu()) && interaction.customId.startsWith('primex:')) {
+                const handled = await require('../utils/economy/primex').handlePrimexInteraction(interaction, client);
+                if (handled) return;
+            }
+
             // Global Prime Credits economy — hub navigation, pagination, shop
             // category select, quest claim buttons and one-tap games. The
             // handler verifies the component owner before doing anything.

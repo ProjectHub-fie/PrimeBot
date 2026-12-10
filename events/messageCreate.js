@@ -5887,6 +5887,20 @@ module.exports = {
                 case "sudoku":
                 case "mastermind":
                 case "coinflip":
+                case "auction":
+                {
+                    const auctionSub = String(args[0] || "").toLowerCase();
+                    if (["create", "bid", "info", "list", "cancel", "history"].includes(auctionSub)) {
+                        if (!client.economyManager) {
+                            return message.reply({ content: "The economy is starting up — try again in a moment." }).catch(() => {});
+                        }
+                        const { handlePrefix } = require("../utils/economy/commands");
+                        return await handlePrefix({ manager: client.economyManager, message, commandName: "auction", args, prefix });
+                    }
+                    await require("../utils/games").handleCommand({ message, args, prefix, client, commandName });
+                    break;
+                }
+
                 case "dice":
                 case "guess":
                 case "trivia":
@@ -5911,7 +5925,6 @@ module.exports = {
                 case "mathrace":
                 case "typingrace":
                 case "bingo":
-                case "auction":
                 case "survival":
                 case "tournament":
                 case "story":
@@ -5947,6 +5960,59 @@ module.exports = {
                 case "transactions":
                 case "tx":
                 case "history":
+                case "primex":
+                case "shift":
+                case "interview":
+                case "promote":
+                case "resign":
+                case "salary":
+                case "bonus":
+                case "gig":
+                case "freelance":
+                case "career":
+                case "jobs":
+                case "business":
+                case "restaurant":
+                case "factory":
+                case "franchise":
+                case "house":
+                case "rent":
+                case "property":
+                case "car":
+                case "garage":
+                case "travel":
+                case "explore":
+                case "dungeon":
+                case "treasurehunt":
+                case "dig":
+                case "chop":
+                case "cook":
+                case "museum":
+                case "trade":
+                case "offer":
+                case "market":
+                case "achievement":
+                case "achievementpoints":
+                case "titles":
+                case "title":
+                case "showcase":
+                case "achievementleaderboard":
+                case "streak":
+                case "milestones":
+                case "prestige":
+                case "weeklyquest":
+                case "rewards":
+                case "season":
+                case "pass":
+                case "networth":
+                case "loan":
+                case "repay":
+                case "credit":
+                case "invest":
+                case "portfolio":
+                case "interest":
+                case "vault":
+                case "tax":
                 case "economy":
                 case "job":
                 case "work":

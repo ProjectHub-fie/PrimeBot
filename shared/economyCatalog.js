@@ -247,6 +247,47 @@ const ACHIEVEMENTS = Object.freeze({
     quest_master: { id: 'quest_master', name: 'Quest Master', metric: 'quests_completed', target: 10, reward: 900, xp: 120, description: 'Complete 10 quests.' },
     rich: { id: 'rich', name: 'Well Off', metric: 'net_worth', target: 100000, reward: 1500, xp: 200, description: 'Reach a total balance of 100,000 PRC.' },
     veteran: { id: 'veteran', name: 'Economy Veteran', metric: 'level', target: 10, reward: 1200, xp: 0, description: 'Reach economy level 10.' },
+
+    // ── Advanced life-simulation achievements ──────────────────────────────
+    first_shift: { id: 'first_shift', name: 'First Shift', metric: 'shift_count', target: 1, reward: 150, xp: 20, category: 'career', rarity: 'common', description: 'Complete your first career shift.' },
+    hard_worker_100: { id: 'hard_worker_100', name: 'Hard Worker', metric: 'shift_count', target: 100, reward: 1500, xp: 120, category: 'career', rarity: 'rare', description: 'Complete 100 career shifts.' },
+    workaholic_1000: { id: 'workaholic_1000', name: 'Workaholic', metric: 'shift_count', target: 1000, reward: 10000, xp: 500, category: 'career', rarity: 'legendary', description: 'Complete 1,000 career shifts.' },
+    promotion_day: { id: 'promotion_day', name: 'Promotion Day', metric: 'promotion_count', target: 1, reward: 500, xp: 60, category: 'career', rarity: 'uncommon', description: 'Receive your first career promotion.' },
+    millionaire_employee: { id: 'millionaire_employee', name: 'Millionaire Employee', metric: 'work_earnings', target: 1000000, reward: 5000, xp: 250, category: 'career', rarity: 'epic', description: 'Earn 1,000,000 PRC through work and shifts.' },
+
+    first_claim: { id: 'first_claim', name: 'First Claim', metric: 'daily_claims', target: 1, reward: 100, xp: 15, category: 'daily', rarity: 'common', description: 'Claim your first daily reward.' },
+    dedicated_7: { id: 'dedicated_7', name: 'Dedicated', metric: 'daily_streak', target: 7, reward: 500, xp: 60, category: 'daily', rarity: 'uncommon', description: 'Reach a 7-day daily streak.' },
+    unstoppable_30: { id: 'unstoppable_30', name: 'Unstoppable', metric: 'daily_streak', target: 30, reward: 2000, xp: 180, category: 'daily', rarity: 'rare', description: 'Reach a 30-day daily streak.' },
+    legendary_streak: { id: 'legendary_streak', name: 'Legendary Streak', metric: 'daily_streak', target: 100, reward: 7500, xp: 400, category: 'daily', rarity: 'legendary', description: 'Reach a 100-day daily streak.' },
+    eternal: { id: 'eternal', name: 'Eternal', metric: 'daily_streak', target: 365, reward: 25000, xp: 1000, category: 'daily', rarity: 'mythic', description: 'Reach a 365-day daily streak.' },
+
+    big_spender: { id: 'big_spender', name: 'Big Spender', metric: 'spent', target: 100000, reward: 2500, xp: 150, category: 'wealth', rarity: 'rare', description: 'Spend 100,000 PRC.' },
+    millionaire: { id: 'millionaire', name: 'Millionaire', metric: 'net_worth', target: 1000000, reward: 10000, xp: 500, category: 'wealth', rarity: 'epic', description: 'Reach 1,000,000 PRC net worth.' },
+    billionaire: { id: 'billionaire', name: 'Billionaire', metric: 'net_worth', target: 1000000000, reward: 100000, xp: 2000, category: 'wealth', rarity: 'mythic', description: 'Reach 1,000,000,000 PRC net worth.' },
+
+    entrepreneur: { id: 'entrepreneur', name: 'Entrepreneur', metric: 'businesses_owned', target: 1, reward: 600, xp: 70, category: 'business', rarity: 'uncommon', description: 'Open your first business.' },
+    business_tycoon: { id: 'business_tycoon', name: 'Business Tycoon', metric: 'businesses_owned', target: 5, reward: 5000, xp: 300, category: 'business', rarity: 'epic', description: 'Own five businesses.' },
+    ceo: { id: 'ceo', name: 'CEO', metric: 'business_level_max', target: 10, reward: 12000, xp: 600, category: 'business', rarity: 'legendary', description: 'Reach maximum level on a business.' },
+
+    homeowner: { id: 'homeowner', name: 'Homeowner', metric: 'properties_owned', target: 1, reward: 700, xp: 80, category: 'property', rarity: 'uncommon', description: 'Buy your first property.' },
+    mansion_owner: { id: 'mansion_owner', name: 'Mansion Owner', metric: 'properties_owned', target: 5, reward: 6000, xp: 350, category: 'property', rarity: 'epic', description: 'Own five properties.' },
+    garage_5: { id: 'garage_5', name: 'Garage Full', metric: 'vehicles_owned', target: 5, reward: 4000, xp: 250, category: 'property', rarity: 'rare', description: 'Own five vehicles.' },
+    supercar_owner: { id: 'supercar_owner', name: 'Supercar Owner', metric: 'vehicles_owned', target: 1, reward: 2500, xp: 150, category: 'property', rarity: 'rare', description: 'Add a supercar to your garage.' },
+
+    explorer_first: { id: 'explorer_first', name: 'Explorer', metric: 'explore_count', target: 1, reward: 300, xp: 35, category: 'adventure', rarity: 'common', description: 'Complete your first exploration.' },
+    treasure_hunter: { id: 'treasure_hunter', name: 'Treasure Hunter', metric: 'treasures_found', target: 50, reward: 4500, xp: 280, category: 'adventure', rarity: 'epic', description: 'Find 50 treasures.' },
+    master_miner: { id: 'master_miner', name: 'Master Miner', metric: 'minerals_collected', target: 1000, reward: 6000, xp: 320, category: 'adventure', rarity: 'legendary', description: 'Collect 1,000 minerals.' },
+    dungeon_clear: { id: 'dungeon_clear', name: 'Dungeon Delver', metric: 'dungeon_clears', target: 1, reward: 1200, xp: 120, category: 'adventure', rarity: 'rare', description: 'Complete a dungeon.' },
+    museum_master: { id: 'museum_master', name: 'Museum Master', metric: 'collectibles', target: 25, reward: 7000, xp: 400, category: 'crafting', rarity: 'legendary', description: 'Collect 25 unique collectibles.' },
+
+    first_trade: { id: 'first_trade', name: 'First Trade', metric: 'trades_completed', target: 1, reward: 400, xp: 45, category: 'trading', rarity: 'common', description: 'Complete your first player trade.' },
+    merchant: { id: 'merchant', name: 'Merchant', metric: 'trades_completed', target: 100, reward: 6500, xp: 350, category: 'trading', rarity: 'epic', description: 'Complete 100 trades.' },
+    market_master: { id: 'market_master', name: 'Market Master', metric: 'market_sales', target: 100, reward: 6500, xp: 350, category: 'trading', rarity: 'epic', description: 'Complete 100 marketplace sales.' },
+    auction_winner: { id: 'auction_winner', name: 'Auction Winner', metric: 'auctions_won', target: 1, reward: 900, xp: 100, category: 'auctions', rarity: 'rare', description: 'Win your first auction.' },
+    generous_25: { id: 'generous_25', name: 'Generous', metric: 'gifts_sent', target: 25, reward: 3000, xp: 220, category: 'social', rarity: 'rare', description: 'Gift items to 25 users.' },
+
+    secret_founder: { id: 'secret_founder', name: 'Founder', metric: 'businesses_owned', target: 10, reward: 15000, xp: 800, category: 'special', rarity: 'mythic', hidden: true, description: 'A hidden business milestone.' },
+    lucky_star: { id: 'lucky_star', name: 'Lucky Star', metric: 'treasures_found', target: 7, reward: 1200, xp: 120, category: 'special', rarity: 'epic', hidden: true, description: 'A hidden treasure milestone.' },
 });
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -486,6 +527,15 @@ function achievementById(id) {
     return ACHIEVEMENTS[String(id).toLowerCase()] || null;
 }
 
+function achievementRarity(achievement) {
+    return achievement?.rarity || 'common';
+}
+
+function achievementPoints(achievement) {
+    const points = { common: 10, uncommon: 25, rare: 50, epic: 100, legendary: 250, mythic: 500 };
+    return points[achievementRarity(achievement)] || 10;
+}
+
 function itemSellPrice(item) {
     if (!item) return 0;
     if (Number.isFinite(item.sellPrice)) return item.sellPrice;
@@ -562,6 +612,8 @@ module.exports = {
     jobById,
     petById,
     achievementById,
+    achievementRarity,
+    achievementPoints,
     itemSellPrice,
     itemBuyable,
     xpForNextLevel,

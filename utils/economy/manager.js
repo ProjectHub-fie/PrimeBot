@@ -786,16 +786,25 @@ class EconomyManager {
         const maxPetLevel = pets.reduce((max, pet) => Math.max(max, pet.level), 0);
         return Object.values(catalog.ACHIEVEMENTS).map((achievement) => {
             const value = this.achievementValue(achievement, account, maxPetLevel, config);
+            const meta = unlocked.find((entry) => entry.achievementId === achievement.id);
             return {
                 ...achievement,
+                rarity: achievement.rarity || 'common',
+                points: catalog.achievementPoints(achievement),
+                category: achievement.category || 'special',
+                hidden: achievement.hidden === true,
                 unlocked: unlockedIds.has(achievement.id),
+                unlockedAt: meta?.unlockedAt || null,
                 progress: Math.min(value, achievement.target),
             };
         });
     }
 
     achievementValue(achievement, account, maxPetLevel, config) {
-        if (achievement.metric === 'net_worth') return account.wallet + account.bank;
+        if (achievement.metric === 'net_worth') {
+            return Math.max(account.wallet + account.bank, Number(account.counters?.net_worth || 0));
+        }
+        if (achievement.metric === 'daily_streak') return Number(account.dailyStreak || 0);
         if (achievement.metric === 'level') return catalog.levelFromXp(account.xp, config).level;
         if (achievement.metric === 'pet_level') return maxPetLevel;
         return Number(account.counters?.[achievement.metric] || 0);

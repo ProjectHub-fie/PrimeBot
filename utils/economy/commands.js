@@ -44,6 +44,35 @@ function formatShopCategory(input) {
 
 async function renderPage(manager, userId, page = 'home', extra = {}) {
     const config = await manager.getConfig();
+    if (['careers', 'businesses', 'properties', 'adventure', 'trading', 'achievements', 'progression'].includes(page)) {
+        const { EconomyAdvancedManager } = require('./advancedManager');
+        const advancedView = require('./advancedView');
+        const adv = manager.advanced || new EconomyAdvancedManager(manager);
+        let embed;
+        if (page === 'careers') embed = advancedView.careerEmbed(await adv.getCareer(userId));
+        else if (page === 'businesses') embed = advancedView.businessesEmbed((await adv.listBusinesses(userId)).businesses);
+        else if (page === 'properties') {
+            const [props, cars] = await Promise.all([adv.listProperties(userId), adv.listVehicles(userId)]);
+            embed = advancedView.propertiesEmbed(props.properties);
+            if (cars.vehicles.length) embed.addFields({ name: 'Garage', value: cars.vehicles.map((v) => `${v.meta.emoji} ${v.meta.name} Lv ${v.level}`).join('\n') });
+        } else if (page === 'adventure') {
+            const resources = await adv.getResources(userId);
+            embed = advancedView.embed('🧭 Adventure', [
+                '**Locations:**',
+                Object.values(require('../../shared/economyAdvancedCatalog').EXPLORE_LOCATIONS).map((l) => `${l.emoji} **${l.name}** — Lv ${l.levelReq}+ · \`explore ${l.id}\``).join('\n'),
+                '',
+                '**Resources:** ' + (resources.resources.map((r) => `${r.emoji} ${r.name} ×${r.quantity}`).join(', ') || 'none'),
+                '', '`dungeon` · `treasurehunt` · `dig` · `chop` · `cook` · `museum`',
+            ].join('\n'));
+        } else if (page === 'trading') {
+            embed = advancedView.marketEmbed(await adv.listMarket(1));
+        } else if (page === 'achievements') {
+            embed = advancedView.achievementsEmbed(await adv.achievementProfile(userId));
+        } else {
+            embed = advancedView.progressEmbed(await adv.milestones(userId));
+        }
+        return { embeds: [embed], components: [advancedView.advancedRow(userId), view.backRow(userId)] };
+    }
     if (page === 'wallet') {
         const account = manager.describeAccount(await manager.getAccount(userId));
         return { embeds: [view.walletPage(account, config)], components: [view.backRow(userId)] };
@@ -99,12 +128,13 @@ async function renderPage(manager, userId, page = 'home', extra = {}) {
     }
 
     const overview = await manager.getOverview(userId);
-    return { embeds: [view.hubEmbed(overview, config)], components: view.hubComponents(userId) };
+    const advancedView = require('./advancedView');
+    return { embeds: [view.hubEmbed(overview, config)], components: [...view.hubComponents(userId), advancedView.advancedRow(userId)] };
 }
 
 function economyHelp() {
-    return view.baseEmbed('💳 Prime Credits — Command Guide', view.COLOR.info).setDescription(
-        '**Prime Credits are a global virtual currency: one account follows you across every server.**\n\n'
+    return view.baseEmbed('PrimeX — Command Guide', view.COLOR.info).setDescription(
+        '**PrimeX is the official home of Prime Credits (PRC): one global account follows you across every server.**\n\n'
         + '**Wallet & Banking**\n'
         + '`balance [@user]` · `daily` · `weekly` · `monthly` · `deposit <amount>` · `withdraw <amount>` · `pay @user <amount>` · `transactions`\n\n'
         + '**Jobs & Activities**\n'
@@ -115,6 +145,16 @@ function economyHelp() {
         + '`pet` · `adoptpet <pet> [name]` · `petshop` · `feed` · `playpet` · `trainpet` · `collection`\n\n'
         + '**Games**\n'
         + '`scratchcard` · `treasure [1-3]` · `economy game coinflip <bet> [heads|tails]` · `economy game rps <bet> <rock|paper|scissors>` · `economy game blackjack <bet>`\n\n'
+        + '**Careers & Businesses**\n'
+        + '`career` · `interview <career>` · `shift` · `promote` · `salary` · `bonus` · `gig` · `freelance` · `business ...` · `franchise <id>`\n\n'
+        + '**Properties & Vehicles**\n'
+        + '`house|property buy|upgrade|sell|decorate|info` · `rent` · `car buy|upgrade|sell|info` · `garage` · `travel`\n\n'
+        + '**Adventure & Trading**\n'
+        + '`explore [location]` · `dungeon` · `treasurehunt` · `dig` · `chop` · `cook` · `museum` · `offer @user ...` · `trade ...` · `market ...` · `auction create|bid|info|list`\n\n'
+        + '**Achievements & Progression**\n'
+        + '`achievements [@user]` · `achievement <name>` · `achievementpoints` · `titles` · `title <name>` · `showcase` · `achievementleaderboard` · `streak` · `milestones` · `prestige` · `weeklyquest` · `season|pass` · `networth`\n\n'
+        + '**Simulated finance (entertainment only)**\n'
+        + '`loan [amount]` · `repay <amount>` · `credit` · `invest safe|balanced|risky <amount>` · `portfolio` · `vault deposit|withdraw <amount>` · `tax`\n\n'
         + '**Progression**\n'
         + '`economylevel` · `achievements` · `economy leaderboard`\n\n'
         + '**Owner only**\n'
@@ -241,6 +281,23 @@ async function handleEconomy(manager, message, args) {
         await reply(message, { embeds: [result.ok ? view.gameEmbed(result) : view.errorEmbed(result.reason, result)] });
         return true;
     }
+    if (['rank', 'networth', 'streak', 'milestones'].includes(sub)) {
+        const { EconomyAdvancedManager } = require('./advancedManager');
+        const advancedView = require('./advancedView');
+        const adv = manager.advanced || new EconomyAdvancedManager(manager);
+        if (sub === 'rank') {
+            const result = await adv.rank(message.author.id);
+            await reply(message, { embeds: [advancedView.embed('📊 Economy Rank', `Level **${result.account.level}**${result.rank ? ` · global rank **#${result.rank}**` : ''}.`)] });
+        } else if (sub === 'networth') {
+            await reply(message, { embeds: [advancedView.netWorthEmbed(await adv.netWorth(message.author.id))] });
+        } else if (sub === 'streak') {
+            const result = await adv.streak(message.author.id);
+            await reply(message, { embeds: [advancedView.embed('🔥 Streaks', `**Daily:** ${result.daily}\n**Weekly:** ${result.weekly}\n**Monthly:** ${result.monthly}`)] });
+        } else {
+            await reply(message, { embeds: [advancedView.progressEmbed(await adv.milestones(message.author.id))] });
+        }
+        return true;
+    }
     if (sub === 'help') {
         await reply(message, { embeds: [economyHelp()] });
         return true;
@@ -251,6 +308,13 @@ async function handleEconomy(manager, message, args) {
 }
 
 async function handlePrefix({ manager, message, commandName, args = [] }) {
+    if (commandName === 'primex') {
+        return require('./primex').handlePrimexPrefix({ manager, message, args });
+    }
+    const advancedCommands = require('./advancedCommands');
+    if (advancedCommands.COMMANDS.has(commandName)) {
+        return advancedCommands.handleAdvancedPrefix({ manager, message, commandName, args });
+    }
     switch (commandName) {
         case 'balance': case 'bal': case 'wallet': {
             const target = args[0] ? mentionOrId(message, args[0]) : null;
@@ -535,6 +599,13 @@ async function handlePrefix({ manager, message, commandName, args = [] }) {
             return true;
         }
         case 'achievements': case 'achieve': {
+            if (manager.advanced) {
+                const advancedView = require('./advancedView');
+                const target = args[0] ? mentionOrId(message, args[0]) : null;
+                const profile = await manager.advanced.achievementProfile(target?.id || message.author.id);
+                await reply(message, { embeds: [advancedView.achievementsEmbed(profile, { userId: target?.id || message.author.id, publicView: Boolean(target) })] });
+                return true;
+            }
             const achievements = await manager.getAchievements(message.author.id);
             const lines = achievements.map((entry) => {
                 const state = entry.unlocked ? '✅' : `${entry.progress}/${entry.target}`;

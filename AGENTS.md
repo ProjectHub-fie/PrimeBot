@@ -2841,6 +2841,71 @@ real-world value, cannot be bought or cashed out, and is never presented as an
 investment. The economy is implemented as modules under `utils/economy/` +
 `server/economyRepo.js` — **never** add a `guild_id` column to an economy table.
 
+## PrimeX — the premium identity of the global economy
+
+PrimeX is the official user-facing name of the existing global PRC economy. It is
+**not** a second economy: every PrimeX action calls the same `EconomyManager` /
+`EconomyAdvancedManager` methods and the same `GAME_DATABASE_URL` tables. `$profile`
+is deliberately untouched and independent.
+
+- **`$primex`** (`utils/economy/primex.js`) opens a server-rendered interactive
+  dashboard (embed + select menu + buttons) showing real wallet, bank, net worth,
+  level/XP, daily streak, occupation and work availability. The select menu covers
+  Overview / Work / Daily Chain / Business / Banking / Adventures / Inventory /
+  Pets / Marketplace / Achievements / Leaderboards; quick buttons are Work Now,
+  Daily Claim, Shop, Inventory and a safe Profile pointer (`$profile` is not
+  invoked or modified). Prefix subcommands (`$primex work`, `$primex daily`, …)
+  delegate to the existing economy handlers.
+- **Interaction security:** `primex:*` customIds carry the owner id; every
+  interaction rejects another user ephemerally. Work uses `manager.work()`, Daily
+  uses `manager.claimReward('daily')`, so global cooldowns and atomic claims are
+  unchanged. `events/interactionCreate.js` routes `primex:` before the generic
+  `econ:` handler.
+- **Branding:** help category label/title, the economy hub title, the command guide
+  and `/docs` describe the system as PrimeX while keeping the PRC currency name.
+- **Tests:** `tests/primex.test.js` (dashboard real values + cash emoji, every page
+  within Discord component limits, Work/Daily execution, unauthorized rejection,
+  navigation, prefix subcommands, `$profile` untouched).
+
+## Advanced economy modules
+
+The advanced life-simulation layer lives in `shared/economyAdvancedCatalog.js`,
+`server/economyAdvancedRepo.js`, `utils/economy/advancedManager.js`,
+`utils/economy/advancedView.js` and `utils/economy/advancedCommands.js`. It uses the
+same global `GAME_DATABASE_URL` pool and user-id identity (no guild columns).
+
+- **Storage:** `economy_advanced_state` (one JSONB document per user: career,
+  businesses, properties, vehicles, resources, titles, showcase, loans,
+  investments, vault, prestige, season), plus normalized global
+  `economy_trades`, `economy_market_listings`, `economy_auctions` and
+  `economy_auction_bids` tables. Balance changes, item reservations and state
+  updates share one transaction; listings/auctions/trades remove the item at
+  creation so two nodes cannot duplicate it.
+- **Careers:** 12 careers with Trainee → Executive ranks, salaries, career XP,
+  shift/gig/freelance cooldowns, promotion and bonus.
+- **Businesses:** 10 types, passive income calculated from elapsed time with a
+  stored cap, upgrades, staff, franchises, collection and sale.
+- **Properties/vehicles:** buy/upgrade/sell/decorate, simulated rent, garage,
+  travel.
+- **Adventure:** six exploration locations, resources, dig/chop/cook, treasure
+  hunt, non-graphic dungeon runs and museum.
+- **Trading/market/auctions:** atomic offers, marketplace listings/purchases,
+  auctions with bid refunds and settlement.
+- **Achievements/titles:** `shared/economyCatalog.js` now has career, streak,
+  wealth, business, property, adventure, trading and hidden achievements with
+  six rarities and achievement points; titles and showcase are cosmetic only.
+- **Progression/finance:** milestones, prestige, weekly quests, season/pass,
+  net worth, simulated loans, investments, vault, credit score and tax — all
+  entertainment-only, no real financial product.
+- **Commands:** routed through `events/messageCreate.js` and the economy help
+  catalog; `$auction` keeps the existing game when called with no subcommand and
+  routes economy auction actions when arguments are present. `$rank` remains the
+  leveling rank command; use `economy rank` for the economy rank.
+- **Tests:** `tests/economyAdvanced.test.js` covers catalog coverage, career,
+  business income/upgrade/sale, property/vehicle persistence, adventure/net worth,
+  achievements/titles/showcase, simulated finance, schema global-key audit and
+  command/help wiring.
+
 ### Currency emoji (`cash`)
 
 The official PRC visual icon is the Discord **application emoji named exactly
