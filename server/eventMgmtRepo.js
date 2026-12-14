@@ -629,6 +629,19 @@ async function markReminderSent(id) {
     await eventMgmtPool.query('UPDATE em_reminders SET sent_at = NOW() WHERE id = $1 AND sent_at IS NULL', [id]);
 }
 
+/**
+ * Atomically claim a due reminder before sending it. Returns true only for the
+ * node whose UPDATE matched, so active-active nodes cannot all DM the event.
+ */
+async function claimReminder(id) {
+    await ensureEventMgmtTables();
+    const res = await eventMgmtPool.query(
+        'UPDATE em_reminders SET sent_at = NOW() WHERE id = $1 AND sent_at IS NULL RETURNING id',
+        [id]
+    );
+    return (res.rows || []).length > 0;
+}
+
 async function getEventReminders(eventId) {
     await ensureEventMgmtTables();
     const res = await eventMgmtPool.query(
@@ -744,7 +757,7 @@ module.exports = {
     getChildOccurrence, createNextOccurrence, getParticipantCounts,
     getParticipants, countParticipants, getParticipant, addParticipant,
     updateParticipant, removeParticipant, getNextWaiting, promoteNextWaiting,
-    replaceReminderRows, getDueReminders, markReminderSent, getEventReminders,
+    replaceReminderRows, getDueReminders, markReminderSent, claimReminder, getEventReminders,
     toggleUserReminder, getUserReminderSubscribers,
     addActivity, getActivity, getGuildEventAnalytics,
 };

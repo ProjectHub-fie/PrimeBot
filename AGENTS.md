@@ -2611,15 +2611,16 @@ been stable for `SHARD_RECOVERY_STABILITY_MS`.
   ownership (fencing), and releases a shard it cannot adopt. A shard whose
   gateway cannot connect is released for a healthy peer; an unrecoverable
   `shardDisconnect` releases that shard immediately (`noteShardFailure`).
-  `index.js` applies the claimed shard set **before** `client.login()` and
-  starts the reconcile loop after login.
+  `index.js` applies the claimed shard set, publishes its heartbeat and starts
+  lease renewal **before** `client.login()`, so a slow handshake cannot make
+  peers reassign the same shards; the reconcile loop keeps running after login.
 - **Boot race:** an unowned shard stays reserved for its preferred node unless
   that node is **known dead**. This prevents the first host to boot from
   grabbing the whole shard set before its peers have written a heartbeat.
 - **Split-brain protection:** atomic claim + lease + fencing epoch + ownership
-  verification. If ownership cannot be verified (DB read failure), the node
-  keeps its last verified set and drops nothing — no new claim can succeed while
-  the registry is unreachable, so no duplicate can be created.
+  verification. A DB read failure is treated as unverifiable ownership: the node
+  keeps serving through a short blip, then drops its shards after one lease
+  instead of risking a duplicate owner when a peer can still reach the registry.
 - **Status:** `$stats` and the public `/stats` page show Cluster 1/2/3, active /
   unhealthy / recovering / offline, current and preferred shards, temporary
   (transferred) shard count, ownership generation, capacity, last heartbeat, CPU
@@ -2628,7 +2629,10 @@ been stable for `SHARD_RECOVERY_STABILITY_MS`.
 - **Background jobs:** `utils/sharding/globalJobs.js`:
   - per-shard: `isGuildOwnedBy(client, guildId)` before acting on a guild;
   - fleet-wide singleton: `runGlobalJob(name, { owner }, fn)` — an atomic lease
-    in `bot_global_job_lock` elects exactly one runner, with TTL recovery;
+    in `bot_global_job_lock` elects exactly one runner, with TTL recovery. Live
+    poll/giveaway sweeps run through it, and scheduled event tasks/reminders
+    claim their row atomically (`executed_at` / `sent_at`) before acting so the
+    action runs once across the fleet;
   - idempotent work (PrimeX ledger, daily claims) already uses DB transactions +
     idempotency keys and must not be replaced with in-memory checks.
 - **Config (all optional):** `SHARD_MODE`, `SHARD_COUNT`, `SHARD_NODES`,
