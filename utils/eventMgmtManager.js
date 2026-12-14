@@ -344,15 +344,15 @@ class EventMgmtManager {
         if (due.length === 0) return false;
         let sent = false;
         for (const r of due) {
+            // Claim before sending. Every active-active node sees the same due
+            // row; only one UPDATE returns a row, so the reminder is sent once.
+            const claimed = await repo.claimReminder(r.id).catch(() => false);
+            if (!claimed) continue;
             const event = this.getEvent(r.event_id) || await repo.getEvent(r.event_id);
-            if (!event) { await repo.markReminderSent(r.id); continue; }
+            if (!event) continue;
             // Never remind for an event that will not happen.
-            if (event.status === 'cancelled' || event.status === 'completed') {
-                await repo.markReminderSent(r.id);
-                continue;
-            }
+            if (event.status === 'cancelled' || event.status === 'completed') continue;
             await this._dispatchReminder(event, Number(r.offset_minutes));
-            await repo.markReminderSent(r.id);
             sent = true;
         }
         return sent;

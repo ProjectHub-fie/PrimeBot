@@ -311,19 +311,26 @@ class EventManager {
                 if (task.executedAt) continue;
                 const dueAt = startMs + task.offsetSeconds * 1000;
                 if (now < dueAt) { allDone = false; continue; }
+                // Claim the task atomically before running it. In active-active
+                // every node sees the same due task; only the node whose UPDATE
+                // returns a row executes it, so a lock/message/role action is
+                // never applied three times.
+                const claimed = await eventPool.query(
+                    `UPDATE event_tasks SET executed_at = NOW() WHERE id = $1 AND executed_at IS NULL RETURNING id`,
+                    [task.id]
+                ).catch(() => ({ rows: [] }));
+                if (!claimed.rows || claimed.rows.length === 0) {
+                    task.executedAt = new Date();
+                    continue;
+                }
                 try {
                     await this._executeTask(schedule, task);
                     task.executedAt = new Date();
-                    await eventPool.query(
-                        `UPDATE event_tasks SET executed_at = NOW() WHERE id = $1`, [task.id]
-                    ).catch(() => {});
                 } catch (err) {
                     console.error(`[EVENTS] Task ${task.id} (${task.action}) failed:`, err.message);
-                    // Mark executed to avoid retrying forever on a broken task.
+                    // Already marked executed by the claim, so a broken task is
+                    // not retried forever by every node.
                     task.executedAt = new Date();
-                    await eventPool.query(
-                        `UPDATE event_tasks SET executed_at = NOW() WHERE id = $1`, [task.id]
-                    ).catch(() => {});
                 }
             }
             if (allDone && schedule.tasks.length > 0) {
