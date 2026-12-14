@@ -2866,7 +2866,7 @@ module.exports = {
                     const bcColor = colorMap[colorInput] || (colorRes.content.match(/^#[0-9A-Fa-f]{6}$/) ? colorRes.content : config.colors.primary);
 
                     // ── BUILD PREVIEW EMBED ────────────────────────────────────────────
-                    const totalServersBC = client.guilds.cache.size;
+                    const totalServersBC = getFleetGuildCount(client) || client.guilds.cache.size;
                     const receptiveServersBC = client.serverSettingsManager.getBroadcastReceptionCount
                         ? client.serverSettingsManager.getBroadcastReceptionCount()
                         : totalServersBC;
@@ -2944,7 +2944,7 @@ module.exports = {
                     let failCount = 0;
                     let skippedOptOut = 0;
                     let processedCount = 0;
-                    const totalGuilds = client.guilds.cache.size;
+                    const totalGuilds = getFleetGuildCount(client) || client.guilds.cache.size;
 
                     for (const guild of client.guilds.cache.values()) {
                         try {
@@ -5023,10 +5023,15 @@ module.exports = {
                             }
                             return [];
                         };
-                        const rows = (await Promise.all(['sn1', 'sn2', 'sn3'].map(async (role) => {
-                            const row = await nodeFailover.getStatus(role).catch(() => null);
-                            return row ? { ...row, role } : null;
-                        })))
+                        const [statusRows, assignments, shardEvents] = await Promise.all([
+                            Promise.all(['sn1', 'sn2', 'sn3'].map(async (role) => {
+                                const row = await nodeFailover.getStatus(role).catch(() => null);
+                                return row ? { ...row, role } : null;
+                            })),
+                            nodeFailover.getShardAssignments().catch(() => []),
+                            nodeFailover.getShardEvents(10).catch(() => []),
+                        ]);
+                        const rows = statusRows
                             .filter(Boolean)
                             .map(row => ({
                                 role: row.role || null,
@@ -5039,13 +5044,17 @@ module.exports = {
                                 uptimeSeconds: row.uptime_s == null ? null : Math.round(Number(row.uptime_s)),
                                 ramMB: row.ram_mb == null ? null : Number(row.ram_mb),
                                 cpuPercent: row.cpu_pct == null ? null : Number(row.cpu_pct),
+                                maxShards: row.max_shards == null ? null : Number(row.max_shards),
+                                stableSinceAgeMs: row.stable_since
+                                    ? Math.max(0, Date.now() - new Date(row.stable_since).getTime())
+                                    : null,
                             }));
                         const shardCount = Number(process.env.SHARD_COUNT)
                             || Math.max(0, ...rows.flatMap(r => r.shardIds || []).map(id => id + 1))
                             || Math.max(0, ...rows.map(r => Number(r.shardTotal) || 0));
                         const staleAfterMs = Number(process.env.SHARD_LEASE_MS)
                             || Math.max(90000, ...rows.map(r => (Number(r.heartbeatIntervalMs) || 30000) * 3));
-                        const fleet = describeFleet({ nodes: rows, assignments: [], shardCount, staleAfterMs });
+                        const fleet = describeFleet({ nodes: rows, assignments, events: shardEvents, shardCount, staleAfterMs });
 
                         clustersBlock = fleet.clusters.map((c) => {
                             const bits = [`${HEALTH_EMOJI[c.health]()} **${c.label}**`];
@@ -5057,6 +5066,8 @@ module.exports = {
                             if (c.guildCount != null) bits.push(`· ${c.guildCount} servers`);
                             if (c.uptimeSeconds != null) bits.push(`· up ${formatUptime(c.uptimeSeconds)}`);
                             if (c.ramMB != null) bits.push(`· ${c.ramMB} MB`);
+                            if (c.generation != null) bits.push(`· gen ${c.generation}`);
+                            if (c.isTemporary) bits.push(`· ${c.transferredShards} temporary`);
                             return bits.join(' ');
                         }).join('\n');
 
@@ -5067,8 +5078,16 @@ module.exports = {
                             .join(' ');
                         shardsBlock =
                             `**${fleet.totals.shardsAssigned}/${fleet.totals.shards || shardCount}** assigned · ` +
-                            `**${fleet.totals.shardsReady}** ready · **${fleet.totals.clustersActive}** active cluster${fleet.totals.clustersActive === 1 ? '' : 's'}` +
-                            (ownerLine ? `\n${ownerLine}` : '');
+                            `**${fleet.totals.shardsReady}** ready · **${fleet.totals.clustersActive}** active cluster${fleet.totals.clustersActive === 1 ? '' : 's'} · ` +
+                            `**${fleet.totals.transferred}** temporary` +
+                            (ownerLine ? `\n${ownerLine}` : '') +
+                            (shardEvents.length
+                                ? `\n${shardEvents.slice(0, 4).map(e => {
+                                    const from = (fleet.clusters.find(c => c.role === e.fromRole) || {}).label || e.fromRole || '?';
+                                    const to = (fleet.clusters.find(c => c.role === e.toRole) || {}).label || e.toRole || '?';
+                                    return `\`${e.type}\` shard ${e.shardId == null ? '-' : e.shardId}: ${from} → ${to}`;
+                                }).join(' · ')}`
+                                : '');
                     } catch (_) { /* the block degrades to "Unavailable", never throws */ }
 
                     // ── Lavalink audio node ────────────────────────────────

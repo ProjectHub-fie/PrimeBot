@@ -117,9 +117,11 @@ test('a node that restarted with a smaller share releases its old shards', async
     const after = await restarted.claim();
     assert.deepEqual(after.shardIds, [0, 3], 'the restarted node only serves its planned share');
 
-    // The shards it no longer serves are released, so peers do not wait.
+    // The shards it no longer serves are released, so peers do not wait. The
+    // row is kept with an empty owner so the fencing epoch survives.
     const rows = await store.listAssignments();
-    assert.deepEqual(rows.map(r => r.shardId).sort((a, b) => a - b), [0, 3]);
+    assert.deepEqual(rows.filter(r => r.ownerRole === 'sn1').map(r => r.shardId).sort((a, b) => a - b), [0, 3]);
+    assert.ok(rows.filter(r => r.shardId === 1).every(r => r.ownerRole === ''), 'released shards are unowned');
 });
 
 test('a peer reclaims shards whose owner is alive but no longer serving them', async () => {

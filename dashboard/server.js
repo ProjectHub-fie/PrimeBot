@@ -826,6 +826,16 @@ function sanitizeNode(node) {
         heartbeat: node.heartbeat ? { fresh: !!node.heartbeat.fresh, stale: !!node.heartbeat.stale, ageMs: node.heartbeat.ageMs, intervalMs: node.heartbeat.intervalMs } : null,
         gateway: node.gateway ? { connected: !!node.gateway.connected, ready: !!node.gateway.ready } : null,
         shards: node.shards ? { assigned: node.shards.assigned, ready: node.shards.ready, active: node.shards.active, status: node.shards.status } : null,
+        // Preferred vs temporary ownership is the point of the active-active
+        // page: show it (non-sensitive), including the fencing generation.
+        shardIds: node.shardIds || [],
+        preferredShards: node.preferredShards || [],
+        temporaryShards: node.temporaryShards || [],
+        transferredShards: Number(node.transferredShards) || 0,
+        generation: node.generation == null ? null : node.generation,
+        assignmentReason: node.assignmentReason || null,
+        recoveryStatus: node.recoveryStatus || null,
+        capacity: node.capacity == null ? null : node.capacity,
     };
 }
 
@@ -835,6 +845,11 @@ function sanitizeSummary(summary) {
         // Fleet counts (online/healthy/active/standby/offline) — the headline
         // numbers the status page shows. Non-sensitive.
         fleet: summary.fleet || null,
+        // Recent failover/recovery events (shard id + roles only).
+        shardEvents: (summary.shardEvents || []).slice(0, 20).map(e => ({
+            type: e.type, shardId: e.shardId, fromRole: e.fromRole, toRole: e.toRole,
+            reason: e.reason, at: e.at,
+        })),
         openIncidents: summary.openIncidents,
         lastCheckedAt: summary.lastCheckedAt,
         measurement: summary.measurement,

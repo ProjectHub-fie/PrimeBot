@@ -64,14 +64,17 @@ async function latestObservation(component) {
  * standby/offline).
  */
 async function computeFleetState() {
-    const [pulses, lease] = await Promise.all([
+    const [pulses, lease, assignments, capacity, events] = await Promise.all([
         monitorDb.getNodePulses(),
         monitorDb.getFailoverLease().catch(() => ({ activeNodeId: null })),
+        monitorDb.getShardAssignments().catch(() => []),
+        monitorDb.getNodeCapacityRows().catch(() => []),
+        monitorDb.getShardEvents(30).catch(() => []),
     ]);
-    const state = evaluateState(pulses, lease);
+    const state = evaluateState(pulses, lease, { assignments, capacity });
     const pulseByRole = {};
     for (const p of pulses || []) pulseByRole[p.role] = p;
-    return { state, pulseByRole };
+    return { state, pulseByRole, assignments, events };
 }
 
 // Service-level components. A node failure (shard node 1/2/3) is deliberately
@@ -132,7 +135,7 @@ function summarize(components, incidents) {
 async function getStatusSummary() {
     return cached('summary', async () => {
         const components = await monitorDb.listComponents();
-        const { state, pulseByRole } = await computeFleetState();
+        const { state, pulseByRole, events } = await computeFleetState();
         const componentsMap = {};
         for (const c of components) {
             const series = await monitorDb.getDailySeries(c.key, 30);
@@ -183,6 +186,14 @@ async function getStatusSummary() {
                     gateway: node.gateway,
                     shards: node.shards,
                     shardIds: node.shardIds || [],
+                    preferredShards: node.preferredShards || [],
+                    temporaryShards: node.temporaryShards || [],
+                    transferredShards: Number(node.transferredShards) || 0,
+                    generation: node.generation == null ? null : node.generation,
+                    assignmentReason: node.assignmentReason || null,
+                    recoveryStatus: node.recoveryStatus || null,
+                    capacity: node.capacity == null ? null : node.capacity,
+                    stableSinceAgeMs: node.stableSinceAgeMs == null ? null : node.stableSinceAgeMs,
                     guildCount: node.guildCount == null ? null : node.guildCount,
                     lastHeartbeatAgeMs: node.lastHeartbeatAgeMs == null ? null : node.lastHeartbeatAgeMs,
                 } : null,
@@ -198,6 +209,7 @@ async function getStatusSummary() {
         return {
             overall,
             fleet: state.fleet,
+            shardEvents: events || [],
             components: Object.values(componentsMap),
             activeIncidents: active,
             resolvedIncidents: resolved.slice(0, 10),

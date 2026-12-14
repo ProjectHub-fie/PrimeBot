@@ -1,34 +1,62 @@
 /**
- * Active-active sharding configuration.
+ * Cluster / sharding configuration.
  *
- * Three nodes run the bot at the same time, each owning a disjoint slice of
- * the shard set. Everything that decides *which* shards a node runs is
- * environment driven; nothing about a specific deployment is hardcoded.
+ * Two cluster modes are supported:
+ *
+ *   active-active (default) — every healthy node serves its deterministic
+ *       preferred slice of the Discord shard set. A shared, database-backed
+ *       registry (bot_shard_assignment) guarantees one owner per shard and
+ *       reassigns a failed node's shards to the remaining healthy nodes.
+ *       A recovered node reclaims its preferred shards after a stability
+ *       period. `dynamic` is accepted as a backwards-compatible alias.
+ *
+ *   static — the legacy single-active priority failover. Exactly one node
+ *       serves EVERY shard (sn1 > sn2 > sn3, leased through bot_failover_lock)
+ *       and the others stand by. Kept for deployments that do not want a
+ *       shared shard registry.
+ *
+ * Everything is environment driven and inert unless SHARD_COUNT is set, so a
+ * single-process deployment behaves exactly as before.
  */
 
 const DEFAULTS = Object.freeze({
     shardCount: 0,
     nodes: ['sn1', 'sn2', 'sn3'],
     strategy: 'balanced',
+    reassignPolicy: 'balanced',
     leaseMs: 90000,
     heartbeatMs: 30000,
+    failureTimeoutMs: 0, // 0 = max(leaseMs, heartbeatMs * 3)
+    recoveryStabilityMs: 60000,
+    recoveryBatch: 1,
     coordinatorUrl: null,
     coordinatorToken: null,
     coordinatorTimeoutMs: 4000,
     maxPerNode: 0,
-    // 'static'  = each host serves the shards its NODE_ROLE owns, computed
-    //             locally from SHARD_COUNT + SHARD_NODES. No database, no
-    //             claim, no negotiation — nothing can leave a node standing by.
-    // 'dynamic' = the claim-based coordinator (bot_shard_assignment) can move
-    //             shards between nodes at runtime.
-    mode: 'static',
+    maxCpuPercent: 85,
+    maxRamPercent: 85,
+    gatewayLostTimeoutMs: 120000,
+    shardAddDelayMs: 500,
+    reconcileIntervalMs: 0, // 0 = heartbeatMs
+    failoverEnabled: true,
+    // 'active-active' (alias 'dynamic') | 'static'
+    mode: 'active-active',
 });
 
-const MODES = ['static', 'dynamic'];
+const MODES = ['active-active', 'dynamic', 'static'];
+const REASSIGN_POLICIES = ['balanced', 'least-shards', 'preferred-first'];
 
 function toInt(value, fallback) {
     const n = Number.parseInt(value, 10);
     return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function toBool(value, fallback) {
+    if (value == null || value === '') return fallback;
+    const normalized = String(value).trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on', 'enabled'].includes(normalized)) return true;
+    if (['0', 'false', 'no', 'off', 'disabled'].includes(normalized)) return false;
+    return fallback;
 }
 
 function parseNodeList(raw) {
@@ -56,13 +84,28 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
     const explicitNodes = String(env.SHARD_NODES || '').trim().length > 0;
     const nodes = parseNodeList(env.SHARD_NODES);
     const strategy = String(env.SHARD_STRATEGY || DEFAULTS.strategy).trim().toLowerCase();
-    const rawMode = String(env.SHARD_MODE || DEFAULTS.mode).trim().toLowerCase();
-    const mode = MODES.includes(rawMode) ? rawMode : DEFAULTS.mode;
-    const leaseMs = toInt(env.SHARD_LEASE_MS, DEFAULTS.leaseMs);
-    const heartbeatMs = toInt(env.SHARD_HEARTBEAT_INTERVAL_MS, DEFAULTS.heartbeatMs);
+    const rawMode = String(env.SHARD_CLUSTER_MODE || env.SHARD_MODE || DEFAULTS.mode).trim().toLowerCase();
+    // `dynamic` was the previous name for the claim-based coordinator. It is
+    // now the normal operating mode and reported as `active-active`.
+    const mode = rawMode === 'dynamic'
+        ? 'active-active'
+        : (MODES.includes(rawMode) ? rawMode : DEFAULTS.mode);
+    const rawPolicy = String(env.SHARD_REASSIGN_POLICY || DEFAULTS.reassignPolicy).trim().toLowerCase();
+    const reassignPolicy = REASSIGN_POLICIES.includes(rawPolicy) ? rawPolicy : DEFAULTS.reassignPolicy;
+    const leaseMs = Math.max(5000, toInt(env.SHARD_LEASE_MS, DEFAULTS.leaseMs));
+    const heartbeatMs = Math.max(5000, toInt(env.SHARD_HEARTBEAT_INTERVAL_MS, DEFAULTS.heartbeatMs));
+    const failureTimeoutMs = Math.max(
+        heartbeatMs * 2,
+        toInt(env.SHARD_FAILURE_TIMEOUT_MS, DEFAULTS.failureTimeoutMs)
+            || Math.max(leaseMs, heartbeatMs * 3),
+    );
+    const recoveryStabilityMs = toInt(env.SHARD_RECOVERY_STABILITY_MS, DEFAULTS.recoveryStabilityMs);
+    const recoveryBatch = Math.max(1, toInt(env.SHARD_RECOVERY_BATCH, DEFAULTS.recoveryBatch));
     const explicitMax = toInt(env.SHARD_MAX_PER_NODE, DEFAULTS.maxPerNode);
-    const liveNodes = Math.max(1, nodes.length);
-    const maxPerNode = explicitMax > 0 ? explicitMax : Math.max(1, Math.ceil(shardCount / liveNodes) + 1);
+    // The default hard cap is the whole shard set: capacity is enforced by the
+    // CPU/RAM thresholds and by distributing failover shards over healthy
+    // nodes. A single survivor may serve everything if it has capacity.
+    const maxPerNode = explicitMax > 0 ? explicitMax : Math.max(1, shardCount);
 
     // A host whose role is not in the (defaulted) list would silently join the
     // plan and compute a DIFFERENT split than its peers, which makes two nodes
@@ -72,23 +115,40 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
         console.warn(`[SHARD] NODE_ROLE=${role} is not in the default node list (sn1,sn2,sn3) — set SHARD_NODES on EVERY host (e.g. SHARD_NODES=sn1,sn2,sn3,${String(role).toLowerCase()}) so all hosts agree on the same plan.`);
     }
 
+    const botFailoverEnabled = toBool(env.BOT_FAILOVER_ENABLED, true);
+    const failoverEnabled = botFailoverEnabled && toBool(env.SHARD_FAILOVER_ENABLED, DEFAULTS.failoverEnabled);
+
     return {
         enabled: shardCount > 0,
         shardCount,
         nodes: role && !explicitNodes && !nodes.includes(role) ? [...nodes, role] : nodes,
         strategy,
+        reassignPolicy,
         mode,
-        // Static assignment is the default: the plan is derived from the env on
-        // every host, so no shared table has to be reachable for a node to
-        // serve (a coordinator outage used to leave the whole fleet standing by).
+        // Static assignment is the legacy single-active path: no coordinator,
+        // no shared shard table, one node serves everything.
         isStatic: mode === 'static',
+        isActiveActive: mode === 'active-active',
         leaseMs,
         heartbeatMs,
-        // A shard is claimable once its owner has not renewed for this long.
-        // Three missed heartbeats by default: slow enough that a brief blip
-        // never moves shards, fast enough that a dead node is covered quickly.
-        staleAfterMs: Math.max(leaseMs, heartbeatMs * 3),
+        failureTimeoutMs,
+        // Backwards-compatible alias used by the status surfaces.
+        staleAfterMs: Math.max(leaseMs, failureTimeoutMs),
+        recoveryStabilityMs,
+        recoveryBatch,
         maxPerNode,
+        maxCpuPercent: Math.min(100, toInt(env.SHARD_MAX_CPU_PCT, DEFAULTS.maxCpuPercent)),
+        maxRamPercent: Math.min(100, toInt(env.SHARD_MAX_RAM_PCT, DEFAULTS.maxRamPercent)),
+        gatewayLostTimeoutMs: Math.max(
+            30000,
+            toInt(env.SHARD_GATEWAY_LOST_TIMEOUT_MS || env.FAILOVER_GATEWAY_LOST_TIMEOUT_MS, DEFAULTS.gatewayLostTimeoutMs),
+        ),
+        shardAddDelayMs: toInt(env.SHARD_ADD_DELAY_MS, DEFAULTS.shardAddDelayMs),
+        reconcileIntervalMs: Math.max(
+            5000,
+            toInt(env.SHARD_RECONCILE_INTERVAL_MS, DEFAULTS.reconcileIntervalMs) || heartbeatMs,
+        ),
+        failoverEnabled,
         coordinatorUrl: env.SHARD_COORDINATOR_URL ? String(env.SHARD_COORDINATOR_URL).trim() : null,
         coordinatorToken: env.SHARD_COORDINATOR_TOKEN ? String(env.SHARD_COORDINATOR_TOKEN).trim() : null,
         coordinatorTimeoutMs: toInt(env.SHARD_COORDINATOR_TIMEOUT_MS, DEFAULTS.coordinatorTimeoutMs),
@@ -96,4 +156,12 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
     };
 }
 
-module.exports = { resolveShardConfig, DEFAULTS, parseNodeList };
+module.exports = {
+    resolveShardConfig,
+    DEFAULTS,
+    MODES,
+    REASSIGN_POLICIES,
+    parseNodeList,
+    toInt,
+    toBool,
+};

@@ -2,51 +2,49 @@
  * Shard coordinator — the control plane that keeps every shard owned by
  * exactly one node.
  *
- * The coordinator is a *protocol*, not a service: the shared state lives in the
- * season database (`bot_shard_assignment`, next to the existing
- * `bot_node_status` heartbeat table), and every decision is a single atomic
- * statement. That keeps three 512 MB nodes cheap — no extra process, no extra
- * database, no message bus — while still giving a real control plane that can
- * be fronted by an HTTP endpoint later (see `SHARD_COORDINATOR_URL`).
+ * The shared state lives in the season database (`bot_shard_assignment`, next
+ * to `bot_node_status`), and every decision is a single atomic statement. That
+ * keeps the fleet cheap — no extra process, no extra database, no message bus.
  *
  * Safety rules:
- *  - A shard is only ever claimed by a node whose plan includes it, or as a
- *    takeover of a shard whose owner has stopped renewing for `staleAfterMs`.
- *  - A live owner is never preempted: `claim()` is an atomic upsert whose WHERE
+ *  - Every node computes the same deterministic fleet plan (fleetPlan.js) from
+ *    the same snapshot, so they agree on the preferred/current owner.
+ *  - A shard is only claimed by the node the plan gives it, or as a takeover of
+ *    a shard whose owner is genuinely unhealthy and whose lease lapsed.
+ *  - A live owner is never preempted: the claim is an atomic upsert whose WHERE
  *    clause refuses to touch a row that was renewed recently.
- *  - Ownership carries an `epoch` that increments on every claim, so a stale
- *    writer can be detected (fencing) rather than silently overwriting.
+ *  - A recovered node does not yank its shards back: it asks for a handover and
+ *    the temporary owner releases the lease first. Only one node can ever be
+ *    connected to a shard.
+ *  - Ownership carries an `epoch` that increments when the owner changes, so a
+ *    stale writer can be detected (fencing) rather than silently overwriting.
  */
 
 const { planAssignment, shardsFor, ownershipMap, validatePlan } = require('./assignment');
+const { planFleet, normalizeRole } = require('./fleetPlan');
 const { resolveNodeIdentity } = require('../nodeIdentity');
 
 const DEFAULT_LOGGER = console;
 
 class ShardCoordinator {
-    /**
-     * @param {object} options
-     * @param {object} options.store        store implementation (see MemoryShardStore)
-     * @param {string} [options.role]       this node's role (sn1|sn2|sn3)
-     * @param {string} [options.nodeName]   display name reported to peers
-     * @param {object} options.config       resolveShardConfig() output
-     * @param {object} [options.logger]
-     */
     constructor({ store, role, nodeName, config, logger = DEFAULT_LOGGER } = {}) {
         if (!store) throw new Error('ShardCoordinator requires a store');
         if (!config) throw new Error('ShardCoordinator requires a config');
         this.store = store;
         this.config = config;
-        this.role = String(role || config.role || resolveNodeIdentity(process.env).role).toLowerCase();
+        this.role = normalizeRole(role || config.role || resolveNodeIdentity(process.env).role);
         this.nodeName = nodeName || resolveNodeIdentity(process.env).nodeName;
         this.logger = logger;
         this._owned = [];
+        this._epochs = new Map();
+        this._recovering = new Set();
+        this._lastCapacityEventAt = new Map();
         this._lastPlan = null;
     }
 
     /** Adopt a different role (only used when NODE_ROLE is unset). */
     setRole(role) {
-        const next = String(role || '').trim().toLowerCase();
+        const next = normalizeRole(role);
         if (next) this.role = next;
         return this.role;
     }
@@ -56,12 +54,12 @@ class ShardCoordinator {
         const nodes = await this.store.listNodes();
         const mine = nodes.find(n => n.role === this.role);
         if (!mine) return null;
-        if (mine.ageMs != null && mine.ageMs > this.config.staleAfterMs) return null;
+        if (mine.ageMs != null && mine.ageMs > this.config.failureTimeoutMs) return null;
         if (mine.pid == null) return null;
         return Number(mine.pid) === process.pid ? null : mine;
     }
 
-    /** The static plan for the configured node list. */
+    /** The deterministic plan for the configured node list. */
     plan() {
         const plan = planAssignment({
             shardCount: this.config.shardCount,
@@ -81,17 +79,28 @@ class ShardCoordinator {
         return shardsFor(this.plan().plan, this.role);
     }
 
+    preferredRoleFor(plan, shardId) {
+        for (const [role, shards] of Object.entries(plan.plan || {})) {
+            if (shards.includes(shardId)) return role;
+        }
+        return null;
+    }
+
     /**
-     * Claim this node's share (and take over shards from nodes that stopped
-     * renewing). Safe to call repeatedly — it is the coordinator tick.
-     *
-     * @returns {Promise<{ shardIds: number[], plan: object, owned: number[], takenOver: number[], released: number[], reason: string }>}
+     * Reconcile this node's ownership with the fleet. Safe to call repeatedly.
+     * Renews the shards we keep, claims the shards the plan gives us, requests
+     * handovers for preferred shards held by a temporary owner, and releases
+     * shards we should no longer serve.
      */
     async claim() {
         const plan = this.plan();
         const desired = shardsFor(plan.plan, this.role);
-        if (!desired.length) {
-            return { shardIds: [], plan, owned: [], takenOver: [], released: [], reason: 'not_in_plan' };
+        if (!desired.length && !this._owned.length) {
+            return {
+                shardIds: [], plan, owned: [], takenOver: [], released: [],
+                added: [], removed: [], handovers: [], failovers: [], capacityExhausted: [],
+                epochs: {}, reason: 'not_in_plan', changed: false,
+            };
         }
 
         const [assignments, nodes] = await Promise.all([
@@ -99,99 +108,229 @@ class ShardCoordinator {
             this.store.listNodes(),
         ]);
 
-        const owners = new Map(assignments.map(row => [row.shardId, row]));
-        const liveNodes = nodes.filter(n => n.ageMs != null && n.ageMs <= this.config.staleAfterMs);
-        const liveByRole = new Map(liveNodes.map(n => [n.role, n]));
-        const liveRoles = new Set(liveNodes.map(n => n.role));
-        const deadPeers = this.config.nodes.filter(role => role !== this.role && !liveRoles.has(role)).length;
+        const assignmentByShard = new Map(assignments.map(row => [row.shardId, row]));
+        const ownedNow = new Set(assignments.filter(row => row.ownerRole === this.role).map(row => row.shardId));
+        // This process is alive by definition, even before its first heartbeat
+        // has been written. Treat the local row as fresh and (until the
+        // heartbeat publishes stable_since) not yet recovery-stable, so an
+        // initial claim works while a post-restart reclaim still waits.
+        const selfRow = nodes.find(row => row.role === this.role);
+        // If the heartbeat is from THIS process, merge in the shards we have
+        // claimed but not yet published (the heartbeat is up to 30s old). If it
+        // is from a PREVIOUS process with the same role, trust its published
+        // list — that is how a restarted node releases the larger share it no
+        // longer serves.
+        const selfIsThisProcess = selfRow && Number(selfRow.pid) === process.pid;
+        const selfRowStale = !selfRow || (Number(selfRow.ageMs) || 0) > this.config.failureTimeoutMs;
+        const selfHasPublished = selfRow && Array.isArray(selfRow.shardIds);
+        const selfServedIds = selfHasPublished
+            ? (selfIsThisProcess
+                ? [...new Set([...selfRow.shardIds, ...ownedNow, ...this._owned])]
+                : [...selfRow.shardIds])
+            : (selfRowStale ? [] : [...new Set([...ownedNow, ...this._owned])]);
+        const effectiveNodes = nodes.filter(row => row.role !== this.role).concat([{
+            role: this.role,
+            nodeName: this.nodeName,
+            ageMs: 0,
+            shardIds: selfServedIds,
+            stableSinceAgeMs: selfRow && selfRow.stableSinceAgeMs != null ? selfRow.stableSinceAgeMs : 0,
+            maxShards: (selfRow && selfRow.maxShards) || this.config.maxPerNode,
+            cpuPercent: selfRow ? selfRow.cpuPercent : null,
+            ramMB: selfRow ? selfRow.ramMB : null,
+            ramTotalMB: selfRow ? selfRow.ramTotalMB : null,
+        }]);
+        const fleet = planFleet({ assignments, nodes: effectiveNodes, plan, config: this.config });
+        const myState = fleet.states.get(this.role)
+            || { accepting: false, maxShards: this.config.maxPerNode, shardCount: ownedNow.size };
 
-        // Healthy fleet: stick to the plan share (plus one slot of slack).
-        // A peer is down: absorb its shards, otherwise those guilds go unserved.
-        const limit = deadPeers > 0 ? this.config.shardCount : this.config.maxPerNode;
-
-        const candidates = [];
-        // Takeover requires TWO signals: the shard lease has lapsed AND the
-        // owning node is no longer heartbeating. A live node whose lease lapsed
-        // (e.g. one missed renew) keeps its shards — the coordinator never
-        // preempts a running owner, which is what makes duplicate ownership
-        // impossible.
-        const isAbandoned = (row) => {
-            if (row.ownerRole === this.role) return false;
-            const leaseLapsed = row.ageMs == null || row.ageMs > this.config.staleAfterMs;
-            if (!leaseLapsed) return false;
-            // The lease is the contract: a node renews every shard it actually
-            // serves on each heartbeat. A lapsed lease therefore means the
-            // owner is not serving it — even when the process is still alive.
-            // `shard_ids` on the heartbeat makes that explicit, so a node that
-            // restarted with a smaller share releases its old shards instead of
-            // blocking its peers forever.
-            const owner = liveByRole.get(row.ownerRole);
-            if (!owner) return true;
-            // Unknown (never published) → assume it is serving: never steal a
-            // shard from a live node we cannot see into. An empty list is an
-            // explicit "I serve nothing", which is safe to reclaim.
-            if (owner.shardIds == null) return false;
-            return !owner.shardIds.includes(row.shardId);
-        };
-
-        for (const shardId of desired) {
-            const owner = owners.get(shardId);
-            if (!owner || owner.ownerRole === this.role) candidates.push({ shardId, takeover: false });
-            else if (isAbandoned(owner)) candidates.push({ shardId, takeover: true });
-        }
-        // A dead peer's shards are worth serving even when they are outside our
-        // plan share, as long as we stay under the limit.
-        for (const row of assignments) {
-            if (!isAbandoned(row)) continue;
-            if (!candidates.some(c => c.shardId === row.shardId)) candidates.push({ shardId: row.shardId, takeover: true });
-        }
-        candidates.sort((a, b) => Number(a.takeover) - Number(b.takeover) || a.shardId - b.shardId);
-
-        const owned = [];
-        const takenOver = [];
-        for (const candidate of candidates) {
-            if (owned.length >= limit) break;
-            const won = await this.store.claim(candidate.shardId, {
-                role: this.role,
-                nodeName: this.nodeName,
-                staleAfterMs: this.config.staleAfterMs,
-            });
-            if (won) {
-                owned.push(candidate.shardId);
-                if (candidate.takeover) takenOver.push(candidate.shardId);
+        // 1. Request handovers for preferred shards a temporary owner is holding.
+        const requested = [];
+        if (this.config.failoverEnabled) {
+            for (const handover of fleet.handovers) {
+                if (handover.toRole !== this.role) continue;
+                this._recovering.add(handover.shardId);
+                const ok = await this.store.requestHandover(handover.shardId, {
+                    fromRole: handover.fromRole,
+                    toRole: this.role,
+                }).catch(() => false);
+                if (ok) requested.push(handover);
             }
         }
 
-        // Drop anything we still hold that we did not win in this round.
-        const stale = this._owned.filter(id => !owned.includes(id));
-        if (stale.length) {
-            await this.store.release(stale, { role: this.role }).catch(() => {});
+        // 2. Work out which target shards this node may claim.
+        const targets = [];
+        for (const [shardId, targetRole] of fleet.targets.entries()) {
+            if (targetRole !== this.role) continue;
+            const row = assignmentByShard.get(shardId);
+            if (row && row.ownerRole === this.role) continue; // already ours: renew only
+            if (row && row.ownerRole !== this.role) {
+                const ownerState = fleet.states.get(row.ownerRole);
+                const leaseLapsed = row.ageMs == null || row.ageMs > this.config.leaseMs;
+                const ownerAlive = ownerState && ownerState.alive;
+                const ownerServing = !ownerState || !Array.isArray(ownerState.shardIds)
+                    || ownerState.shardIds.includes(shardId);
+                // A live owner that is actually serving keeps its shard until it
+                // releases (handover). An owner that is alive but whose own
+                // heartbeat says it does not serve this shard has a stale row;
+                // once its lease lapses the shard is reclaimable.
+                if (ownerAlive && ownerServing) continue;
+                if (!leaseLapsed) continue;
+            }
+            targets.push(shardId);
+        }
+        targets.sort((a, b) => a - b);
+
+        const capacityLeft = Math.max(0, (myState.maxShards || this.config.maxPerNode) - ownedNow.size);
+        let recoveryClaimsLeft = this.config.recoveryBatch;
+        const claimTargets = [];
+        for (const shardId of targets) {
+            if (claimTargets.length >= capacityLeft) break;
+            if (this._recovering.has(shardId)) {
+                if (recoveryClaimsLeft <= 0) continue;
+                recoveryClaimsLeft--;
+            }
+            claimTargets.push(shardId);
         }
 
-        // Also release rows this ROLE still owns but this process is not
-        // serving (a restart that came back with a smaller share, or a role the
-        // node adopted later). Without this the peer that the plan gives those
-        // shards to waits for the lease to lapse every single time.
-        // Only LAPSED rows: a second process that mistakenly shares this role
-        // must never release a shard its twin is actively serving.
+        const owned = [];
+        const added = [];
+        const takenOver = [];
+        const epochs = {};
+        const events = [];
+        for (const shardId of claimTargets) {
+            const row = assignmentByShard.get(shardId);
+            const preferredRole = this.preferredRoleFor(plan, shardId);
+            const reason = !row ? 'preferred'
+                : (row.ownerRole !== this.role && row.ownerRole ? 'failover' : 'preferred');
+            const claimed = await this.store.claim(shardId, {
+                role: this.role,
+                nodeName: this.nodeName,
+                preferredRole,
+                reason,
+                staleAfterMs: Math.max(this.config.leaseMs, this.config.failureTimeoutMs),
+            });
+            if (!claimed) continue;
+            owned.push(shardId);
+            added.push(shardId);
+            epochs[shardId] = claimed.epoch;
+            this._recovering.delete(shardId);
+            if (row && row.ownerRole && row.ownerRole !== this.role) {
+                takenOver.push(shardId);
+                events.push({
+                    type: 'failover', shardId, fromRole: row.ownerRole, toRole: this.role,
+                    reason: row.assignmentReason || 'owner_unhealthy',
+                });
+            }
+        }
+
+        // 3. Keep every shard we still own (renew) — including ones the recovery
+        //    batch limit deferred to a later tick.
+        const selfServes = (shardId) => selfServedIds.includes(shardId);
+        for (const shardId of ownedNow) {
+            if (owned.includes(shardId)) continue;
+            const row = assignmentByShard.get(shardId);
+            // A restarted process with a smaller share must not keep renewing
+            // rows it no longer serves.
+            if (row && row.ownerRole === this.role && selfServes(shardId)) {
+                owned.push(shardId);
+                epochs[shardId] = row.epoch;
+            }
+        }
+
+        // 4. Release shards we no longer serve.
+        const released = [];
+        const handoverReleases = [];
+        for (const handover of fleet.handovers) {
+            if (handover.fromRole !== this.role) continue;
+            if (handoverReleases.length >= this.config.recoveryBatch) break;
+            const toState = fleet.states.get(handover.toRole);
+            if (!toState || !toState.reclaimReady) continue;
+            handoverReleases.push(handover);
+        }
+        for (const handover of handoverReleases) {
+            await this.store.release([handover.shardId], { role: this.role }).catch(() => {});
+            const idx = owned.indexOf(handover.shardId);
+            if (idx >= 0) owned.splice(idx, 1);
+            delete epochs[handover.shardId];
+            released.push(handover.shardId);
+            events.push({
+                type: 'recovery', shardId: handover.shardId, fromRole: this.role,
+                toRole: handover.toRole, reason: 'preferred_recovery',
+            });
+        }
+        for (const release of fleet.releases) {
+            if (release.fromRole !== this.role) continue;
+            if (released.includes(release.shardId)) continue;
+            await this.store.release([release.shardId], { role: this.role }).catch(() => {});
+            const idx = owned.indexOf(release.shardId);
+            if (idx >= 0) owned.splice(idx, 1);
+            delete epochs[release.shardId];
+            released.push(release.shardId);
+        }
+        // Lapsed rows this role still owns but this process is not serving (a
+        // restart that came back with a smaller share). Only LAPSED rows: a
+        // second process that mistakenly shares this role must never release a
+        // shard its twin is actively serving.
         const orphaned = assignments
             .filter(row => row.ownerRole === this.role
                 && !owned.includes(row.shardId)
-                && (row.ageMs == null || row.ageMs > this.config.staleAfterMs))
+                && (row.ageMs == null || row.ageMs > this.config.leaseMs))
             .map(row => row.shardId);
         if (orphaned.length) {
             await this.store.release(orphaned, { role: this.role }).catch(() => {});
+            for (const shardId of orphaned) {
+                delete epochs[shardId];
+                if (!released.includes(shardId)) released.push(shardId);
+            }
         }
-        this._owned = owned.sort((a, b) => a - b);
 
-        const reason = !owned.length ? 'no_shards_available' : (takenOver.length ? 'takeover' : 'plan');
+        this._owned = owned.sort((a, b) => a - b);
+        this._epochs = new Map(Object.entries(epochs).map(([id, epoch]) => [Number(id), Number(epoch)]));
+        // Renew every shard we keep. Without this the lease lapses while the
+        // owner is perfectly healthy, and verification would eventually drop a
+        // shard that is still being served.
+        if (this._owned.length) {
+            await this.store.renew(this._owned, { role: this.role }).catch(() => {});
+        }
+
+        // 5. Diagnostics. Capacity exhaustion is logged once per shard per
+        //    minute, and only by the preferred node (one writer, no storm).
+        const now = Date.now();
+        for (const exhausted of fleet.capacityExhausted) {
+            if (exhausted.preferredRole && exhausted.preferredRole !== this.role) continue;
+            const last = this._lastCapacityEventAt.get(exhausted.shardId) || 0;
+            if (now - last < 60000) continue;
+            this._lastCapacityEventAt.set(exhausted.shardId, now);
+            this.logger.warn(`[SHARD] capacity exhausted for shard ${exhausted.shardId} — keeping existing ownership (preferred=${exhausted.preferredRole || '-'} current=${exhausted.currentRole || '-'}). Raise SHARD_MAX_PER_NODE or reduce per-node load.`);
+            events.push({
+                type: 'capacity_exhausted', shardId: exhausted.shardId,
+                fromRole: exhausted.currentRole || null,
+                toRole: exhausted.preferredRole || null,
+                reason: exhausted.reason,
+            });
+        }
+        for (const event of events) {
+            await this.store.recordEvent(event).catch(() => {});
+        }
+
+        const removed = [...ownedNow].filter(id => !this._owned.includes(id));
+        const reason = !this._owned.length
+            ? 'no_shards_available'
+            : (takenOver.length ? 'takeover' : (requested.length ? 'recovery_requested' : 'plan'));
         return {
             shardIds: [...this._owned],
             plan,
             owned: [...this._owned],
             takenOver,
-            released: stale,
+            released,
+            added,
+            removed,
+            handovers: requested,
+            failovers: fleet.failovers,
+            capacityExhausted: fleet.capacityExhausted,
+            epochs: Object.fromEntries(this._epochs),
             reason,
+            changed: added.length > 0 || removed.length > 0 || released.length > 0,
         };
     }
 
@@ -202,10 +341,48 @@ class ShardCoordinator {
         return [...this._owned];
     }
 
+    /**
+     * Verify that this node still owns the shards it is serving. Returns the
+     * shards that must be dropped (owner changed, epoch changed, or the lease
+     * expired). A DB read failure returns `{ ok: false }` and drops nothing:
+     * with the registry unreachable no new claim can succeed, so keeping the
+     * last verified ownership cannot create a duplicate.
+     */
+    async verifyOwnership(shardIds = this._owned) {
+        if (!shardIds.length) return { ok: true, lost: [] };
+        try {
+            const assignments = await this.store.listAssignments();
+            const byShard = new Map(assignments.map(row => [row.shardId, row]));
+            const lost = [];
+            for (const shardId of shardIds) {
+                const row = byShard.get(shardId);
+                if (!row) { lost.push(shardId); continue; }
+                if (row.ownerRole !== this.role) { lost.push(shardId); continue; }
+                const expected = this._epochs.get(shardId);
+                if (expected != null && Number(row.epoch) !== Number(expected)) { lost.push(shardId); continue; }
+                if (row.ageMs != null && row.ageMs > this.config.leaseMs * 2) { lost.push(shardId); }
+            }
+            return { ok: true, lost };
+        } catch (err) {
+            return { ok: false, lost: [], error: err.message };
+        }
+    }
+
+    /** Release specific shards (fencing, shard failure, gateway adopt failure). */
+    async releaseShards(shardIds = []) {
+        const ids = [...new Set(shardIds.map(Number).filter(Number.isInteger))];
+        if (!ids.length) return [];
+        this._owned = this._owned.filter(id => !ids.includes(id));
+        for (const id of ids) this._epochs.delete(id);
+        await this.store.release(ids, { role: this.role }).catch(() => {});
+        return ids;
+    }
+
     /** Release everything (graceful shutdown) so a peer can pick it up fast. */
     async release() {
         const held = [...this._owned];
         this._owned = [];
+        this._epochs.clear();
         if (held.length) await this.store.release(held, { role: this.role }).catch(() => {});
         return held;
     }
@@ -217,6 +394,36 @@ class ShardCoordinator {
             this.store.listNodes(),
         ]);
         const plan = this.plan();
+        // This process is alive by definition, even before its first heartbeat
+        // has been written. Treat the local row as fresh and (until the
+        // heartbeat publishes stable_since) not yet recovery-stable, so an
+        // initial claim works while a post-restart reclaim still waits.
+        const selfRow = nodes.find(row => row.role === this.role);
+        // If the heartbeat is from THIS process, merge in the shards we have
+        // claimed but not yet published (the heartbeat is up to 30s old). If it
+        // is from a PREVIOUS process with the same role, trust its published
+        // list — that is how a restarted node releases the larger share it no
+        // longer serves.
+        const selfIsThisProcess = selfRow && Number(selfRow.pid) === process.pid;
+        const selfRowStale = !selfRow || (Number(selfRow.ageMs) || 0) > this.config.failureTimeoutMs;
+        const selfHasPublished = selfRow && Array.isArray(selfRow.shardIds);
+        const selfServedIds = selfHasPublished
+            ? (selfIsThisProcess
+                ? [...new Set([...selfRow.shardIds, ...ownedNow, ...this._owned])]
+                : [...selfRow.shardIds])
+            : (selfRowStale ? [] : [...new Set([...ownedNow, ...this._owned])]);
+        const effectiveNodes = nodes.filter(row => row.role !== this.role).concat([{
+            role: this.role,
+            nodeName: this.nodeName,
+            ageMs: 0,
+            shardIds: selfServedIds,
+            stableSinceAgeMs: selfRow && selfRow.stableSinceAgeMs != null ? selfRow.stableSinceAgeMs : 0,
+            maxShards: (selfRow && selfRow.maxShards) || this.config.maxPerNode,
+            cpuPercent: selfRow ? selfRow.cpuPercent : null,
+            ramMB: selfRow ? selfRow.ramMB : null,
+            ramTotalMB: selfRow ? selfRow.ramTotalMB : null,
+        }]);
+        const fleet = planFleet({ assignments, nodes: effectiveNodes, plan, config: this.config });
         return {
             plan: plan.plan,
             order: plan.order,
@@ -224,25 +431,41 @@ class ShardCoordinator {
             assignments,
             nodes,
             owners: Object.fromEntries([...ownershipMap(plan.plan)].map(([shardId, role]) => [shardId, role])),
+            targets: Object.fromEntries(fleet.targets),
             owned: [...this._owned],
+            epochs: Object.fromEntries(this._epochs),
         };
     }
 }
 
 /**
  * In-memory store used by tests and by a single-process fallback. It models the
- * exact semantics of the Postgres store: an unexpired claim cannot be taken.
+ * exact semantics of the Postgres store: an unexpired claim cannot be taken,
+ * epochs increment on owner change, and the preferred owner survives failover.
  */
 class MemoryShardStore {
     constructor({ now = () => Date.now() } = {}) {
         this.now = now;
-        this.assignments = new Map(); // shardId -> { shardId, ownerRole, ownerNode, epoch, renewedAt }
-        this.nodes = new Map(); // role -> { role, nodeName, lastHeartbeat }
+        this.assignments = new Map();
+        this.nodes = new Map();
+        this.events = [];
     }
 
-    setNode(role, { nodeName = role, ageMs = 0, pid = null, shardIds = null } = {}) {
+    setNode(role, {
+        nodeName = role,
+        ageMs = 0,
+        pid = null,
+        shardIds = null,
+        stableSinceAgeMs = null,
+        maxShards = null,
+        cpuPercent = null,
+        ramMB = null,
+        ramTotalMB = null,
+    } = {}) {
         this.nodes.set(role, {
             role, nodeName, pid, shardIds,
+            stableSince: stableSinceAgeMs == null ? null : this.now() - stableSinceAgeMs,
+            maxShards, cpuPercent, ramMB, ramTotalMB,
             lastHeartbeat: this.now() - ageMs,
         });
         return this;
@@ -260,6 +483,12 @@ class MemoryShardStore {
             shardIds: n.shardIds == null ? null : [...n.shardIds],
             pid: n.pid,
             ageMs: Math.max(0, this.now() - n.lastHeartbeat),
+            stableSinceAgeMs: n.stableSince == null ? null : Math.max(0, this.now() - n.stableSince),
+            maxShards: n.maxShards,
+            cpuPercent: n.cpuPercent,
+            ramMB: n.ramMB,
+            ramTotalMB: n.ramTotalMB,
+            shardCount: n.shardIds == null ? null : n.shardIds.length,
         }));
     }
 
@@ -268,41 +497,75 @@ class MemoryShardStore {
             shardId: a.shardId,
             ownerRole: a.ownerRole,
             ownerNode: a.ownerNode,
+            preferredRole: a.preferredRole || null,
             epoch: a.epoch,
+            assignmentReason: a.assignmentReason || null,
+            recoveryStatus: a.recoveryStatus || null,
+            assignedAt: a.assignedAt,
             ageMs: Math.max(0, this.now() - a.renewedAt),
         }));
     }
 
-    async claim(shardId, { role, nodeName, staleAfterMs }) {
+    async claim(shardId, { role, nodeName, preferredRole = null, reason = 'preferred', staleAfterMs }) {
         const existing = this.assignments.get(shardId);
         if (existing && existing.ownerRole !== role && this.now() - existing.renewedAt <= staleAfterMs) {
-            return false;
+            return null;
         }
         const sameOwner = existing && existing.ownerRole === role;
-        this.assignments.set(shardId, {
+        const row = {
             shardId,
             ownerRole: role,
             ownerNode: nodeName,
-            // Fencing epoch: bumped only when a DIFFERENT node takes the shard,
-            // so a re-claim by the owner is not churn.
+            preferredRole: (existing && existing.preferredRole) || preferredRole || role,
             epoch: sameOwner ? existing.epoch : (existing?.epoch || 0) + 1,
+            assignmentReason: sameOwner ? (existing.assignmentReason || reason) : reason,
+            recoveryStatus: sameOwner ? (existing.recoveryStatus || null) : null,
+            assignedAt: sameOwner ? existing.assignedAt : this.now(),
             renewedAt: this.now(),
-        });
-        return true;
+        };
+        this.assignments.set(shardId, row);
+        return { ok: true, shardId, ownerRole: role, epoch: row.epoch };
     }
 
     async renew(shardIds, { role }) {
+        let count = 0;
         for (const shardId of shardIds) {
             const row = this.assignments.get(shardId);
-            if (row && row.ownerRole === role) row.renewedAt = this.now();
+            if (row && row.ownerRole === role) { row.renewedAt = this.now(); count++; }
         }
+        return count;
     }
 
     async release(shardIds, { role }) {
+        let count = 0;
         for (const shardId of shardIds) {
             const row = this.assignments.get(shardId);
-            if (row && row.ownerRole === role) this.assignments.delete(shardId);
+            if (!row || row.ownerRole !== role) continue;
+            // Keep the row (and its epoch) so a later claim increments the
+            // fencing generation instead of restarting at 1. An empty owner
+            // means "unowned"; the preferred owner is preserved.
+            row.ownerRole = '';
+            row.ownerNode = '';
+            row.recoveryStatus = null;
+            row.renewedAt = 0;
+            count++;
         }
+        return count;
+    }
+
+    async requestHandover(shardId, { fromRole, toRole }) {
+        const row = this.assignments.get(shardId);
+        if (!row || row.ownerRole !== fromRole || row.ownerRole === toRole) return false;
+        row.recoveryStatus = 'requested';
+        return true;
+    }
+
+    async recordEvent(event) {
+        this.events.push({ ...event, at: this.now() });
+    }
+
+    async listEvents(limit = 50) {
+        return this.events.slice(-limit).reverse();
     }
 }
 

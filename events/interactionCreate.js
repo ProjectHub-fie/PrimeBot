@@ -2,6 +2,7 @@ const { safeReply, safeExecute, scheduleComponentExpiry } = require('../utils/st
 const interactionDebugger = require('../utils/interactionDebugger');
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } = require('discord.js');
 const config = require('../config');
+const { getFleetGuildCount } = require('../utils/fleetStats');
 const betaManager = require('../utils/betaManager');
 const { isBetaFeature } = require('../utils/betaFeatureMatcher');
 const { logEvent } = require('../utils/serverLogger');
@@ -787,7 +788,7 @@ module.exports = {
                         let successCount = 0;
                         let failCount = 0;
                         let skippedOptOut = 0;
-                        let totalGuilds = client.guilds.cache.size;
+                        let totalGuilds = getFleetGuildCount(client) || client.guilds.cache.size;
 
                         // Get count of receptive servers
                         const receptiveServers = client.serverSettingsManager ?

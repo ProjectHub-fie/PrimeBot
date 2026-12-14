@@ -148,11 +148,30 @@ module.exports = {
         // new poll/giveaway is created — see notifyActivity()).
         const { AdaptivePoller } = require('../utils/adaptivePoller');
 
+        // Fleet-wide sweeps must run on ONE node at a time. In active-active mode
+        // every node has a client, so without this lease each sweep would run
+        // (and potentially announce) on all of them. If the lease database is
+        // unreachable, fall back to a local run so a sweep is never lost.
+        const runSingletonSweep = async (name, fn) => {
+            try {
+                const { runGlobalJob } = require('../utils/sharding/globalJobs');
+                const owner = `${process.env.NODE_ROLE || 'local'}:${process.pid}`;
+                const result = await runGlobalJob(name, { owner, ttlMs: 120000 }, fn);
+                if (!result.ran && result.error) {
+                    console.warn(`[SHARD] ${name} lease unavailable (${result.error}) — running locally.`);
+                    await fn();
+                }
+            } catch (err) {
+                console.warn(`[SHARD] ${name} coordination failed (${err.message}) — running locally.`);
+                await fn();
+            }
+        };
+
         if (client.livePollManager) {
             console.log('Poll checking system started.');
             client._livePollPoller = new AdaptivePoller({
                 name: 'LIVE POLLS',
-                task: () => client.livePollManager.checkExpiredPolls(),
+                task: () => runSingletonSweep('live_polls_sweep', () => client.livePollManager.checkExpiredPolls()),
                 initialMs: 60000,
             });
             client._livePollPoller.start();
@@ -163,7 +182,7 @@ module.exports = {
             console.log('Live giveaway checking system started.');
             client._liveGiveawayPoller = new AdaptivePoller({
                 name: 'LIVE GIVEAWAYS',
-                task: () => client.liveGiveawayManager.checkExpiredGiveaways(),
+                task: () => runSingletonSweep('live_giveaways_sweep', () => client.liveGiveawayManager.checkExpiredGiveaways()),
                 initialMs: 60000,
             });
             client._liveGiveawayPoller.start();

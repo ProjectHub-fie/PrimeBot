@@ -2559,28 +2559,102 @@ path was used. A client without a REST layer keeps the old gateway-only behaviou
 to Unicode, the owning node makes zero REST calls, both nodes resolve identical
 ids).
 
-### Shard assignment: STATIC by default (`SHARD_MODE`)
+### Active-active sharding (DEFAULT) + temporary failover and recovery (`SHARD_MODE`)
 
-`SHARD_MODE=static` (the default) — each host serves the shards its `NODE_ROLE`
-owns, computed locally from `SHARD_COUNT` + `SHARD_NODES` + `NODE_ROLE` via
-`planAssignment()`. There is **no** shard table, no claim, no lease, no renew
-timer and no role negotiation, so nothing (a coordinator outage, an empty
-assignment table, a stale lease) can leave a node standing by. `sn1/sn2/sn3`
-with `SHARD_COUNT=3` → shards `0/1/2`.
+The intended architecture is **ACTIVE-ACTIVE**. Every healthy host serves its
+own disjoint slice of Discord shards at the same time. A failed host's shards
+are temporarily reassigned to the remaining healthy hosts (capacity-aware and
+distributed), and handed back automatically when the failed host returns and has
+been stable for `SHARD_RECOVERY_STABILITY_MS`.
 
-`SHARD_MODE=dynamic` keeps the claim-based coordinator (`bot_shard_assignment`,
-`ShardCoordinator`, lease renew, fail-open `serveAllShards()`); use it only if
-shards must move between hosts at runtime, and then the SEASON database has to
-be reachable on every node.
-
-Both modes still publish the failover heartbeat (`bot_node_status`), so `$stats`
-and the dashboard keep showing per-node telemetry — that is reporting only and
-never gates serving.
+- **Modes:** `SHARD_MODE=active-active` (default; `dynamic` is a
+  backwards-compatible alias) uses the claim-based coordinator. `SHARD_MODE=static`
+  keeps the legacy single-active priority failover (one host serves every shard,
+  the others stand by). Both still publish `bot_node_status` telemetry.
+- **Deterministic preferred plan:** `utils/sharding/assignment.js`
+  `planAssignment()` maps every shard to a preferred role from `SHARD_COUNT`,
+  `SHARD_NODES` and the strategy (`balanced` / `contiguous` / `least-shards`).
+  Every host computes the same plan from the same inputs. The preferred owner is
+  stored in `bot_shard_assignment.preferred_role` and is **never overwritten** by
+  a failover.
+- **Shared registry:** `bot_shard_assignment(shard_id PK, owner_role,
+  owner_node, preferred_role, epoch, assignment_reason, recovery_status,
+  assigned_at, renewed_at)` lives on the SEASON pool next to
+  `bot_node_status` (`SEASON_DATABASE_URL` → `FALLBACK_DATABASE_URL` →
+  `DATABASE_URL`). `utils/sharding/store.js` is the only SQL layer. Claims are
+  one atomic upsert; a live owner is never preempted. `epoch` is a fencing token
+  that increments only when the owner changes and **survives release/reclaim**
+  (release keeps the row with an empty `owner_role`, it does not DELETE it).
+- **Leases / heartbeats:** each host renews every shard it serves on every
+  `claim()`/reconcile tick (`SHARD_LEASE_MS`, default 90s). A shard is only
+  taken over when its lease has lapsed **and** the owner is genuinely unhealthy
+  (`bot_node_status` heartbeat older than `SHARD_FAILURE_TIMEOUT_MS`, default
+  90s). An alive owner that still serves a shard is never stolen from. A brief
+  heartbeat gap is not a failure.
+- **Capacity-aware failover:** `utils/sharding/fleetPlan.js` `planFleet()` is a
+  pure planner over one shared snapshot. It distributes a failed node's shards
+  over the healthy survivors by load (shard count / `SHARD_MAX_PER_NODE`, CPU,
+  RAM), not all onto the first node. If no survivor has capacity it reports
+  `capacityExhausted` and keeps existing healthy ownership (never overloads /
+  cascades). `SHARD_MAX_PER_NODE=0` means `SHARD_COUNT` (no artificial cap).
+- **Controlled recovery:** a returning node is **not** immediately given its
+  preferred shards. It must be alive and stable for
+  `SHARD_RECOVERY_STABILITY_MS` (`stable_since` on `bot_node_status`, reset
+  after a heartbeat gap). The preferred node calls `requestHandover()`; the
+  temporary owner releases first; then the preferred node claims. Only one node
+  can ever connect a shard. `SHARD_RECOVERY_BATCH` limits how many preferred
+  shards are reclaimed per tick.
+- **Gateway runtime adoption:** `utils/sharding/gateway.js` adds/removes shards
+  on a live discord.js client via `client.ws.shards`/the sharding strategy.
+  `utils/sharding/runtime.js` reconciles ownership every
+  `SHARD_RECONCILE_INTERVAL_MS` (default 30s), applies the desired set, verifies
+  ownership (fencing), and releases a shard it cannot adopt. A shard whose
+  gateway cannot connect is released for a healthy peer; an unrecoverable
+  `shardDisconnect` releases that shard immediately (`noteShardFailure`).
+  `index.js` applies the claimed shard set **before** `client.login()` and
+  starts the reconcile loop after login.
+- **Boot race:** an unowned shard stays reserved for its preferred node unless
+  that node is **known dead**. This prevents the first host to boot from
+  grabbing the whole shard set before its peers have written a heartbeat.
+- **Split-brain protection:** atomic claim + lease + fencing epoch + ownership
+  verification. If ownership cannot be verified (DB read failure), the node
+  keeps its last verified set and drops nothing — no new claim can succeed while
+  the registry is unreachable, so no duplicate can be created.
+- **Status:** `$stats` and the public `/stats` page show Cluster 1/2/3, active /
+  unhealthy / recovering / offline, current and preferred shards, temporary
+  (transferred) shard count, ownership generation, capacity, last heartbeat, CPU
+  and RAM, plus recent failover/recovery events. A node is not shown Active just
+  because its process is running — it must own shards.
+- **Background jobs:** `utils/sharding/globalJobs.js`:
+  - per-shard: `isGuildOwnedBy(client, guildId)` before acting on a guild;
+  - fleet-wide singleton: `runGlobalJob(name, { owner }, fn)` — an atomic lease
+    in `bot_global_job_lock` elects exactly one runner, with TTL recovery;
+  - idempotent work (PrimeX ledger, daily claims) already uses DB transactions +
+    idempotency keys and must not be replaced with in-memory checks.
+- **Config (all optional):** `SHARD_MODE`, `SHARD_COUNT`, `SHARD_NODES`,
+  `NODE_ROLE`, `SHARD_STRATEGY`, `SHARD_LEASE_MS`,
+  `SHARD_HEARTBEAT_INTERVAL_MS`, `SHARD_FAILURE_TIMEOUT_MS`,
+  `SHARD_RECOVERY_STABILITY_MS`, `SHARD_RECOVERY_BATCH`,
+  `SHARD_REASSIGN_POLICY`, `SHARD_MAX_PER_NODE`, `SHARD_MAX_CPU_PCT`,
+  `SHARD_MAX_RAM_PCT`, `SHARD_ADD_DELAY_MS`,
+  `SHARD_RECONCILE_INTERVAL_MS`, `SHARD_FAILOVER_ENABLED`,
+  `SHARD_FAIL_OPEN`.
+- **Migration / rollback:** `migrations/0041_active_active_sharding.sql` is
+  idempotent (adds `preferred_role`, `assignment_reason`, `recovery_status`,
+  `bot_shard_events`, `stable_since`, `max_shards`, `bot_global_job_lock`).
+  Rollback: set `SHARD_MODE=static` on every host (the legacy single-active path
+  remains fully functional); no data is deleted and the new tables are ignored.
+- **Tests:** `tests/shardingActiveActive.test.js` (all nodes online, each single
+  node offline, two offline, return/recovery, repeated crashes, network blip,
+  expired lease, claim race, recovery + simultaneous failure, capacity
+  exhaustion, gateway failure, singleton job, PrimeX consistency, preferred vs
+  temporary ownership), plus the existing `tests/sharding.test.js`,
+  `tests/shardingConvergence.test.js`, `tests/shardStaticMode.test.js`,
+  `tests/staticFailover.test.js`.
 
 `utils/nodeIdentity.js` `normalizeNodeRole()` keeps an **unrecognised** role
 instead of defaulting to `sn1`: a typo used to make two hosts serve the same
-shards (every command running twice). An unknown role now owns nothing in the
-static plan and logs why.
+shards (every command running twice). An unknown role owns nothing and logs why.
 
 ## Giveaway upgrade — animated application emojis, DB-backed entries, exactly-once ending
 

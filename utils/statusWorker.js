@@ -285,8 +285,10 @@ function summarizeFleet(nodes) {
     const offline = list.filter(n => !n.online && n.status !== 'never').length;
     const unknown = list.filter(n => n.status === 'never').length;
     const stale = list.filter(n => n.status === 'stale').length;
+    const temporary = list.reduce((sum, n) => sum + (Number(n.transferredShards) || 0), 0);
     return {
         total: list.length,
+        temporary,
         online,
         healthy,
         active,
@@ -308,7 +310,7 @@ function summarizeFleet(nodes) {
  * @param {Array} pulses  per-node pulses from monitorDb.getNodePulses()
  * @param {object} lease  failover lease ({ activeNodeId } or legacy { holder })
  */
-function evaluateState(pulses, lease) {
+function evaluateState(pulses, lease, { assignments = [], capacity = [] } = {}) {
     const pulsesArr = Array.isArray(pulses) ? pulses : [];
     const leaseInfo = normalizeLease(lease);
     // A stale lease (the holder stopped renewing) says nothing about who is
@@ -330,6 +332,30 @@ function evaluateState(pulses, lease) {
     }
     for (const role of NODE_ROLES) if (!(role in byRole)) byRole[role] = null;
     const activeRoleFromLease = leaseFresh ? (leaseInfo.activeRole || null) : null;
+
+    // Preferred vs current shard ownership (active-active failover). The
+    // registry is the source of truth: a shard whose preferred owner is not its
+    // current owner is a TEMPORARY assignment.
+    const preferredByShard = new Map();
+    const generationByRole = new Map();
+    const temporaryByRole = new Map();
+    const reasonByRole = new Map();
+    const recoveryByRole = new Map();
+    for (const row of assignments || []) {
+        const shardId = Number(row.shardId);
+        if (!Number.isInteger(shardId)) continue;
+        const ownerRole = String(row.ownerRole || '').toLowerCase();
+        const preferredRole = row.preferredRole ? String(row.preferredRole).toLowerCase() : ownerRole;
+        preferredByShard.set(shardId, preferredRole);
+        generationByRole.set(ownerRole, Math.max(generationByRole.get(ownerRole) || 0, Number(row.epoch) || 0));
+        if (preferredRole !== ownerRole) {
+            if (!temporaryByRole.has(ownerRole)) temporaryByRole.set(ownerRole, []);
+            temporaryByRole.get(ownerRole).push(shardId);
+        }
+        if (row.assignmentReason) reasonByRole.set(ownerRole, row.assignmentReason);
+        if (row.recoveryStatus) recoveryByRole.set(ownerRole, row.recoveryStatus);
+    }
+    const capacityByRole = new Map((capacity || []).map(row => [String(row.role || '').toLowerCase(), row]));
 
     const isNodeActive = (p) => {
         if (!p) return false;
@@ -365,6 +391,15 @@ function evaluateState(pulses, lease) {
             // Active-active telemetry for the dashboard card: which shards this
             // cluster owns and what serving them costs.
             shardIds: Array.isArray(p?.shardIds) ? p.shardIds.map(Number).filter(Number.isInteger) : [],
+            preferredShards: [...preferredByShard.entries()]
+                .filter(([, pref]) => pref === role).map(([shardId]) => shardId).sort((a, b) => a - b),
+            temporaryShards: [...(temporaryByRole.get(role) || [])].sort((a, b) => a - b),
+            transferredShards: (temporaryByRole.get(role) || []).length,
+            generation: generationByRole.get(role) || null,
+            assignmentReason: reasonByRole.get(role) || null,
+            recoveryStatus: recoveryByRole.get(role) || null,
+            capacity: capacityByRole.get(role)?.maxShards ?? null,
+            stableSinceAgeMs: capacityByRole.get(role)?.stableSinceAgeMs ?? null,
             guildCount: p?.guildCount == null ? null : Number(p.guildCount),
             cpuPercent: p?.cpuPercent == null ? null : Number(p.cpuPercent),
             ramMB: p?.resource?.memoryMB == null ? null : Number(p.resource.memoryMB),

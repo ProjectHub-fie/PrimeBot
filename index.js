@@ -17,11 +17,11 @@ require('dotenv').config();
 // exactly as before (single process, optional single-active failover).
 const { createShardRuntime } = require('./utils/sharding/runtime');
 const shardRuntime = createShardRuntime();
-// Active-active sharding is ONLY the dynamic coordinator. Static mode (the
-// default, and the intended architecture) is single-active priority failover:
-// exactly ONE node serves Discord at a time and that node runs the full shard
-// set. `SHARD_COUNT` tells the serving node how many Discord shards to open — it
-// must never silently turn static mode into active-active.
+// ACTIVE-ACTIVE is the default: every healthy node serves its preferred shard
+// slice at the same time, the coordinator (utils/sharding/*) guarantees one
+// owner per shard, and a failed node's shards are temporarily reassigned to the
+// remaining healthy nodes. Static mode is the legacy single-active fallback:
+// exactly ONE node serves the full shard set and the others stand by.
 const SHARDING_ENABLED = shardRuntime.enabled && !shardRuntime.config.isStatic;
 const STATIC_SHARD_COUNT = shardRuntime.enabled && shardRuntime.config.isStatic
     ? shardRuntime.config.shardCount
@@ -46,7 +46,8 @@ const IS_SECONDARY = process.env.BOT_FAILOVER_ENABLED !== 'false' &&
 if (SHARDING_ENABLED) {
     console.log(
         `[SHARD] Active-active sharding enabled: ${shardRuntime.config.shardCount} shards across ${shardRuntime.config.nodes.join(', ')} `
-        + `(role=${shardRuntime.identity.role}, mode=${shardRuntime.config.mode}, strategy=${shardRuntime.config.strategy}).`,
+        + `(role=${shardRuntime.identity.role}, mode=${shardRuntime.config.mode}, strategy=${shardRuntime.config.strategy}, `
+        + `failover=${shardRuntime.config.failoverEnabled ? 'on' : 'off'}, recovery-stability=${Math.round(shardRuntime.config.recoveryStabilityMs / 1000)}s).`,
     );
     shardRuntime.checkStore().then((check) => {
         if (check.ok) console.log('[SHARD] Shard store ready (bot_shard_assignment).');
@@ -754,10 +755,16 @@ global.client = client;
 // DB lease; if we no longer hold it we call stepDown() before discord.js can
 // reconnect us and create double-interaction.
 client.on('shardDisconnect', async (closeEvent, shardId) => {
-    // Active-active: ownership is per shard and enforced by the coordinator, so
-    // a disconnect is a reconnect concern (discord.js handles it), never a
-    // reason to step down and drop the shards this node legitimately owns.
-    if (SHARDING_ENABLED) return;
+    // Active-active: discord.js only emits shardDisconnect for UNRECOVERABLE
+    // close codes (auth/sharding/intents), so this shard will not come back on
+    // its own. Release its ownership immediately so a healthy peer can serve
+    // it; this process stays alive and re-claims later.
+    if (SHARDING_ENABLED) {
+        if (steppingDown) return;
+        const code = closeEvent && closeEvent.code ? closeEvent.code : 'unknown';
+        await shardRuntime.noteShardFailure(shardId, `close_${code}`).catch(() => {});
+        return;
+    }
     if (!failoverEnabled || !global.botActive) return;
     // Pause further interaction handling immediately while we verify the lease.
     // Setting botActive=false stops the TOKEN_INVALID handler from treating
@@ -993,6 +1000,12 @@ async function connectBot(leaseAlreadyAcquired = false) {
                 }
             }
             shardRuntime.applyToClient(client);
+            // Publish the claimed shards and start renewing BEFORE the (possibly
+            // slow) gateway handshake. Otherwise a login that takes longer than
+            // the failure timeout makes peers think this node died and reassign
+            // its shards — then this node connects them too (duplicate owner).
+            startShardHeartbeat();
+            shardRuntime.startLoop({ getClient: () => client });
             console.log(`[SHARD] Connecting with shards ${shardRuntime.shardIds.join(',')} of ${shardRuntime.config.shardCount}.`);
         } else if (failoverEnabled && !leaseAlreadyAcquired) {
             const lease = await nodeFailover.acquireLease(nodeFailover.NODE_ROLE, nodeFailover.NODE_NAME);
@@ -1043,7 +1056,20 @@ async function connectBot(leaseAlreadyAcquired = false) {
         if (SHARDING_ENABLED) {
             // ── Active-active: publish shards + telemetry, renew ownership ──
             startShardHeartbeat();
-            shardRuntime.startLoop({ getClient: () => client });
+            shardRuntime.startLoop({
+                getClient: () => client,
+                onReconcile: (result) => {
+                    if (result.added && result.added.length) {
+                        console.log(`[SHARD] Adopted shard(s) ${result.added.join(',')} (${result.reason}).`);
+                    }
+                    if (result.released && result.released.length) {
+                        console.log(`[SHARD] Released shard(s) ${result.released.join(',')} (${result.reason}).`);
+                    }
+                    if (result.lost && result.lost.length) {
+                        console.warn(`[SHARD] Dropped superseded shard(s) ${result.lost.join(',')}.`);
+                    }
+                },
+            });
             const shards = shardRuntime.shardIds;
             console.log(`[SHARD] Serving shards ${shards.join(',')} (${shards.length}/${shardRuntime.config.shardCount}) as ${shardRuntime.identity.role}.`);
             wh.send({
@@ -1081,7 +1107,10 @@ async function connectBot(leaseAlreadyAcquired = false) {
         steppingDown = false; // clear any stale flag from a previous cycle
         reconnectAttempt = 0; // successful login — reset the backoff schedule
         gatewayLostSince = null;
-        startActiveGatewayWatchdog();
+        // Active-active has its own per-shard gateway watchdog (runtime
+        // reconcile). The single-active whole-process watchdog would kill a
+        // node that is still serving its other shards.
+        if (!SHARDING_ENABLED) startActiveGatewayWatchdog();
     } catch (error) {
         connectingBot = false;
         console.error('[ERROR] Failed to login to Discord:', error);
@@ -1103,6 +1132,13 @@ async function connectBot(leaseAlreadyAcquired = false) {
         // retry reused a destroyed manager and could never recover. Install a
         // fresh one before the next attempt.
         resetWebSocketManager();
+        if (SHARDING_ENABLED) {
+            // Never hold shard ownership while this node has no gateway: that
+            // blocks healthy peers from serving the shards. Release and let the
+            // standby loop retry once the gateway can connect.
+            const released = await shardRuntime.release().catch(() => []);
+            if (released.length) console.warn(`[SHARD] Released shard(s) ${released.join(',')} after a failed connection so healthy peers can serve.`);
+        }
         if (heldLease) {
             // NEVER keep the active lease while this node has no gateway: that is
             // "Active / No gateway", and it blocks every healthy peer from taking
@@ -1110,6 +1146,13 @@ async function connectBot(leaseAlreadyAcquired = false) {
             console.warn('[FAILOVER] Releasing the active lease after a failed connection so a healthy peer can take over.');
             await nodeFailover.releaseLease(nodeFailover.NODE_NAME, nodeFailover.NODE_ROLE).catch(() => {});
             heldLease = false;
+        }
+        if (SHARDING_ENABLED) {
+            // Active-active retry loop: re-claim shards and try to connect again.
+            // The single-active standby monitor is lease based and must not run.
+            standbyKeepAlive.arm();
+            startShardStandby('login_failed');
+            return;
         }
         if (failoverEnabled) {
             // The standby monitor is the retry loop (every ~10s). Returning here

@@ -396,6 +396,65 @@ async function getFailoverLease() {
     };
 }
 
+/**
+ * Shard ownership registry rows (active-active sharding). Read from the SEASON
+ * pool because `bot_shard_assignment` lives next to `bot_failover_lock`.
+ * A missing table degrades to `[]` — the status page must never 500.
+ */
+async function getShardAssignments() {
+    const res = await seasonPool.query(`
+        SELECT shard_id, owner_role, owner_node, preferred_role, epoch,
+               assignment_reason, recovery_status, assigned_at,
+               EXTRACT(EPOCH FROM (NOW() - renewed_at)) * 1000 AS age_ms
+        FROM bot_shard_assignment
+        ORDER BY shard_id
+    `).catch(() => ({ rows: [] }));
+    return (res.rows || []).map(row => ({
+        shardId: Number(row.shard_id),
+        ownerRole: String(row.owner_role || '').toLowerCase(),
+        ownerNode: row.owner_node,
+        preferredRole: row.preferred_role ? String(row.preferred_role).toLowerCase() : null,
+        epoch: Number(row.epoch) || 0,
+        assignmentReason: row.assignment_reason || null,
+        recoveryStatus: row.recovery_status || null,
+        assignedAt: row.assigned_at || null,
+        ageMs: row.age_ms == null ? null : Math.round(Number(row.age_ms)),
+    }));
+}
+
+async function getShardEvents(limit = 30) {
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 30));
+    const res = await seasonPool.query(`
+        SELECT event_type, shard_id, from_role, to_role, reason, detail, created_at
+        FROM bot_shard_events
+        ORDER BY created_at DESC
+        LIMIT $1
+    `, [safeLimit]).catch(() => ({ rows: [] }));
+    return (res.rows || []).map(row => ({
+        type: row.event_type,
+        shardId: row.shard_id == null ? null : Number(row.shard_id),
+        fromRole: row.from_role ? String(row.from_role).toLowerCase() : null,
+        toRole: row.to_role ? String(row.to_role).toLowerCase() : null,
+        reason: row.reason || null,
+        detail: row.detail || null,
+        at: row.created_at || null,
+    }));
+}
+
+async function getNodeCapacityRows() {
+    const res = await seasonPool.query(`
+        SELECT role, max_shards, stable_since,
+               CASE WHEN stable_since IS NULL THEN NULL
+                    ELSE EXTRACT(EPOCH FROM (NOW() - stable_since)) * 1000 END AS stable_age_ms
+        FROM bot_node_status
+    `).catch(() => ({ rows: [] }));
+    return (res.rows || []).map(row => ({
+        role: String(row.role || '').toLowerCase(),
+        maxShards: row.max_shards == null ? null : Number(row.max_shards),
+        stableSinceAgeMs: row.stable_age_ms == null ? null : Math.round(Number(row.stable_age_ms)),
+    }));
+}
+
 async function acquireWorkerLease(holder, ttlSeconds = 45) {
     // Atomic claim: INSERT the row; on conflict, only take over a stale lease.
     const res = await monitorPool.query(`
@@ -806,6 +865,9 @@ module.exports = {
     recordNodeRestart, getNodeRestarts,
     insertObservation, pruneObservations,
     getFailoverLease,
+    getShardAssignments,
+    getShardEvents,
+    getNodeCapacityRows,
     acquireWorkerLease, refreshWorkerLease, getWorkerLease,
     getOpenIncidents, getIncidents, getIncidentById, createIncident, updateIncident, resolveIncident,
     rollDaily, getDailySeries, buildSeriesBucket,

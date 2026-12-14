@@ -141,6 +141,13 @@
             const shardChip = n.shards && n.shards.assigned > 0
                 ? `${n.shards.ready}/${n.shards.assigned} shards${ids.length ? ` · ${ids.join(', ')}` : ''}`
                 : 'No shards assigned';
+            // Preferred vs temporary ownership: the current owner can differ
+            // from the plan while a failed node's shards are covered.
+            const preferred = Array.isArray(n.preferredShards) ? n.preferredShards : [];
+            const tempCount = Number(n.transferredShards) || 0;
+            const ownershipChip = `Current ${ids.length ? ids.join(', ') : '—'} · Preferred ${preferred.length ? preferred.join(', ') : '—'}`
+                + (tempCount ? ` · ${tempCount} temporary` : '')
+                + (n.generation != null ? ` · gen ${n.generation}` : '');
             // Health and ROLE are separate chips; a healthy cluster that owns
             // shards is always Active, never Standby.
             const guildChip = n.guildCount != null ? `${n.guildCount} servers` : '';
@@ -154,6 +161,7 @@
                 + `<span class="status-foot-chip node-role ${n.isActive ? 'role-active' : 'role-standby'}">${roleChip}</span>`
                 + `<span class="status-foot-chip">${gwChip}</span>`
                 + `<span class="status-foot-chip">${shardChip}</span>`
+                + `<span class="status-foot-chip node-ownership">${ownershipChip}</span>`
                 + (guildChip ? `<span class="status-foot-chip">${guildChip}</span>` : '')
                 + (ramChip ? `<span class="status-foot-chip">${ramChip}</span>` : '')
                 + (hbChip ? `<span class="status-foot-chip">${hbChip}</span>` : '');
@@ -180,6 +188,32 @@
             <span class="status-foot-last">Last check ${lastCheckLabel(c.lastObservedAt)}</span>
           </div>
         </button>`;
+    }
+
+    function shardEventsHTML(events) {
+        const list = Array.isArray(events) ? events : [];
+        if (!list.length) return '';
+        const labelFor = (role) => {
+            if (!role) return '—';
+            const idx = ['sn1', 'sn2', 'sn3'].indexOf(String(role).toLowerCase());
+            return idx >= 0 ? `Cluster ${idx + 1}` : role;
+        };
+        const rows = list.slice(0, 8).map(e => {
+            const kind = e.type === 'failover' ? 'Failover'
+                : e.type === 'recovery' ? 'Recovery'
+                    : e.type === 'capacity_exhausted' ? 'Capacity'
+                        : e.type;
+            const shard = e.shardId == null ? '' : ` shard ${e.shardId}`;
+            const move = e.fromRole || e.toRole
+                ? ` · ${labelFor(e.fromRole)} → ${labelFor(e.toRole)}`
+                : '';
+            return `<li><span class="infra-event-kind">${esc(kind)}</span>${esc(shard)}${esc(move)}`
+                + (e.reason ? `<span class="infra-event-reason">${esc(e.reason)}</span>` : '') + '</li>';
+        }).join('');
+        return `<div class="infra-events">
+            <div class="infra-events-title">Recent failover / recovery events</div>
+            <ul>${rows}</ul>
+          </div>`;
     }
 
     function shardInfra(components, summary) {
@@ -223,6 +257,7 @@
             ${stale > 0 ? `<div class="infra-stat"><span class="infra-num">${stale}/3</span><span class="infra-cap">Stale clusters</span></div>` : ''}
             <div class="infra-stat"><span class="infra-num">${fmtPct(combinedPct)}</span><span class="infra-cap">Combined shard availability</span></div>
             <div class="infra-stat"><span class="infra-num">${summary.openIncidents || 0}</span><span class="infra-cap">Open incidents</span></div>
+            <div class="infra-stat"><span class="infra-num">${fleet && fleet.temporary != null ? fleet.temporary : 0}</span><span class="infra-cap">Temporary shard assignments</span></div>
             <div class="infra-stat"><span class="infra-num">${fmtDuration(combinedDown)}</span><span class="infra-cap">Total shard downtime (30d)</span></div>
             <div class="infra-stat"><span class="infra-num">${mostReliable ? mostReliable.label : '—'}</span><span class="infra-cap">Most reliable cluster</span></div>
           </div>
@@ -230,6 +265,7 @@
             <span>PrimeBot service availability (30d):</span>
             <strong>${fmtPct(botComp && botComp.uptime30 && botComp.uptime30.pct)}</strong>
           </div>
+          ${shardEventsHTML(summary.shardEvents)}
         </div>`;
     }
 
