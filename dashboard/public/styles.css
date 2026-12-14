@@ -5065,3 +5065,46 @@ select:focus {
 @media (prefers-reduced-motion: reduce) {
   .ih-skeleton { animation: none; }
 }
+
+/* Active-active shard ownership + failover/recovery events (/stats) */
+.status-foot-chip.node-ownership {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.9;
+}
+.infra-events {
+  margin-top: 14px;
+  border-top: 1px solid var(--border-soft, rgba(255,255,255,0.08));
+  padding-top: 12px;
+}
+.infra-events-title {
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  opacity: 0.7;
+  margin-bottom: 8px;
+}
+.infra-events ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.infra-events li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 0.85rem;
+  flex-wrap: wrap;
+}
+.infra-event-kind {
+  font-weight: 600;
+  color: var(--accent, #7aa2ff);
+}
+.infra-event-reason {
+  opacity: 0.65;
+  font-size: 0.78rem;
+}

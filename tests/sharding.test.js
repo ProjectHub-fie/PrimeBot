@@ -104,17 +104,25 @@ test('a dead node\'s shards are taken over only after its lease lapses', async (
     let claim = await sn1.claim();
     assert.deepEqual(claim.shardIds, [0, 3], 'nothing is stolen while the owner is alive');
 
-    // ...and now it lapses. Keep sn3 fresh so only sn2 is considered dead.
+    // ...and now it lapses. Keep the two survivors fresh so only sn2 is dead.
     clock.now += CFG.staleAfterMs + 1_000;
     store.removeNode('sn2');
-    store.setNode('sn3', { nodeName: 'sn3', ageMs: 1_000 });
+    store.setNode('sn1', { nodeName: 'sn1', ageMs: 1_000, shardIds: [0, 3] });
+    store.setNode('sn3', { nodeName: 'sn3', ageMs: 1_000, shardIds: [2, 5] });
     claim = await sn1.claim();
-    assert.deepEqual(claim.shardIds, [0, 1, 3, 4], 'the survivor absorbs the dead peer\'s shards');
-    assert.deepEqual(claim.takenOver.sort((a, b) => a - b), [1, 4]);
+    // The dead peer's shards are DISTRIBUTED over the healthy survivors, not
+    // all piled onto the first node that asks.
+    assert.deepEqual(claim.shardIds, [0, 1, 3], 'sn1 absorbs one of the dead peer\'s shards');
+    assert.deepEqual(claim.takenOver.sort((a, b) => a - b), [1]);
+    // sn1's heartbeat follows its new share before sn3 plans the next one.
+    store.setNode('sn1', { nodeName: 'sn1', ageMs: 1_000, shardIds: claim.shardIds });
 
-    // sn3 keeps its own shards untouched.
-    const sn3Rows = (await store.listAssignments()).filter(a => a.ownerRole === 'sn3');
-    assert.deepEqual(sn3Rows.map(a => a.shardId).sort((a, b) => a - b), [2, 5]);
+    const sn3Claim = await coordinator(store, 'sn3').claim();
+    assert.deepEqual(sn3Claim.shardIds, [2, 4, 5], 'sn3 absorbs the other shard');
+    assert.deepEqual(sn3Claim.takenOver.sort((a, b) => a - b), [4]);
+
+    const served = [...claim.shardIds, ...sn3Claim.shardIds].sort((a, b) => a - b);
+    assert.deepEqual(served, [0, 1, 2, 3, 4, 5], 'every shard is served exactly once');
 });
 
 test('a restarted node recovers its own assignment from the coordinator', async () => {

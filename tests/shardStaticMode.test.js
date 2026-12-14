@@ -12,6 +12,7 @@ const { resolveShardConfig } = require('../utils/sharding/config');
 
 const SILENT = { log() {}, warn() {}, error() {} };
 const ENV = {
+    SHARD_MODE: 'static',
     SHARD_COUNT: '3',
     SHARD_NODES: 'sn1,sn2,sn3',
     SHARD_HEARTBEAT_INTERVAL_MS: '30000',
@@ -30,13 +31,17 @@ function runtime(env, store) {
     return createShardRuntime({ env, store, logger: SILENT, client: { options: {} } });
 }
 
-test('static is the default mode', () => {
+test('active-active is the default mode; static is opt-in', () => {
+    const active = resolveShardConfig({ ...ENV, SHARD_MODE: undefined, NODE_ROLE: 'sn2' }, { role: 'sn2' });
+    assert.equal(active.mode, 'active-active');
+    assert.equal(active.isStatic, false);
+    // The legacy single-active mode is still available explicitly.
     const cfg = resolveShardConfig({ ...ENV, NODE_ROLE: 'sn2' }, { role: 'sn2' });
     assert.equal(cfg.mode, 'static');
     assert.equal(cfg.isStatic, true);
-    // Opting into the coordinator is explicit.
+    // `dynamic` is a backwards-compatible alias for active-active.
     const dynamic = resolveShardConfig({ ...ENV, NODE_ROLE: 'sn2', SHARD_MODE: 'dynamic' }, { role: 'sn2' });
-    assert.equal(dynamic.mode, 'dynamic');
+    assert.equal(dynamic.mode, 'active-active');
     assert.equal(dynamic.isStatic, false);
 });
 

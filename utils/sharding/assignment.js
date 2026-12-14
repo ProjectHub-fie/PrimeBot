@@ -12,7 +12,7 @@
  * they resolve to the balanced plan.
  */
 
-const STRATEGIES = Object.freeze(['balanced', 'least-shards', 'load']);
+const STRATEGIES = Object.freeze(['balanced', 'contiguous', 'least-shards', 'load']);
 
 function normalizeRole(role) {
     return String(role || '').trim().toLowerCase();
@@ -31,10 +31,22 @@ function planAssignment({ shardCount, nodes = [], strategy = 'balanced' } = {}) 
     for (const role of order) plan[role] = [];
     if (!count || !order.length) return { plan, order, strategy: resolved, shardCount: count };
 
-    // Round-robin keeps every node within one shard of every other node for any
-    // shard count (6 shards / 3 nodes -> 2 each; 7 -> 3/2/2).
-    for (let shardId = 0; shardId < count; shardId++) {
-        plan[order[shardId % order.length]].push(shardId);
+    if (resolved === 'contiguous') {
+        // Contiguous ranges: node i gets a block, with the remainder spread over
+        // the first nodes (7 shards / 3 nodes -> 3/2/2).
+        const base = Math.floor(count / order.length);
+        const extra = count % order.length;
+        let next = 0;
+        order.forEach((role, index) => {
+            const size = base + (index < extra ? 1 : 0);
+            for (let i = 0; i < size; i++) plan[role].push(next++);
+        });
+    } else {
+        // Round-robin keeps every node within one shard of every other node for
+        // any shard count (6 shards / 3 nodes -> 2 each; 7 -> 3/2/2).
+        for (let shardId = 0; shardId < count; shardId++) {
+            plan[order[shardId % order.length]].push(shardId);
+        }
     }
     return { plan, order, strategy: resolved, shardCount: count };
 }

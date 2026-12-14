@@ -1,5 +1,6 @@
 const { SlashCommandBuilder, EmbedBuilder, ButtonBuilder, ButtonStyle, ActionRowBuilder } = require('discord.js');
 const config = require('../config');
+const { getFleetGuildCount } = require('../utils/fleetStats');
 const ms = require('ms');
 const {
     buildBroadcastEmbed,
@@ -98,7 +99,7 @@ module.exports = {
             }
 
             // Get count of servers that will receive broadcasts
-            const totalServers = interaction.client.guilds.cache.size;
+            const totalServers = getFleetGuildCount(interaction.client) || interaction.client.guilds.cache.size;
             const receptiveServers = interaction.client.serverSettingsManager.getBroadcastReceptionCount();
             const optedOutCount = totalServers - receptiveServers;
 
@@ -169,7 +170,7 @@ module.exports = {
                 let successCount = 0;
                 let failCount = 0;
                 let skippedOptOut = 0;
-                let totalGuilds = interaction.client.guilds.cache.size;
+                let totalGuilds = getFleetGuildCount(interaction.client) || interaction.client.guilds.cache.size;
                 
                 // Broadcast to guilds that haven't opted out
                 console.log(`[BROADCAST] Starting broadcast to ${receptiveServers} guilds that haven't opted out (total: ${totalGuilds})`);

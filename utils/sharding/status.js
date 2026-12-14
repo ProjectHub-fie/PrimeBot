@@ -11,6 +11,10 @@
  *   role    active | standby                              (is it serving shards?)
  * A healthy node that owns shards is ALWAYS `active`; a node is only `standby`
  * when it owns zero shards, which is the one case where the word is true.
+ *
+ * Preferred ownership (the deterministic plan) and temporary ownership (the
+ * current owner during a failover) are reported separately. `transferred`
+ * shards are the ones whose current owner is not their preferred owner.
  */
 
 const ROLE_ORDER = ['sn1', 'sn2', 'sn3'];
@@ -63,6 +67,7 @@ function healthOf(node, staleAfterMs) {
 function describeFleet({
     nodes = [],
     assignments = [],
+    events = [],
     shardCount = 0,
     staleAfterMs = 90000,
     now = Date.now(),
@@ -80,11 +85,27 @@ function describeFleet({
 
     const roles = [...new Set([...ROLE_ORDER, ...byRole.keys()])];
     const ownersFromDb = new Map();
+    const preferredByShard = new Map();
+    const generationByRole = new Map();
+    const recoveryByRole = new Map();
+    const reasonByRole = new Map();
     for (const row of assignments) {
         const shardId = Number(row.shardId);
         if (!Number.isInteger(shardId)) continue;
+        const ownerRole = String(row.ownerRole || '').toLowerCase();
+        const preferredRole = row.preferredRole ? String(row.preferredRole).toLowerCase() : ownerRole;
+        if (!ownerRole) {
+            // Released row: ownership history (epoch + preferred) is preserved.
+            if (preferredRole) preferredByShard.set(shardId, preferredRole);
+            continue;
+        }
         if (!ownersFromDb.has(shardId)) ownersFromDb.set(shardId, []);
-        ownersFromDb.get(shardId).push({ role: String(row.ownerRole).toLowerCase(), ageMs: row.ageMs });
+        ownersFromDb.get(shardId).push({ role: ownerRole, ageMs: row.ageMs });
+        preferredByShard.set(shardId, preferredRole);
+        const generation = Number(row.epoch) || 0;
+        generationByRole.set(ownerRole, Math.max(generationByRole.get(ownerRole) || 0, generation));
+        if (row.recoveryStatus) recoveryByRole.set(ownerRole, row.recoveryStatus);
+        if (row.assignmentReason) reasonByRole.set(ownerRole, row.assignmentReason);
     }
     // The heartbeat publishes each node's shard ids, and not every caller can
     // pass the assignment rows ($stats does not read bot_shard_assignment).
@@ -109,6 +130,23 @@ function describeFleet({
         const shardIds = [...new Set(reportedShards.length ? reportedShards : dbShards)].sort((a, b) => a - b);
         const shardReady = node?.shardReady == null ? null : Number(node.shardReady);
         const shardTotal = node?.shardTotal == null ? shardIds.length : Number(node.shardTotal);
+        // Preferred vs current ownership. A shard whose preferred owner is not
+        // the current owner is a TEMPORARY failover assignment.
+        const preferredShards = [...preferredByShard.entries()]
+            .filter(([, pref]) => pref === role)
+            .map(([shardId]) => shardId)
+            .sort((a, b) => a - b);
+        const temporaryShards = shardIds
+            .filter(shardId => preferredByShard.has(shardId) && preferredByShard.get(shardId) !== role)
+            .sort((a, b) => a - b);
+        const generations = {};
+        for (const shardId of shardIds) {
+            const owner = ownersFromDb.get(shardId) || [];
+            const mine = owner.find(o => o.role === role);
+            const row = assignments.find(a => Number(a.shardId) === shardId && String(a.ownerRole).toLowerCase() === role);
+            if (row) generations[shardId] = Number(row.epoch) || 0;
+            else if (mine) generations[shardId] = Number(mine.epoch) || 0;
+        }
         // ROLE is about serving shards, never about health. A node that has
         // never reported is UNKNOWN — not a standby (it may be serving).
         const role_ = !node ? 'unknown' : (shardIds.length > 0 ? 'active' : 'standby');
@@ -135,6 +173,17 @@ function describeFleet({
             version: node?.version || null,
             ageMs: node?.ageMs == null ? null : Math.round(Number(node.ageMs)),
             lastHeartbeat: node?.lastHeartbeat || null,
+            // Preferred / temporary ownership, fencing generation, capacity.
+            preferredShards,
+            temporaryShards,
+            transferredShards: temporaryShards.length,
+            isTemporary: temporaryShards.length > 0,
+            generation: generationByRole.get(role) || null,
+            generations,
+            assignmentReason: reasonByRole.get(role) || null,
+            recoveryStatus: recoveryByRole.get(role) || null,
+            capacity: node?.maxShards == null ? null : Number(node.maxShards),
+            stableSinceAgeMs: node?.stableSinceAgeMs == null ? null : Math.round(Number(node.stableSinceAgeMs)),
             reasons,
         };
     });
@@ -176,6 +225,13 @@ function describeFleet({
         clustersUnknown: clusters.filter(c => c.health === 'never').length,
         clustersStale: clusters.filter(c => c.health === 'stale').length,
         duplicates: duplicates.length,
+        transferred: clusters.reduce((sum, c) => sum + c.transferredShards, 0),
+        temporaryShards: clusters.reduce((sum, c) => sum + c.transferredShards, 0),
+        preferredAssigned: preferredByShard.size,
+        failoverEvents: (events || []).filter(e => e.type === 'failover').length,
+        recoveryEvents: (events || []).filter(e => e.type === 'recovery').length,
+        capacityEvents: (events || []).filter(e => e.type === 'capacity_exhausted').length,
+        events: (events || []).slice(0, 50),
     };
 
     return {

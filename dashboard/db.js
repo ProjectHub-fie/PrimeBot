@@ -4459,9 +4459,32 @@ async function ensureNodeStatusTables() {
                 shard_id INTEGER PRIMARY KEY,
                 owner_role VARCHAR(20) NOT NULL,
                 owner_node VARCHAR(255) NOT NULL,
+                preferred_role VARCHAR(20),
                 epoch BIGINT NOT NULL DEFAULT 1,
+                assignment_reason VARCHAR(32) NOT NULL DEFAULT 'preferred',
+                recovery_status VARCHAR(32),
                 assigned_at TIMESTAMP NOT NULL DEFAULT NOW(),
                 renewed_at TIMESTAMP NOT NULL DEFAULT NOW()
+            )
+        `).catch(() => {});
+        for (const ddl of [
+            'ALTER TABLE bot_shard_assignment ADD COLUMN IF NOT EXISTS preferred_role VARCHAR(20)',
+            `ALTER TABLE bot_shard_assignment ADD COLUMN IF NOT EXISTS assignment_reason VARCHAR(32) DEFAULT 'preferred'`,
+            'ALTER TABLE bot_shard_assignment ADD COLUMN IF NOT EXISTS recovery_status VARCHAR(32)',
+            'UPDATE bot_shard_assignment SET preferred_role = owner_role WHERE preferred_role IS NULL',
+        ]) {
+            await p.query(ddl).catch(() => {});
+        }
+        await p.query(`
+            CREATE TABLE IF NOT EXISTS bot_shard_events (
+                id BIGSERIAL PRIMARY KEY,
+                created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                event_type VARCHAR(32) NOT NULL,
+                shard_id INTEGER,
+                from_role VARCHAR(20),
+                to_role VARCHAR(20),
+                reason VARCHAR(255),
+                detail JSONB
             )
         `).catch(() => {});
         for (const ddl of [
@@ -4475,6 +4498,8 @@ async function ensureNodeStatusTables() {
             'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS pid INTEGER',
             'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS version VARCHAR(32)',
             'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS heartbeat_interval_ms INTEGER',
+            'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS stable_since TIMESTAMP',
+            'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS max_shards INTEGER',
         ]) {
             await p.query(ddl).catch(() => {});
         }
@@ -4484,11 +4509,11 @@ async function ensureNodeStatusTables() {
 async function getNodeStats() {
     await ensureNodeStatusTables();
     const p = getSeasonPool();
-    const [statusRes, leaseRes, assignRes] = await Promise.all([
+    const [statusRes, leaseRes, assignRes, eventRes] = await Promise.all([
         p.query(`
             SELECT role, node_name, last_heartbeat, active, guild_count, member_count,
                    shard_ids, shard_ready, shard_total, started_at, cpu_pct,
-                   ram_mb, ram_total_mb, pid, version,
+                   ram_mb, ram_total_mb, pid, version, stable_since, max_shards,
                    EXTRACT(EPOCH FROM (NOW() - last_heartbeat)) * 1000 AS age_ms,
                    CASE WHEN started_at IS NULL THEN NULL
                         ELSE EXTRACT(EPOCH FROM (NOW() - started_at)) END AS uptime_s
@@ -4500,9 +4525,16 @@ async function getNodeStats() {
             FROM bot_failover_lock WHERE id = 1
         `).catch(() => ({ rows: [] })),
         p.query(`
-            SELECT shard_id, owner_role, owner_node, epoch,
+            SELECT shard_id, owner_role, owner_node, preferred_role, epoch,
+                   assignment_reason, recovery_status, assigned_at,
                    EXTRACT(EPOCH FROM (NOW() - renewed_at)) * 1000 AS age_ms
             FROM bot_shard_assignment
+        `).catch(() => ({ rows: [] })),
+        p.query(`
+            SELECT event_type, shard_id, from_role, to_role, reason, detail, created_at
+            FROM bot_shard_events
+            ORDER BY created_at DESC
+            LIMIT 30
         `).catch(() => ({ rows: [] })),
     ]);
 
@@ -4511,8 +4543,21 @@ async function getNodeStats() {
         shardId: Number(row.shard_id),
         ownerRole: String(row.owner_role || '').toLowerCase(),
         ownerNode: row.owner_node,
+        preferredRole: row.preferred_role ? String(row.preferred_role).toLowerCase() : null,
         epoch: Number(row.epoch) || 0,
+        assignmentReason: row.assignment_reason || null,
+        recoveryStatus: row.recovery_status || null,
+        assignedAt: row.assigned_at || null,
         ageMs: row.age_ms == null ? null : Math.round(Number(row.age_ms)),
+    }));
+    const shardEvents = (eventRes.rows || []).map(row => ({
+        type: row.event_type,
+        shardId: row.shard_id == null ? null : Number(row.shard_id),
+        fromRole: row.from_role ? String(row.from_role).toLowerCase() : null,
+        toRole: row.to_role ? String(row.to_role).toLowerCase() : null,
+        reason: row.reason || null,
+        detail: row.detail || null,
+        at: row.created_at || null,
     }));
 
     // Shard count: the dashboard is a separate deployment and may not have
@@ -4542,8 +4587,13 @@ async function getNodeStats() {
             pid: row.pid == null ? null : Number(row.pid),
             version: row.version || null,
             lastHeartbeat: row.last_heartbeat,
+            maxShards: row.max_shards == null ? null : Number(row.max_shards),
+            stableSinceAgeMs: row.stable_since == null
+                ? null
+                : Math.max(0, Date.now() - new Date(row.stable_since).getTime()),
         })),
         assignments,
+        events: shardEvents,
         shardCount,
         staleAfterMs,
     });
@@ -4568,6 +4618,7 @@ async function getNodeStats() {
         healthy: fleet.healthy,
         shardCount,
         assignments,
+        events: shardEvents,
         lease,
         thresholdMs: staleAfterMs,
         generatedAt: fleet.generatedAt,

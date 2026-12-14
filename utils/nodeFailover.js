@@ -60,6 +60,13 @@ const FAILOVER_HEARTBEAT_MISSES = Math.max(
     parseInt(process.env.FAILOVER_HEARTBEAT_MISSES, 10) || 2,
 );
 
+// A node that stops heartbeating for this long is unhealthy for shard
+// assignment. Mirrors utils/sharding/config.js SHARD_FAILURE_TIMEOUT_MS.
+const SHARD_FAILURE_TIMEOUT_MS = Math.max(
+    HEARTBEAT_INTERVAL_MS * 2,
+    parseInt(process.env.SHARD_FAILURE_TIMEOUT_MS, 10) || Math.max(HEARTBEAT_INTERVAL_MS * 3, 90000),
+);
+
 /**
  * Cadence to use for the next heartbeat. While the bot is handling Discord
  * events it stays at the fast interval (failover takeover stays ~45s); once the
@@ -224,6 +231,11 @@ async function ensureTable() {
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS ram_total_mb INTEGER`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS pid INTEGER`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS version VARCHAR(32)`);
+    // Recovery stability: reset whenever the previous heartbeat is older than
+    // the failure timeout, so a returning node serves its preferred shards only
+    // after it has been stable for SHARD_RECOVERY_STABILITY_MS.
+    await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS stable_since TIMESTAMP`);
+    await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS max_shards INTEGER`);
     tableReady = true;
 }
 
@@ -273,7 +285,8 @@ async function writeHeartbeat(role, active) {
     await seasonDb.execute(sql`
         INSERT INTO bot_node_status (
             role, node_name, last_heartbeat, active, guild_count, member_count, heartbeat_interval_ms,
-            shard_ids, shard_ready, shard_total, started_at, cpu_pct, ram_mb, ram_total_mb, pid, version
+            shard_ids, shard_ready, shard_total, started_at, cpu_pct, ram_mb, ram_total_mb, pid, version,
+            stable_since, max_shards
         )
         VALUES (
             ${role}, ${NODE_NAME}, NOW(), ${active}, ${guildCount}, ${memberCount}, ${intervalMs},
@@ -285,7 +298,9 @@ async function writeHeartbeat(role, active) {
             ${shard ? shard.ramMB ?? null : null},
             ${shard ? shard.ramTotalMB ?? null : null},
             ${shard ? shard.pid ?? null : null},
-            ${shard ? shard.version ?? null : null}
+            ${shard ? shard.version ?? null : null},
+            NOW(),
+            ${shard ? shard.maxShards ?? null : null}
         )
         ON CONFLICT (role) DO UPDATE SET
             node_name = EXCLUDED.node_name,
@@ -302,7 +317,16 @@ async function writeHeartbeat(role, active) {
             ram_mb = EXCLUDED.ram_mb,
             ram_total_mb = EXCLUDED.ram_total_mb,
             pid = EXCLUDED.pid,
-            version = EXCLUDED.version
+            version = EXCLUDED.version,
+            max_shards = EXCLUDED.max_shards,
+            -- A gap longer than the failure timeout is a restart / partition:
+            -- restart the stability clock so the node reclaims its preferred
+            -- shards only after SHARD_RECOVERY_STABILITY_MS of healthy beats.
+            stable_since = CASE
+                WHEN bot_node_status.last_heartbeat < NOW() - (${SHARD_FAILURE_TIMEOUT_MS}::int * INTERVAL '1 millisecond')
+                    THEN NOW()
+                ELSE COALESCE(bot_node_status.stable_since, NOW())
+            END
     `);
     await writePulse();
 }
@@ -344,15 +368,20 @@ async function writeHeartbeatWithLease(role) {
     const intervalMs = currentHeartbeatIntervalMs();
     const result = await seasonDb.execute(sql`
         WITH hb AS (
-            INSERT INTO bot_node_status (role, node_name, last_heartbeat, active, guild_count, member_count, heartbeat_interval_ms)
-            VALUES (${role}, ${NODE_NAME}, NOW(), true, ${guildCount}, ${memberCount}, ${intervalMs})
+            INSERT INTO bot_node_status (role, node_name, last_heartbeat, active, guild_count, member_count, heartbeat_interval_ms, stable_since)
+            VALUES (${role}, ${NODE_NAME}, NOW(), true, ${guildCount}, ${memberCount}, ${intervalMs}, NOW())
             ON CONFLICT (role) DO UPDATE SET
                 node_name = EXCLUDED.node_name,
                 last_heartbeat = NOW(),
                 active = EXCLUDED.active,
                 guild_count = EXCLUDED.guild_count,
                 member_count = EXCLUDED.member_count,
-                heartbeat_interval_ms = EXCLUDED.heartbeat_interval_ms
+                heartbeat_interval_ms = EXCLUDED.heartbeat_interval_ms,
+                stable_since = CASE
+                    WHEN bot_node_status.last_heartbeat < NOW() - (${SHARD_FAILURE_TIMEOUT_MS}::int * INTERVAL '1 millisecond')
+                        THEN NOW()
+                    ELSE COALESCE(bot_node_status.stable_since, NOW())
+                END
             RETURNING 1
         )
         UPDATE bot_failover_lock
@@ -412,6 +441,7 @@ async function getStatus(role) {
         SELECT role, node_name, last_heartbeat, active, heartbeat_interval_ms,
                guild_count, member_count, shard_ids, shard_ready, shard_total,
                started_at, cpu_pct, ram_mb, ram_total_mb, pid, version,
+               stable_since, max_shards,
                EXTRACT(EPOCH FROM (NOW() - last_heartbeat)) * 1000 AS age_ms,
                CASE WHEN started_at IS NULL THEN NULL
                     ELSE EXTRACT(EPOCH FROM (NOW() - started_at)) END AS uptime_s
@@ -830,6 +860,60 @@ async function isLeaseHeldByHigherPriority(selfRole, selfNodeName) {
     }
 }
 
+/**
+ * Shared ownership registry rows, for the bot's own `$stats` view. Reads the
+ * same table the coordinator uses; a missing table degrades to `[]`.
+ */
+async function getShardAssignments() {
+    try {
+        await ensureTable();
+        const result = await seasonDb.execute(sql`
+            SELECT shard_id, owner_role, owner_node, preferred_role, epoch,
+                   assignment_reason, recovery_status, assigned_at,
+                   EXTRACT(EPOCH FROM (NOW() - renewed_at)) * 1000 AS age_ms
+            FROM bot_shard_assignment
+            ORDER BY shard_id
+        `);
+        return (result.rows || []).map(row => ({
+            shardId: Number(row.shard_id),
+            ownerRole: String(row.owner_role || '').toLowerCase(),
+            ownerNode: row.owner_node,
+            preferredRole: row.preferred_role ? String(row.preferred_role).toLowerCase() : null,
+            epoch: Number(row.epoch) || 0,
+            assignmentReason: row.assignment_reason || null,
+            recoveryStatus: row.recovery_status || null,
+            assignedAt: row.assigned_at || null,
+            ageMs: row.age_ms == null ? null : Math.round(Number(row.age_ms)),
+        }));
+    } catch (_) {
+        return [];
+    }
+}
+
+async function getShardEvents(limit = 20) {
+    try {
+        await ensureTable();
+        const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
+        const result = await seasonDb.execute(sql`
+            SELECT event_type, shard_id, from_role, to_role, reason, detail, created_at
+            FROM bot_shard_events
+            ORDER BY created_at DESC
+            LIMIT ${safeLimit}
+        `);
+        return (result.rows || []).map(row => ({
+            type: row.event_type,
+            shardId: row.shard_id == null ? null : Number(row.shard_id),
+            fromRole: row.from_role ? String(row.from_role).toLowerCase() : null,
+            toRole: row.to_role ? String(row.to_role).toLowerCase() : null,
+            reason: row.reason || null,
+            detail: row.detail || null,
+            at: row.created_at || null,
+        }));
+    } catch (_) {
+        return [];
+    }
+}
+
 module.exports = {
     NODE_ROLE,
     NODE_NAME,
@@ -853,6 +937,8 @@ module.exports = {
     setShardProvider,
     startShardHeartbeatLoop,
     getStatus,
+    getShardAssignments,
+    getShardEvents,
     getPrimaryAgeMs,
     getOtherActiveNode,
     waitForNodeInactive,
