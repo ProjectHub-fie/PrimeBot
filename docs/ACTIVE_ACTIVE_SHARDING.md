@@ -75,8 +75,9 @@ All state lives in the existing season database:
 
 - `bot_shard_assignment` — one row per shard.
 - `bot_shard_events` — failover / recovery / capacity / gateway diagnostics.
-- `bot_node_status.stable_since`, `bot_node_status.max_shards` — recovery
-  stability and capacity telemetry.
+- `bot_node_status.stable_since`, `bot_node_status.max_shards`,
+  `bot_node_status.shard_count` — recovery stability, capacity and the
+  cluster-wide `SHARD_COUNT` a node is running.
 - `bot_global_job_lock` — fleet-wide singleton job leases.
 
 No new database is introduced. The economy, achievements, cooldowns, guild
@@ -109,7 +110,9 @@ failure timeout moves nothing.
    shards move per tick, so recovery is controlled rather than a mass transfer.
 
 At no point can two hosts serve the same shard: the atomic claim and the
-fencing epoch prevent it.
+fencing epoch prevent it. A node whose heartbeat reports a different
+`SHARD_COUNT` than the cluster is refused ownership until its configuration is
+fixed.
 
 ## Background jobs
 

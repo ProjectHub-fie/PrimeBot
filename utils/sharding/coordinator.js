@@ -115,6 +115,19 @@ class ShardCoordinator {
         // heartbeat publishes stable_since) not yet recovery-stable, so an
         // initial claim works while a post-restart reclaim still waits.
         const selfRow = nodes.find(row => row.role === this.role);
+        if (selfRow && selfRow.globalShardCount != null
+            && Number(selfRow.globalShardCount) !== Number(this.config.shardCount)) {
+            const held = assignments.filter(row => row.ownerRole === this.role).map(row => row.shardId);
+            if (held.length) await this.store.release(held, { role: this.role }).catch(() => {});
+            this._owned = [];
+            this._epochs.clear();
+            this.logger.error(`[SHARD] ${this.role} publishes SHARD_COUNT=${selfRow.globalShardCount}, cluster expects ${this.config.shardCount} — refusing shard ownership until the configuration matches.`);
+            return {
+                shardIds: [], plan, owned: [], takenOver: [], released: held,
+                added: [], removed: [], handovers: [], failovers: [], capacityExhausted: [],
+                epochs: {}, reason: 'shard_count_mismatch', changed: held.length > 0,
+            };
+        }
         // If the heartbeat is from THIS process, merge in the shards we have
         // claimed but not yet published (the heartbeat is up to 30s old). If it
         // is from a PREVIOUS process with the same role, trust its published
@@ -399,6 +412,7 @@ class ShardCoordinator {
         // heartbeat publishes stable_since) not yet recovery-stable, so an
         // initial claim works while a post-restart reclaim still waits.
         const selfRow = nodes.find(row => row.role === this.role);
+        const ownedNow = new Set(assignments.filter(row => row.ownerRole === this.role).map(row => row.shardId));
         // If the heartbeat is from THIS process, merge in the shards we have
         // claimed but not yet published (the heartbeat is up to 30s old). If it
         // is from a PREVIOUS process with the same role, trust its published
@@ -458,6 +472,7 @@ class MemoryShardStore {
         shardIds = null,
         stableSinceAgeMs = null,
         maxShards = null,
+        globalShardCount = null,
         cpuPercent = null,
         ramMB = null,
         ramTotalMB = null,
@@ -465,7 +480,7 @@ class MemoryShardStore {
         this.nodes.set(role, {
             role, nodeName, pid, shardIds,
             stableSince: stableSinceAgeMs == null ? null : this.now() - stableSinceAgeMs,
-            maxShards, cpuPercent, ramMB, ramTotalMB,
+            maxShards, globalShardCount, cpuPercent, ramMB, ramTotalMB,
             lastHeartbeat: this.now() - ageMs,
         });
         return this;
@@ -485,6 +500,7 @@ class MemoryShardStore {
             ageMs: Math.max(0, this.now() - n.lastHeartbeat),
             stableSinceAgeMs: n.stableSince == null ? null : Math.max(0, this.now() - n.stableSince),
             maxShards: n.maxShards,
+            globalShardCount: n.globalShardCount,
             cpuPercent: n.cpuPercent,
             ramMB: n.ramMB,
             ramTotalMB: n.ramTotalMB,

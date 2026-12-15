@@ -46,6 +46,7 @@ CREATE INDEX IF NOT EXISTS bot_shard_events_created_idx ON bot_shard_events (cre
 -- Per-node capacity + recovery stability telemetry.
 ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS stable_since timestamp;
 ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS max_shards integer;
+ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_count integer;
 
 -- Fleet-wide singleton jobs (status worker, sweeps) — one runner at a time.
 CREATE TABLE IF NOT EXISTS bot_global_job_lock (

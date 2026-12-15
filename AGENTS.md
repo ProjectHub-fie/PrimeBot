@@ -2617,6 +2617,10 @@ been stable for `SHARD_RECOVERY_STABILITY_MS`.
 - **Boot race:** an unowned shard stays reserved for its preferred node unless
   that node is **known dead**. This prevents the first host to boot from
   grabbing the whole shard set before its peers have written a heartbeat.
+- **Configuration agreement:** every heartbeat publishes the cluster-wide
+  `SHARD_COUNT` (`bot_node_status.shard_count`). A node whose value disagrees
+  with the cluster is refused ownership (`shard_count_mismatch`) and releases
+  anything it holds, so a stale/incorrect config cannot fight the plan.
 - **Split-brain protection:** atomic claim + lease + fencing epoch + ownership
   verification. A DB read failure is treated as unverifiable ownership: the node
   keeps serving through a short blip, then drops its shards after one lease
@@ -2648,7 +2652,8 @@ been stable for `SHARD_RECOVERY_STABILITY_MS`.
   `SHARD_FAIL_OPEN`.
 - **Migration / rollback:** `migrations/0041_active_active_sharding.sql` is
   idempotent (adds `preferred_role`, `assignment_reason`, `recovery_status`,
-  `bot_shard_events`, `stable_since`, `max_shards`, `bot_global_job_lock`).
+  `bot_shard_events`, `stable_since`, `max_shards`, `shard_count`,
+  `bot_global_job_lock`).
   Rollback: set `SHARD_MODE=static` on every host (the legacy single-active path
   remains fully functional); no data is deleted and the new tables are ignored.
 - **Tests:** `tests/shardingActiveActive.test.js` (all nodes online, each single

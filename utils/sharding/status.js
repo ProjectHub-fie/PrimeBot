@@ -31,18 +31,24 @@ const HEALTH_LABELS = Object.freeze({
     online: 'Online',
     degraded: 'Degraded',
     stale: 'Stale data',
+    recovering: 'Recovering',
     offline: 'Offline',
     never: 'No data',
 });
 
 const ROLE_LABELS = Object.freeze({ active: 'Active', standby: 'Standby', unknown: 'Unknown' });
 
-function healthOf(node, staleAfterMs) {
+function healthOf(node, staleAfterMs, recoveryStabilityMs = 60000) {
     if (!node || node.ageMs == null) return { health: 'never', reasons: ['no heartbeat yet'] };
     const age = Number(node.ageMs);
     if (!Number.isFinite(age)) return { health: 'never', reasons: ['no heartbeat yet'] };
     if (age > staleAfterMs) return { health: 'offline', reasons: [`no heartbeat for ${Math.round(age / 1000)}s`] };
     if (age > staleAfterMs / 2) return { health: 'stale', reasons: [`last heartbeat ${Math.round(age / 1000)}s ago`] };
+
+    const stableAge = Number(node.stableSinceAgeMs);
+    if (Number.isFinite(stableAge) && stableAge >= 0 && stableAge < recoveryStabilityMs) {
+        return { health: 'recovering', reasons: [`recovering for ${Math.round(stableAge / 1000)}s`] };
+    }
 
     const assigned = Number(node.shardTotal ?? (node.shardIds || []).length ?? 0);
     // Only judge readiness when the node actually reported it — a pre-upgrade
@@ -70,6 +76,7 @@ function describeFleet({
     events = [],
     shardCount = 0,
     staleAfterMs = 90000,
+    recoveryStabilityMs = 60000,
     now = Date.now(),
 } = {}) {
     const byRole = new Map();
@@ -122,7 +129,7 @@ function describeFleet({
 
     const clusters = roles.map((role, index) => {
         const node = byRole.get(role) || null;
-        const { health, reasons } = healthOf(node, staleAfterMs);
+        const { health, reasons } = healthOf(node, staleAfterMs, recoveryStabilityMs);
         const reportedShards = Array.isArray(node?.shardIds) ? node.shardIds.map(Number).filter(Number.isInteger) : [];
         const dbShards = [...ownersFromDb.entries()]
             .filter(([, owners]) => owners.some(o => o.role === role))
@@ -183,6 +190,8 @@ function describeFleet({
             assignmentReason: reasonByRole.get(role) || null,
             recoveryStatus: recoveryByRole.get(role) || null,
             capacity: node?.maxShards == null ? null : Number(node.maxShards),
+            globalShardCount: node?.globalShardCount == null ? null : Number(node.globalShardCount),
+            recovering: health === 'recovering',
             stableSinceAgeMs: node?.stableSinceAgeMs == null ? null : Math.round(Number(node.stableSinceAgeMs)),
             reasons,
         };
@@ -224,6 +233,7 @@ function describeFleet({
         clustersOffline: clusters.filter(c => c.health === 'offline').length,
         clustersUnknown: clusters.filter(c => c.health === 'never').length,
         clustersStale: clusters.filter(c => c.health === 'stale').length,
+        clustersRecovering: clusters.filter(c => c.health === 'recovering').length,
         duplicates: duplicates.length,
         transferred: clusters.reduce((sum, c) => sum + c.transferredShards, 0),
         temporaryShards: clusters.reduce((sum, c) => sum + c.transferredShards, 0),

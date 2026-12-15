@@ -193,6 +193,8 @@ async function getStatusSummary() {
                     assignmentReason: node.assignmentReason || null,
                     recoveryStatus: node.recoveryStatus || null,
                     capacity: node.capacity == null ? null : node.capacity,
+                    globalShardCount: node.globalShardCount == null ? null : node.globalShardCount,
+                    recovering: Boolean(node.recovering),
                     stableSinceAgeMs: node.stableSinceAgeMs == null ? null : node.stableSinceAgeMs,
                     guildCount: node.guildCount == null ? null : node.guildCount,
                     lastHeartbeatAgeMs: node.lastHeartbeatAgeMs == null ? null : node.lastHeartbeatAgeMs,

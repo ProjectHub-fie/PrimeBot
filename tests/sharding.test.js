@@ -157,6 +157,18 @@ test('a node outside the plan owns nothing and reports standby', async () => {
 });
 
 // ── 5: coordinator restart / recovery ────────────────────────────────────
+test('a coordinator snapshot reports the live ownership without throwing', async () => {
+    const clock = { now: 1_000_000 };
+    const store = newStore(clock);
+    const sn1 = coordinator(store, 'sn1');
+    await sn1.claim();
+    const snap = await sn1.snapshot();
+    assert.deepEqual(snap.owned, [0, 3]);
+    assert.deepEqual(snap.assignments.filter(a => a.ownerRole === 'sn1').map(a => a.shardId).sort((a, b) => a - b), [0, 3]);
+    assert.equal(snap.owners[0], 'sn1');
+    assert.equal(snap.shardCount, 6);
+});
+
 test('a coordinator restart does not disturb existing ownership', async () => {
     const clock = { now: 1_000_000 };
     const store = newStore(clock);
@@ -249,6 +261,14 @@ test('degraded and stale telemetry are reported honestly', () => {
     assert.equal(never.clusters[0].health, 'never');
     assert.equal(never.clusters[0].healthLabel, 'No data');
     assert.equal(never.healthy, false, 'missing data is never healthy');
+});
+
+test('a node inside its recovery stability window is reported as recovering', () => {
+    const result = fleet([nodeRow({ stableSinceAgeMs: 5_000 })]);
+    assert.equal(result.clusters[0].health, 'recovering');
+    assert.equal(result.clusters[0].healthLabel, 'Recovering');
+    assert.equal(result.clusters[0].recovering, true);
+    assert.equal(result.totals.clustersRecovering, 1);
 });
 
 test('a cluster with no shards is the only genuine standby', () => {

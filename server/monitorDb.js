@@ -442,15 +442,26 @@ async function getShardEvents(limit = 30) {
 }
 
 async function getNodeCapacityRows() {
-    const res = await seasonPool.query(`
-        SELECT role, max_shards, stable_since,
+    let res = await seasonPool.query(`
+        SELECT role, max_shards, shard_count, stable_since,
                CASE WHEN stable_since IS NULL THEN NULL
                     ELSE EXTRACT(EPOCH FROM (NOW() - stable_since)) * 1000 END AS stable_age_ms
         FROM bot_node_status
-    `).catch(() => ({ rows: [] }));
+    `).catch(() => null);
+    // A pre-upgrade database may not have shard_count yet. Degrade to the
+    // columns it does have instead of losing all capacity telemetry.
+    if (!res) {
+        res = await seasonPool.query(`
+            SELECT role, max_shards, stable_since,
+                   CASE WHEN stable_since IS NULL THEN NULL
+                        ELSE EXTRACT(EPOCH FROM (NOW() - stable_since)) * 1000 END AS stable_age_ms
+            FROM bot_node_status
+        `).catch(() => ({ rows: [] }));
+    }
     return (res.rows || []).map(row => ({
         role: String(row.role || '').toLowerCase(),
         maxShards: row.max_shards == null ? null : Number(row.max_shards),
+        globalShardCount: row.shard_count == null ? null : Number(row.shard_count),
         stableSinceAgeMs: row.stable_age_ms == null ? null : Math.round(Number(row.stable_age_ms)),
     }));
 }
