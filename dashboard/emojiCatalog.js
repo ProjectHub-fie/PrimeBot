@@ -1,12 +1,13 @@
 /**
  * Dashboard-side view of the centralized emoji catalog.
  *
- * The bot validates emojis through `utils/emojiManager` (live discord.js guild
- * collections). The dashboard is a separate process, so it performs the same
- * validation over REST: fetch each configured guild's emoji collection with the
- * bot token, keep only emojis that actually exist, and expose the same
- * deterministic guild-priority order. Results are cached so a page render never
- * fans out to Discord repeatedly.
+ * The bot validates emojis through `utils/emojiManager` (the live application
+ * emoji collection). The dashboard is a separate process, so it performs the
+ * same validation over REST: fetch the bot application's own emoji collection
+ * with the bot token (`/applications/{id}/emojis`), keep only emojis that
+ * actually exist, then optionally merge the legacy emoji guilds
+ * (`EMOJI_GUILD_IDS`). Application emojis always win a name conflict. Results
+ * are cached so a page render never fans out to Discord repeatedly.
  *
  * No token is ever logged or returned.
  */
@@ -55,10 +56,33 @@ function catalogIndex() {
 async function loadCatalog() {
     const ids = guildIds();
     const priority = new Map(ids.map((id, i) => [id, i]));
+    priority.set('application', -1);
     const catalog = catalogIndex();
     const guilds = [];
     const liveById = new Map();
     const conflicts = [];
+
+    // Application emojis are owned by the bot, so they are the primary source
+    // and outrank every guild-discovered emoji of the same name.
+    let application = { ok: false, emojiCount: 0, error: null };
+    try {
+        const list = await discord.getApplicationEmojis();
+        const items = Array.isArray(list) ? list : [];
+        for (const emoji of items) {
+            if (!emoji || !emoji.id || !emoji.name) continue;
+            const id = String(emoji.id);
+            if (liveById.has(id)) continue;
+            liveById.set(id, {
+                id,
+                name: emoji.name,
+                animated: emoji.animated === true,
+                sourceGuildId: 'application',
+            });
+        }
+        application = { ok: true, emojiCount: items.length, error: null };
+    } catch (err) {
+        application = { ok: false, emojiCount: 0, error: sanitizeError(err) };
+    }
 
     const results = await Promise.all(ids.map(async (guildId) => {
         try {
@@ -137,6 +161,7 @@ async function loadCatalog() {
 
     return {
         at: Date.now(),
+        application,
         guilds,
         entries: sorted,
         byId: new Map(sorted.map(e => [e.id, e])),
@@ -185,8 +210,11 @@ function listEmojis(catalog, { q = '', limit = MAX_LIMIT } = {}) {
 }
 
 function report(catalog) {
+    const application = catalog ? catalog.application : { ok: false, emojiCount: 0, error: null };
     return {
-        ready: Boolean(catalog && catalog.guilds.some(g => g.ok)),
+        ready: Boolean(catalog && (application.ok || catalog.guilds.some(g => g.ok))),
+        source: 'application',
+        application,
         configuredGuildIds: guildIds(),
         guilds: catalog ? catalog.guilds : [],
         emojiCount: catalog ? catalog.entries.length : 0,

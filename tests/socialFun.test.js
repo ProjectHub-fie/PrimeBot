@@ -691,10 +691,10 @@ test('category icons use the configured custom emojis', () => {
 
     const love = LINIX_EMOJI_CATALOG.loveone;
     const fun = LINIX_EMOJI_CATALOG.fun;
-    assert.equal(love.id, '1222100917206388766');
+    assert.equal(love.id, '1582449897351811324');
     assert.equal(love.name, 'love');
     assert.equal(love.animated, false);
-    assert.equal(fun.id, '1231172370929156106');
+    assert.equal(fun.id, '1582450061726449714');
     assert.equal(fun.name, 'fun');
     assert.equal(fun.animated, false);
 

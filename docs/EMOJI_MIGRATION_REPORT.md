@@ -3,20 +3,42 @@
 This report describes the PrimeBot custom-emoji integration built from Linix's
 emoji mapping. It contains no credentials.
 
-## Emoji servers
+## Emoji source: the bot's own application emojis
 
-| Priority | Guild ID | Role |
+The catalog ids in `shared/emojiCatalog.js` are **application emoji ids** — the
+emojis live on PrimeBot's own Discord application (Developer Portal → Emojis),
+copied from the three Linix emoji servers. Same names, same artwork, same
+animated flags; only the owner changed. Application emojis render in every guild
+the bot is in, so nothing depends on membership, permissions or an `emoji list`
+channel any more.
+
+| Priority | Source | Role |
 | --- | --- | --- |
-| 1 | `1190256755096158208` | first choice for duplicate names |
-| 2 | `1127600524586401792` | second choice |
-| 3 | `1222896507838009394` | third choice |
+| 1 | Application emojis | primary; wins every name conflict |
+| 2 | `1190256755096158208` | legacy guild, merged only when `EMOJI_GUILD_IDS` is set |
+| 3 | `1127600524586401792` | legacy guild, second choice |
+| 4 | `1222896507838009394` | legacy guild, third choice |
 
-Priority is the array order in `shared/emojiCatalog.js` (`DEFAULT_EMOJI_GUILDS`)
-and can be overridden with `EMOJI_GUILD_IDS` (comma separated, left to right).
+Legacy guild discovery is opt-in: with `EMOJI_GUILD_IDS` unset the manager loads
+only the application collection. When it is set, each guild's read-only channel
+named **`emoji list`** (`emoji-list`, `emojilist`, `emojis`, `emoji`) is parsed
+and merged, but an application emoji always wins a duplicate name.
 
-Each guild is expected to contain a read-only text channel named **`emoji list`**
-(`emoji-list`, `emojilist`, `emojis` and `emoji` are also accepted). PrimeBot
-reads those channels and never writes to them.
+Application emojis are managed with the bot token:
+
+```bash
+# list
+curl -H "Authorization: Bot $DISCORD_TOKEN" \
+  https://discord.com/api/v10/applications/<application-id>/emojis
+# upload (name + base64 data URI, 256 KB limit per emoji)
+curl -X POST -H "Authorization: Bot $DISCORD_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"yes","image":"data:image/png;base64,..."}' \
+  https://discord.com/api/v10/applications/<application-id>/emojis
+```
+
+Two names carry a `_2` suffix because Discord requires application emoji names
+to be unique case-insensitively (`Arrkiii` vs `arrkiii`, `Support` vs `support`).
+The artwork is unchanged.
 
 ## Catalog size
 

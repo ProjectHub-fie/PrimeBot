@@ -74,3 +74,33 @@ test('dashboard emoji catalog survives an unreachable guild', async () => {
         else process.env.EMOJI_GUILD_IDS = previous;
     }
 });
+
+test('dashboard prefers application emojis over a guild duplicate of the same name', async () => {
+    const previous = process.env.EMOJI_GUILD_IDS;
+    process.env.EMOJI_GUILD_IDS = '555555555555555555';
+    const originalGuild = discord.getGuildEmojis;
+    const originalApp = discord.getApplicationEmojis;
+    discord.getApplicationEmojis = async () => ([
+        { id: '666666666666666666', name: 'yes', animated: false },
+    ]);
+    discord.getGuildEmojis = async () => ([
+        { id: '777777777777777777', name: 'yes', animated: false },
+        { id: '888888888888888888', name: 'only_guild', animated: false },
+    ]);
+    try {
+        const data = await catalog.getEmojiCatalog({ force: true });
+        assert.equal(data.byName.get('yes').id, '666666666666666666', 'application emoji wins');
+        assert.equal(data.byName.get('yes').sourceGuildId, 'application');
+        assert.equal(data.byName.get('only_guild').id, '888888888888888888', 'legacy guild still merged');
+        const report = catalog.report(data);
+        assert.equal(report.source, 'application');
+        assert.equal(report.application.ok, true);
+        assert.equal(report.application.emojiCount, 1);
+        assert.equal(report.ready, true);
+    } finally {
+        discord.getGuildEmojis = originalGuild;
+        discord.getApplicationEmojis = originalApp;
+        if (previous === undefined) delete process.env.EMOJI_GUILD_IDS;
+        else process.env.EMOJI_GUILD_IDS = previous;
+    }
+});

@@ -10,6 +10,10 @@ const {
 const EmojiManager = require('../utils/emojiManager');
 const { installEmojiTransformer } = require('../utils/emojiTransformer');
 
+// Catalog ids are application emoji ids; reference them symbolically so a
+// future re-upload only touches `shared/emojiCatalog.js`.
+const ID = Object.fromEntries(Object.entries(LINIX_EMOJI_CATALOG).map(([key, entry]) => [key, entry.id]));
+
 const GUILD_A = DEFAULT_EMOJI_GUILDS[0];
 const GUILD_B = DEFAULT_EMOJI_GUILDS[1];
 const GUILD_C = DEFAULT_EMOJI_GUILDS[2];
@@ -84,7 +88,7 @@ function buildManager(client, options = {}) {
     return manager;
 }
 
-test('catalog: exact guild ids and Linix mapping', () => {
+test('catalog: application emoji ids and unchanged Linix mapping', () => {
     assert.deepEqual(DEFAULT_EMOJI_GUILDS, [
         '1190256755096158208',
         '1127600524586401792',
@@ -92,12 +96,13 @@ test('catalog: exact guild ids and Linix mapping', () => {
     ]);
     assert.equal(Object.keys(LINIX_EMOJI_CATALOG).length, 98);
     assert.equal(new Set(Object.values(LINIX_EMOJI_CATALOG).map(e => e.id)).size, 92);
-    assert.equal(LINIX_EMOJI_CATALOG.tick.id, '1127619660519575612');
+    // ids are application emoji ids (Developer Portal), not legacy guild ids.
+    assert.equal(LINIX_EMOJI_CATALOG.tick.id, '1582449856105152695');
     assert.equal(LINIX_EMOJI_CATALOG.tick.name, 'yes');
     assert.equal(LINIX_EMOJI_CATALOG.playing.animated, true);
     assert.equal(LINIX_EMOJI_CATALOG.loading.animated, true);
-    assert.equal(LINIX_EMOJI_CATALOG.music.id, '1127607386799083592');
-    assert.equal(LINIX_EMOJI_CATALOG.antinuke.id, '1389892187805974558');
+    assert.equal(LINIX_EMOJI_CATALOG.music.id, '1582449760437145681');
+    assert.equal(LINIX_EMOJI_CATALOG.antinuke.id, '1582450042294374542');
 });
 
 test('resolves semantic aliases and animated emojis from live guilds', async () => {
@@ -110,17 +115,17 @@ test('resolves semantic aliases and animated emojis from live guilds', async () 
             makeEmoji(LINIX_EMOJI_CATALOG.music.id, 'music'),
         ],
         messages: [
-            'Success : <:yes:1127619660519575612>\nFailure : <:no:1127619635316015184>',
+            `Success : <:yes:${ID.tick}>\nFailure : <:no:${ID.cross}>`,
         ],
     });
     const manager = buildManager(makeClient([guildA]));
     const report = await manager.refresh({ force: true });
 
-    assert.equal(manager.emoji('success'), '<:yes:1127619660519575612>');
-    assert.equal(manager.emoji('error'), '<:no:1127619635316015184>');
-    assert.equal(manager.emoji('music'), '<:music:1127607386799083592>');
-    assert.equal(manager.emoji('playing'), '<a:Playing:1188088755819663400>');
-    assert.equal(manager.componentEmoji('success').id, '1127619660519575612');
+    assert.equal(manager.emoji('success'), `<:yes:${ID.tick}>`);
+    assert.equal(manager.emoji('error'), `<:no:${ID.cross}>`);
+    assert.equal(manager.emoji('music'), `<:music:${ID.music}>`);
+    assert.equal(manager.emoji('playing'), `<a:Playing:${ID.playing}>`);
+    assert.equal(manager.componentEmoji('success').id, ID.tick);
     assert.equal(report.ready, true);
 });
 
@@ -132,7 +137,7 @@ test('falls back to Unicode when the catalog id is not in the live collection', 
     const manager = buildManager(makeClient([guildA]));
     await manager.refresh({ force: true });
 
-    assert.equal(manager.emoji('success'), '<:yes:1127619660519575612>');
+    assert.equal(manager.emoji('success'), `<:yes:${ID.tick}>`);
     assert.equal(manager.emoji('error'), '❌');
     assert.equal(manager.emoji('error', 'ERR'), 'ERR');
     assert.equal(manager.custom('error'), null);
@@ -199,7 +204,7 @@ test('one unavailable guild does not stop the others', async () => {
     const manager = buildManager(client);
     await manager.refresh({ force: true });
 
-    assert.equal(manager.emoji('success'), '<:yes:1127619660519575612>');
+    assert.equal(manager.emoji('success'), `<:yes:${ID.tick}>`);
     const missing = manager.report().guilds.find(g => g.id === GUILD_B);
     assert.equal(missing.ok, false);
     assert.equal(missing.error, 'guild_unavailable');
@@ -217,7 +222,7 @@ test('channel permission errors are reported, emoji collection still works', asy
     assert.equal(row.ok, true);
     assert.equal(row.channelFound, true);
     assert.match(row.error, /channel_read_failed/);
-    assert.equal(manager.emoji('success'), '<:yes:1127619660519575612>');
+    assert.equal(manager.emoji('success'), `<:yes:${ID.tick}>`);
 });
 
 test('renderText replaces only safe Unicode and skips code, URLs and existing custom emoji', async () => {
@@ -232,13 +237,13 @@ test('renderText replaces only safe Unicode and skips code, URLs and existing cu
     const manager = buildManager(makeClient([guildA]));
     await manager.refresh({ force: true });
 
-    assert.equal(manager.renderText('✅ done'), '<:yes:1127619660519575612> done');
-    assert.equal(manager.renderText('❌ failed'), '<:no:1127619635316015184> failed');
-    assert.equal(manager.renderText('⚠️ careful'), '<:warn:1127619432865337344> careful');
+    assert.equal(manager.renderText('✅ done'), `<:yes:${ID.tick}> done`);
+    assert.equal(manager.renderText('❌ failed'), `<:no:${ID.cross}> failed`);
+    assert.equal(manager.renderText('⚠️ careful'), `<:warn:${ID.warn}> careful`);
     assert.equal(manager.renderText('`✅ code`'), '`✅ code`');
     assert.equal(manager.renderText('```\n✅ fence\n```'), '```\n✅ fence\n```');
     assert.equal(manager.renderText('see https://x.test/✅'), 'see https://x.test/✅');
-    assert.equal(manager.renderText('<:yes:1127619660519575612>'), '<:yes:1127619660519575612>');
+    assert.equal(manager.renderText(`<:yes:${ID.tick}>`), `<:yes:${ID.tick}>`);
     assert.equal(manager.renderText('🎉 no equivalent'), '🎉 no equivalent');
 });
 
@@ -272,11 +277,11 @@ test('transformPayload rewrites content, embeds and component emoji', async () =
         components: [row, select],
     });
 
-    assert.equal(transformed.content, '<:yes:1127619660519575612> hello');
-    assert.equal(transformed.embeds[0].title, '<:yes:1127619660519575612> Title');
-    assert.equal(transformed.embeds[0].description, '<:music:1127607386799083592> body');
-    assert.equal(transformed.embeds[0].fields[0].name, '<:yes:1127619660519575612> field');
-    assert.equal(transformed.embeds[0].footer.text, '<:yes:1127619660519575612> footer');
+    assert.equal(transformed.content, `<:yes:${ID.tick}> hello`);
+    assert.equal(transformed.embeds[0].title, `<:yes:${ID.tick}> Title`);
+    assert.equal(transformed.embeds[0].description, `<:music:${ID.music}> body`);
+    assert.equal(transformed.embeds[0].fields[0].name, `<:yes:${ID.tick}> field`);
+    assert.equal(transformed.embeds[0].footer.text, `<:yes:${ID.tick}> footer`);
     const button = transformed.components[0].components[0];
     assert.equal(button.emoji.id, LINIX_EMOJI_CATALOG.left.id);
     assert.equal(transformed.components[1].components[0].options[0].emoji.id, LINIX_EMOJI_CATALOG.left.id);
@@ -294,8 +299,8 @@ test('transformPayload handles interaction callback data', async () => {
         type: 4,
         data: { content: '✅ ok', embeds: [new EmbedBuilder().setDescription('✅ embed')] },
     });
-    assert.equal(transformed.data.content, '<:yes:1127619660519575612> ok');
-    assert.equal(transformed.data.embeds[0].description, '<:yes:1127619660519575612> embed');
+    assert.equal(transformed.data.content, `<:yes:${ID.tick}> ok`);
+    assert.equal(transformed.data.embeds[0].description, `<:yes:${ID.tick}> embed`);
 });
 
 test('cache avoids repeat fetches unless forced', async () => {
@@ -403,10 +408,49 @@ test('REST transformer only rewrites message routes', async () => {
     await client.rest.post('/applications/1/commands', { body: { description: '✅ command' } });
     await client.rest.put('/channels/123/messages/456/reactions/%E2%9C%85/@me');
 
-    assert.equal(calls[0].options.body.content, '<:yes:1127619660519575612> hi');
-    assert.equal(calls[1].options.body.content, '<:yes:1127619660519575612> edit');
-    assert.equal(calls[2].options.body.content, '<:yes:1127619660519575612> hook');
-    assert.equal(calls[3].options.body.data.content, '<:yes:1127619660519575612> cb');
+    assert.equal(calls[0].options.body.content, `<:yes:${ID.tick}> hi`);
+    assert.equal(calls[1].options.body.content, `<:yes:${ID.tick}> edit`);
+    assert.equal(calls[2].options.body.content, `<:yes:${ID.tick}> hook`);
+    assert.equal(calls[3].options.body.data.content, `<:yes:${ID.tick}> cb`);
     assert.equal(calls[4].options.body.description, '✅ command');
     assert.equal(calls[5].options, undefined);
+});
+
+test('application emojis are the primary source and outrank guild duplicates', async () => {
+    const appYes = makeEmoji(LINIX_EMOJI_CATALOG.tick.id, 'yes');
+    const guildYes = makeEmoji('999999999999999998', 'yes');
+    const guildA = makeGuild({ id: GUILD_A, emojis: [guildYes] });
+
+    const client = makeClient([guildA]);
+    client.application = {
+        emojis: {
+            cache: new Collection([[appYes.id, appYes]]),
+            async fetch() { return this.cache; },
+        },
+    };
+
+    const manager = buildManager(client);
+    const report = await manager.refresh({ force: true });
+
+    assert.equal(report.application.count, 1);
+    assert.equal(manager.emoji('success'), `<:yes:${appYes.id}>`);
+    assert.equal(manager.byName.get('yes').sourceGuildId, 'application');
+    assert.ok(report.conflicts.some(c => c.name === 'yes' && c.kept.id === appYes.id));
+});
+
+test('a catalog entry the application does not own is reported unavailable', async () => {
+    const appOther = makeEmoji('999999999999999997', 'unrelated');
+    const client = makeClient([]);
+    client.application = {
+        emojis: {
+            cache: new Collection([[appOther.id, appOther]]),
+            async fetch() { return this.cache; },
+        },
+    };
+
+    const manager = buildManager(client);
+    await manager.refresh({ force: true });
+
+    assert.equal(manager.emoji('success'), '✅', 'Unicode fallback when the app does not own it');
+    assert.ok(manager.report().unavailable.some(e => e.semanticKey === 'tick'));
 });

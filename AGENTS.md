@@ -1902,29 +1902,36 @@ cannot be pulled into voice interaction — so "defended" is the safe default.
   only-the-bot policing, and the disable switch.
 
 
-## Custom emoji catalog (Linix emoji servers) — central EmojiManager
+## Custom emoji catalog (application emojis) — central EmojiManager
 
-PrimeBot now sources custom emojis from the **three existing emoji servers** Linix
-uses. No new server, no new bot, no credentials in code.
+PrimeBot sources custom emojis from **its own application emojis** (Discord
+Developer Portal → Emojis), copied one-for-one from the three Linix emoji
+servers: same names, same artwork, same animated flags. Application emojis are
+owned by the bot, so they render in every guild without membership, permission
+or `emoji list`-channel dependencies. No credentials in code.
 
-- **Guilds + priority (left-to-right wins duplicate names):**
-  `1190256755096158208` → `1127600524586401792` → `1222896507838009394`.
-  Override with `EMOJI_GUILD_IDS` (comma separated). Each guild has a read-only
-  `emoji list` channel; the manager reads it (paginated) and **never writes**.
-- **Single source of truth:** `shared/emojiCatalog.js` — `DEFAULT_EMOJI_GUILDS`,
-  `EMOJI_LIST_CHANNEL_NAMES`, `LINIX_EMOJI_CATALOG` (Linix's 98 entries / 92
-  unique ids / 2 animated, reproduced verbatim from Linix `index.js`
-  `client.emoji`), `SEMANTIC_ALIASES`, `UNICODE_TO_SEMANTIC`, `EMOJI_FALLBACKS`,
-  `HELP_CATEGORY_EMOJI`. **Never invent an emoji id** — add an entry here.
-- **Manager:** `utils/emojiManager.js` (`EmojiManager`) fetches the guilds with
-  retry/backoff/timeout, fetches each `guild.emojis` collection, parses the
+- **Priority (first wins a duplicate name):** application emojis, then the
+  legacy guilds `1190256755096158208` → `1127600524586401792` →
+  `1222896507838009394`. Guild discovery is **opt-in** — pass
+  `EMOJI_GUILD_IDS` (comma separated) to merge them; each guild has a read-only
+  `emoji list` channel that the manager reads (paginated) and **never writes**.
+- **Single source of truth:** `shared/emojiCatalog.js` — `DEFAULT_EMOJI_GUILDS`
+  (legacy list), `EMOJI_LIST_CHANNEL_NAMES`, `LINIX_EMOJI_CATALOG` (Linix's 98
+  entries / 92 unique ids / 2 animated — ids are **application emoji ids**),
+  `SEMANTIC_ALIASES`, `UNICODE_TO_SEMANTIC`, `EMOJI_FALLBACKS`,
+  `HELP_CATEGORY_EMOJI`. **Never invent an emoji id** — add an entry here, and
+  upload the same artwork to the application first.
+- **Manager:** `utils/emojiManager.js` (`EmojiManager`) loads
+  `client.application.emojis` (REST `/applications/:id/emojis` on the dashboard),
+  optionally fetches the legacy guilds with retry/backoff/timeout, parses their
   `emoji list` channels, and **validates every candidate against the live
-  collection** (`available !== false`) before it is usable. Duplicates are
-  resolved deterministically (guild priority, then channel-declared alias over
-  generic name) and recorded in `report().conflicts` — never silently
-  overwritten. Cache is in-memory, rebuilt on `emojiCreate/Delete/Update` and
-  `guildCreate/Delete` (5s debounce) + `EMOJI_CACHE_TTL_MS` (6h default). No
-  per-message API calls. `emoji(name, fallback)` falls back to Unicode.
+  collection** (`available !== false`) before it is usable. Duplicates resolve
+  deterministically — application source first, then an explicit catalog key
+  over a name derived from the emoji, then guild priority, then channel alias —
+  and are recorded in `report().conflicts`, never silently overwritten. Cache is
+  in-memory, rebuilt on `emojiCreate/Delete/Update` and `guildCreate/Delete`
+  (5s debounce) + `EMOJI_CACHE_TTL_MS` (6h default). No per-message API calls.
+  `emoji(name, fallback)` falls back to Unicode.
 - **Helpers:** `utils/emoji.js` (`emoji`, `renderText`, `componentEmoji`) and the
   module-level `require('../utils/emojiManager').emoji(...)` for pre-start code.
   `utils/emojiManager.js` exports the class plus `getEmojiManager`, `emoji`,
@@ -1957,8 +1964,14 @@ uses. No new server, no new bot, no credentials in code.
 - **Report:** `client.emojiManager.report()` (per-guild counts, `entries[]` with
   `sourceGuildId`, `conflicts[]`, `unavailable[]`) and the static
   `npm run emoji:report`. Full write-up: `docs/EMOJI_MIGRATION_REPORT.md`.
-- **Env:** `EMOJI_GUILD_IDS`, `EMOJI_CACHE_TTL_MS`, `EMOJI_FETCH_TIMEOUT_MS`,
-  `EMOJI_MAX_RETRIES`, `EMOJI_RETRY_BASE_MS`, `EMOJI_LIST_MAX_MESSAGES`.
+- **Env:** `EMOJI_GUILD_IDS` (legacy, opt-in), `DISCORD_APPLICATION_ID` (optional
+  dashboard override; defaults to the bot user id), `EMOJI_CACHE_TTL_MS`,
+  `EMOJI_FETCH_TIMEOUT_MS`, `EMOJI_MAX_RETRIES`, `EMOJI_RETRY_BASE_MS`,
+  `EMOJI_LIST_MAX_MESSAGES`.
+- **Application emoji gotchas:** names must be unique case-insensitively
+  (`Arrkiii`/`arrkiii` and `Support`/`support` were uploaded as `Arrkiii_2` /
+  `support_2`; artwork unchanged) and each file is capped at 256 KB. The 2000
+  emoji per application limit applies; PrimeBot currently uses 179.
 - **Tests:** `tests/emojiCatalog.test.js` (16) — catalog integrity, semantic +
   animated resolution, live validation, priority/conflicts, channel parsing,
   unavailable guilds, permission errors, caching, Unicode-safe rendering,
