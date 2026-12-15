@@ -119,6 +119,7 @@
         if (!n || status === 'unknown' || status === 'never' || n.status === 'never') return { label: 'No data', cls: 'no-data' };
         if (!n.online) return { label: 'Offline', cls: 'down' };
         if (status === 'stale' || n.status === 'stale') return { label: 'Stale', cls: 'stale' };
+        if (n.recovering) return { label: 'Recovering', cls: 'stale' };
         if (!n.healthy || status === 'degraded') return { label: 'Degraded', cls: 'degraded' };
         return { label: 'Online', cls: n.isActive ? 'ok' : 'standby' };
     }
@@ -152,6 +153,7 @@
             // shards is always Active, never Standby.
             const guildChip = n.guildCount != null ? `${n.guildCount} servers` : '';
             const ramChip = n.ramMB != null ? `${n.ramMB} MB` : '';
+            const cpuChip = n.cpuPercent != null ? `${Math.round(Number(n.cpuPercent))}% CPU` : '';
             // Static priority tier (sn1 Primary > sn2 Secondary > sn3 Tertiary).
             const tierChip = n.tier ? `<span class="status-foot-chip node-tier">${n.tier}</span>` : '';
             const hbChip = n.lastHeartbeatAgeMs != null
@@ -164,6 +166,7 @@
                 + `<span class="status-foot-chip node-ownership">${ownershipChip}</span>`
                 + (guildChip ? `<span class="status-foot-chip">${guildChip}</span>` : '')
                 + (ramChip ? `<span class="status-foot-chip">${ramChip}</span>` : '')
+                + (cpuChip ? `<span class="status-foot-chip">${cpuChip}</span>` : '')
                 + (hbChip ? `<span class="status-foot-chip">${hbChip}</span>` : '');
         }
         const uptimeCap = c.uptime30

@@ -236,6 +236,7 @@ async function ensureTable() {
     // after it has been stable for SHARD_RECOVERY_STABILITY_MS.
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS stable_since TIMESTAMP`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS max_shards INTEGER`);
+    await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_count INTEGER`);
     tableReady = true;
 }
 
@@ -286,7 +287,7 @@ async function writeHeartbeat(role, active) {
         INSERT INTO bot_node_status (
             role, node_name, last_heartbeat, active, guild_count, member_count, heartbeat_interval_ms,
             shard_ids, shard_ready, shard_total, started_at, cpu_pct, ram_mb, ram_total_mb, pid, version,
-            stable_since, max_shards
+            stable_since, max_shards, shard_count
         )
         VALUES (
             ${role}, ${NODE_NAME}, NOW(), ${active}, ${guildCount}, ${memberCount}, ${intervalMs},
@@ -300,7 +301,8 @@ async function writeHeartbeat(role, active) {
             ${shard ? shard.pid ?? null : null},
             ${shard ? shard.version ?? null : null},
             NOW(),
-            ${shard ? shard.maxShards ?? null : null}
+            ${shard ? shard.maxShards ?? null : null},
+            ${shard ? shard.shardCount ?? null : null}
         )
         ON CONFLICT (role) DO UPDATE SET
             node_name = EXCLUDED.node_name,
@@ -319,6 +321,7 @@ async function writeHeartbeat(role, active) {
             pid = EXCLUDED.pid,
             version = EXCLUDED.version,
             max_shards = EXCLUDED.max_shards,
+            shard_count = EXCLUDED.shard_count,
             -- A gap longer than the failure timeout is a restart / partition:
             -- restart the stability clock so the node reclaims its preferred
             -- shards only after SHARD_RECOVERY_STABILITY_MS of healthy beats.

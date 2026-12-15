@@ -3795,30 +3795,79 @@ module.exports = {
                             return '`' + '█'.repeat(fill) + '░'.repeat(10 - fill) + '`';
                         };
 
-                        // Fetch all node statuses + lease in parallel
+                        // Active-active cluster state: who owns which shards,
+                        // which clusters are healthy, and whether any shard is
+                        // currently covered by a temporary owner.
                         let nodesValue = '⚪ Unavailable';
+                        let shardSummary = '';
                         try {
-                            const [sn1Status, sn2Status, sn3Status, lease] = await Promise.all([
-                                nodeFailover.getStatus('sn1'),
-                                nodeFailover.getStatus('sn2'),
-                                nodeFailover.getStatus('sn3'),
-                                nodeFailover.getLease()
-                            ]);
-                            const nodeRow = (role, status) => {
-                                if (!status) return `⚪ **${role}** — never reported`;
-                                const ageSec = Math.round(Number(status.age_ms) / 1000);
-                                const isHolder = lease && lease.ownerRole === role;
-                                if (isHolder) {
-                                    const icon = ageSec > nodeFailover.FAILOVER_THRESHOLD_MS / 1000 ? '🔴' : '🟢';
-                                    return `${icon} **${role}** \`${status.node_name}\` — Active, ${ageSec}s ago 🔑`;
+                            const { describeFleet } = require('../utils/sharding/status');
+                            const runtime = client.shardRuntime;
+                            const shardCount = Number(runtime && runtime.config && runtime.config.shardCount)
+                                || Number(process.env.SHARD_COUNT)
+                                || Number(client.options && client.options.shardCount)
+                                || 0;
+                            const staleAfterMs = Number(runtime && runtime.config && runtime.config.staleAfterMs)
+                                || Number(process.env.SHARD_FAILURE_TIMEOUT_MS)
+                                || 90000;
+                            const asArray = (value) => {
+                                if (Array.isArray(value)) return value.map(Number).filter(Number.isInteger);
+                                if (typeof value === 'string') {
+                                    try {
+                                        const parsed = JSON.parse(value);
+                                        return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isInteger) : [];
+                                    } catch (_) { return []; }
                                 }
-                                return `🟠 **${role}** \`${status.node_name}\` — Standby`;
+                                return [];
                             };
-                            nodesValue = [
-                                nodeRow('sn1', sn1Status),
-                                nodeRow('sn2', sn2Status),
-                                nodeRow('sn3', sn3Status),
-                            ].join('\n');
+                            const [statusRows, assignments, shardEvents] = await Promise.all([
+                                Promise.all(['sn1', 'sn2', 'sn3'].map(async (role) => {
+                                    const row = await nodeFailover.getStatus(role).catch(() => null);
+                                    return row ? { ...row, role } : null;
+                                })),
+                                nodeFailover.getShardAssignments().catch(() => []),
+                                nodeFailover.getShardEvents(5).catch(() => []),
+                            ]);
+                            const rows = statusRows.filter(Boolean).map(row => ({
+                                role: row.role,
+                                nodeName: row.node_name,
+                                ageMs: row.age_ms == null ? null : Math.round(Number(row.age_ms)),
+                                shardIds: asArray(row.shard_ids),
+                                shardReady: row.shard_ready == null ? null : Number(row.shard_ready),
+                                shardTotal: row.shard_total == null ? null : Number(row.shard_total),
+                                guildCount: row.guild_count == null ? null : Number(row.guild_count),
+                                cpuPercent: row.cpu_pct == null ? null : Number(row.cpu_pct),
+                                ramMB: row.ram_mb == null ? null : Number(row.ram_mb),
+                                maxShards: row.max_shards == null ? null : Number(row.max_shards),
+                            }));
+                            const fleet = describeFleet({ nodes: rows, assignments, events: shardEvents, shardCount, staleAfterMs });
+                            const icon = (health) => health === 'online' ? '🟢'
+                                : health === 'offline' ? '🔴'
+                                    : health === 'never' ? '⚪' : '🟡';
+                            nodesValue = fleet.clusters.map((c) => {
+                                const shards = c.shardIds.length ? c.shardIds.join(', ') : '—';
+                                const ready = c.shardReady == null ? '' : ` (${c.shardReady}/${c.shardTotal == null ? c.shardCount : c.shardTotal})`;
+                                const temp = c.isTemporary ? ` · ${c.transferredShards} temporary` : '';
+                                // Health wins over serving role for a dead/stale node:
+                                // "Standby" would imply it is healthy and deliberately idle.
+                                const serving = c.health !== 'online'
+                                    ? c.healthLabel
+                                    : (c.servingRole === 'active' ? 'Active' : c.servingRole === 'standby' ? 'Standby' : 'Unknown');
+                                const age = c.ageMs == null ? 'no heartbeat' : `${Math.round(c.ageMs / 1000)}s ago`;
+                                return `${icon(c.health)} **${c.label}** \`${c.role}\` — ${serving} · ${shards}${ready}${temp} · ${age}`;
+                            }).join('\n');
+                            if (fleet.duplicates.length) {
+                                nodesValue += `\n🔴 **Duplicate shard ownership:** ${fleet.duplicates.map(d => d.shardId).join(', ')}`;
+                            }
+                            shardSummary = `**${fleet.totals.shardsAssigned}/${fleet.totals.shards || shardCount}** assigned · `
+                                + `**${fleet.totals.shardsReady}** ready · **${fleet.totals.clustersActive}** active cluster(s) · `
+                                + `**${fleet.totals.transferred}** temporary`;
+                            const latest = shardEvents[0];
+                            if (latest) {
+                                const from = (fleet.clusters.find(c => c.role === latest.fromRole) || {}).label || latest.fromRole || '?';
+                                const to = (fleet.clusters.find(c => c.role === latest.toRole) || {}).label || latest.toRole || '?';
+                                shardSummary += `\nLast event: \`${latest.type}\` shard ${latest.shardId == null ? '-' : latest.shardId}: ${from} → ${to}`;
+                            }
                         } catch (_) {}
 
                         const overallStatus = ping <= 200
@@ -3846,8 +3895,13 @@ module.exports = {
                                     inline: true
                                 },
                                 {
-                                    name: '🖥️ Failover Nodes',
+                                    name: '🛰️ Shard Clusters',
                                     value: nodesValue,
+                                    inline: false
+                                },
+                                {
+                                    name: '🧵 Shard Summary',
+                                    value: shardSummary || '`Unavailable`',
                                     inline: false
                                 }
                             )
@@ -4991,104 +5045,8 @@ module.exports = {
                     const totalUsers = getFleetMemberCount(client) || localUsers;
                     const totalChannels = client.channels.cache.size;
 
-                    // ── Cluster block (active-active shard nodes) ──────────
-                    // The SAME aggregation the dashboard uses
-                    // (utils/sharding/status.js) so both surfaces agree on
-                    // health, role, shard ownership and totals.
-                    let clustersBlock = '`Unavailable`';
-                    let shardsBlock = '`Unavailable`';
-                    try {
-                        const { describeFleet } = require('../utils/sharding/status');
-                        const emojiFor = (name, fallback) => {
-                            try {
-                                return client.emojiManager?.emoji?.(name, fallback)
-                                    || require('../utils/emojiManager').emoji(name, fallback)
-                                    || fallback;
-                            } catch (_) { return fallback; }
-                        };
-                        const HEALTH_EMOJI = {
-                            online: () => emojiFor('online', '🟢'),
-                            degraded: () => emojiFor('idle', '🟡'),
-                            stale: () => emojiFor('idle', '🟡'),
-                            offline: () => emojiFor('dnd', '🔴'),
-                            never: () => emojiFor('offline', '⚪'),
-                        };
-                        const asArray = (value) => {
-                            if (Array.isArray(value)) return value.map(Number).filter(Number.isInteger);
-                            if (typeof value === 'string') {
-                                try {
-                                    const parsed = JSON.parse(value);
-                                    return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isInteger) : [];
-                                } catch (_) { return []; }
-                            }
-                            return [];
-                        };
-                        const [statusRows, assignments, shardEvents] = await Promise.all([
-                            Promise.all(['sn1', 'sn2', 'sn3'].map(async (role) => {
-                                const row = await nodeFailover.getStatus(role).catch(() => null);
-                                return row ? { ...row, role } : null;
-                            })),
-                            nodeFailover.getShardAssignments().catch(() => []),
-                            nodeFailover.getShardEvents(10).catch(() => []),
-                        ]);
-                        const rows = statusRows
-                            .filter(Boolean)
-                            .map(row => ({
-                                role: row.role || null,
-                                nodeName: row.node_name,
-                                ageMs: row.age_ms == null ? null : Math.round(Number(row.age_ms)),
-                                shardIds: asArray(row.shard_ids),
-                                shardReady: row.shard_ready == null ? null : Number(row.shard_ready),
-                                shardTotal: row.shard_total == null ? null : Number(row.shard_total),
-                                guildCount: row.guild_count == null ? null : Number(row.guild_count),
-                                uptimeSeconds: row.uptime_s == null ? null : Math.round(Number(row.uptime_s)),
-                                ramMB: row.ram_mb == null ? null : Number(row.ram_mb),
-                                cpuPercent: row.cpu_pct == null ? null : Number(row.cpu_pct),
-                                maxShards: row.max_shards == null ? null : Number(row.max_shards),
-                                stableSinceAgeMs: row.stable_since
-                                    ? Math.max(0, Date.now() - new Date(row.stable_since).getTime())
-                                    : null,
-                            }));
-                        const shardCount = Number(process.env.SHARD_COUNT)
-                            || Math.max(0, ...rows.flatMap(r => r.shardIds || []).map(id => id + 1))
-                            || Math.max(0, ...rows.map(r => Number(r.shardTotal) || 0));
-                        const staleAfterMs = Number(process.env.SHARD_LEASE_MS)
-                            || Math.max(90000, ...rows.map(r => (Number(r.heartbeatIntervalMs) || 30000) * 3));
-                        const fleet = describeFleet({ nodes: rows, assignments, events: shardEvents, shardCount, staleAfterMs });
-
-                        clustersBlock = fleet.clusters.map((c) => {
-                            const bits = [`${HEALTH_EMOJI[c.health]()} **${c.label}**`];
-                            if (c.nodeName) bits.push(`\`${c.nodeName}\``);
-                            bits.push(`— ${c.healthLabel}`);
-                            bits.push(c.servingRole === 'active'
-                                ? `· ${c.shardCount} shard${c.shardCount === 1 ? '' : 's'}`
-                                : '· standby');
-                            if (c.guildCount != null) bits.push(`· ${c.guildCount} servers`);
-                            if (c.uptimeSeconds != null) bits.push(`· up ${formatUptime(c.uptimeSeconds)}`);
-                            if (c.ramMB != null) bits.push(`· ${c.ramMB} MB`);
-                            if (c.generation != null) bits.push(`· gen ${c.generation}`);
-                            if (c.isTemporary) bits.push(`· ${c.transferredShards} temporary`);
-                            return bits.join(' ');
-                        }).join('\n');
-
-                        const shardOwner = rows.flatMap(r => (r.shardIds || []).map(id => ({ id, role: r.role })));
-                        const ownerLine = shardOwner
-                            .sort((a, b) => a.id - b.id)
-                            .map(o => `\`${o.id}\`→${(fleet.clusters.find(c => c.role === o.role) || {}).label || o.role}`)
-                            .join(' ');
-                        shardsBlock =
-                            `**${fleet.totals.shardsAssigned}/${fleet.totals.shards || shardCount}** assigned · ` +
-                            `**${fleet.totals.shardsReady}** ready · **${fleet.totals.clustersActive}** active cluster${fleet.totals.clustersActive === 1 ? '' : 's'} · ` +
-                            `**${fleet.totals.transferred}** temporary` +
-                            (ownerLine ? `\n${ownerLine}` : '') +
-                            (shardEvents.length
-                                ? `\n${shardEvents.slice(0, 4).map(e => {
-                                    const from = (fleet.clusters.find(c => c.role === e.fromRole) || {}).label || e.fromRole || '?';
-                                    const to = (fleet.clusters.find(c => c.role === e.toRole) || {}).label || e.toRole || '?';
-                                    return `\`${e.type}\` shard ${e.shardId == null ? '-' : e.shardId}: ${from} → ${to}`;
-                                }).join(' · ')}`
-                                : '');
-                    } catch (_) { /* the block degrades to "Unavailable", never throws */ }
+                    // Node/cluster details intentionally live in $ping and $ses;
+                    // $stats stays a general bot-statistics card.
 
                     // ── Lavalink audio node ────────────────────────────────
                     let musicBlock = '`Not configured`';
@@ -5146,19 +5104,8 @@ module.exports = {
                                 inline: true
                             },
                             {
-                                name: '🧩 Clusters',
-                                value: clustersBlock,
-                                inline: false
-                            },
-                            {
-                                name: '🧵 Shards',
-                                value: shardsBlock,
-                                inline: false
-                            },
-                            {
-                                // The Lavalink audio node is NOT one of the
-                                // shard clusters above — it is named separately
-                                // so the two are never confused.
+                                // The Lavalink audio node is not a shard cluster;
+                                // name it separately so the two are never confused.
                                 name: '🎵 Lavalink',
                                 value: musicBlock,
                                 inline: false
@@ -5193,18 +5140,52 @@ module.exports = {
                 // Session Command (SES)
                 case "ses":
                 case "session":
+                    const sesRuntime = client.shardRuntime;
+                    const sesShardCount = Number(sesRuntime && sesRuntime.config && sesRuntime.config.shardCount)
+                        || Number(process.env.SHARD_COUNT)
+                        || Number(client.options && client.options.shardCount)
+                        || 0;
+                    let sesShardId = null;
+                    if (message.guild && sesShardCount > 0) {
+                        try {
+                            sesShardId = Number((BigInt(message.guild.id) >> 22n) % BigInt(sesShardCount));
+                        } catch (_) { /* non-snowflake test id */ }
+                    }
+                    const sesRole = (sesRuntime && sesRuntime.identity && sesRuntime.identity.role)
+                        || process.env.NODE_ROLE
+                        || null;
+                    const sesNodeName = (sesRuntime && sesRuntime.identity && sesRuntime.identity.nodeName)
+                        || process.env.NODE_NAME
+                        || 'unknown';
+                    let sesLabel = null;
+                    if (sesRole) {
+                        try { sesLabel = require('../utils/sharding/status').clusterLabel(sesRole); }
+                        catch (_) { sesLabel = sesRole; }
+                    }
+                    const sesShard = sesShardId != null && client.ws && client.ws.shards && typeof client.ws.shards.get === 'function'
+                        ? client.ws.shards.get(sesShardId)
+                        : null;
+                    const sesPing = sesShard && Number.isFinite(Number(sesShard.ping))
+                        ? Math.round(Number(sesShard.ping))
+                        : Math.round(Number(client.ws && client.ws.ping) || 0);
+                    const sesNodeValue = sesRole
+                        ? `${sesLabel || sesRole} (${sesRole}) · ${sesNodeName}`
+                        : 'Single process';
+                    const sesShardValue = sesShardId == null ? '—' : `${sesShardId} / ${sesShardCount}`;
                     const sesEmbed = new EmbedBuilder()
                         .setColor(config.colors.primary)
                         .setTitle("🔧 Bot Session Info")
                         .setDescription("Current bot session information:")
                         .addFields(
+                            { name: "Node", value: sesNodeValue, inline: false },
+                            { name: "Shard", value: sesShardValue, inline: true },
+                            { name: "Ping", value: `${sesPing}ms`, inline: true },
                             { name: "Uptime", value: formatUptime(process.uptime()), inline: true },
-                            { name: "Memory Usage", value: `${Math.round(process.memoryUsage().heapUsed / 1024 / 1024)}MB`, inline: true },
-                            { name: "Ping", value: `${client.ws.ping}ms`, inline: true }
+                            { name: "Memory Usage", value: `${Math.round(process.memoryUsage().heapUsed / 1024 / 1024)}MB`, inline: true }
                         )
                         .setFooter({ text: `Version: ${config.version}` })
                         .setTimestamp();
-                    
+
                     message.reply({ embeds: [sesEmbed] });
                     break;
 

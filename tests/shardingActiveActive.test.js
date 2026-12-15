@@ -425,3 +425,26 @@ test('planFleet is deterministic for the same snapshot', async () => {
     const b = planFleet({ assignments, nodes, plan, config: cfg });
     assert.deepEqual([...a.targets.entries()], [...b.targets.entries()]);
 });
+
+test('a node publishing a different SHARD_COUNT refuses ownership instead of fighting the cluster', async () => {
+    const fleet = new Fleet();
+    await fleet.all();
+
+    // This process still thinks the cluster has 5 shards. Its heartbeat
+    // publishes that mismatch; it must release anything it holds and stop
+    // claiming, never compute a competing plan.
+    fleet.store.setNode('sn2', {
+        nodeName: 'sn2',
+        pid: 99,
+        ageMs: 1_000,
+        shardIds: [1, 4],
+        stableSinceAgeMs: 1_000_000,
+        maxShards: fleet.config('sn2').maxPerNode,
+        globalShardCount: 5,
+    });
+    const claim = await fleet.coordinator('sn2').claim();
+    assert.equal(claim.reason, 'shard_count_mismatch');
+    assert.deepEqual(claim.shardIds, []);
+    const rows = await fleet.assignments();
+    assert.ok(!rows.some(r => r.ownerRole === 'sn2'), 'the mismatched node released its shards');
+});

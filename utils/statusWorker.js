@@ -378,6 +378,10 @@ function evaluateState(pulses, lease, { assignments = [], capacity = [] } = {}) 
     for (const role of NODE_ROLES) {
         const p = byRole[role];
         const cls = classifyNode(p, { isActive: isNodeActive(p) });
+        const capacityRow = capacityByRole.get(role);
+        const stableAge = capacityRow?.stableSinceAgeMs == null ? null : Number(capacityRow.stableSinceAgeMs);
+        const recoveryStabilityMs = Math.max(0, Number(process.env.SHARD_RECOVERY_STABILITY_MS) || 60000);
+        const recovering = Boolean(cls.online && stableAge != null && stableAge >= 0 && stableAge < recoveryStabilityMs);
         nodes[role] = {
             ...cls,
             role,
@@ -398,8 +402,10 @@ function evaluateState(pulses, lease, { assignments = [], capacity = [] } = {}) 
             generation: generationByRole.get(role) || null,
             assignmentReason: reasonByRole.get(role) || null,
             recoveryStatus: recoveryByRole.get(role) || null,
-            capacity: capacityByRole.get(role)?.maxShards ?? null,
-            stableSinceAgeMs: capacityByRole.get(role)?.stableSinceAgeMs ?? null,
+            capacity: capacityRow?.maxShards ?? null,
+            globalShardCount: capacityRow?.globalShardCount ?? null,
+            stableSinceAgeMs: capacityRow?.stableSinceAgeMs ?? null,
+            recovering,
             guildCount: p?.guildCount == null ? null : Number(p.guildCount),
             cpuPercent: p?.cpuPercent == null ? null : Number(p.cpuPercent),
             ramMB: p?.resource?.memoryMB == null ? null : Number(p.resource.memoryMB),

@@ -60,6 +60,7 @@ const DDL = [
     'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_updated_at TIMESTAMP',
     'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS stable_since TIMESTAMP',
     'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS max_shards INTEGER',
+    'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_count INTEGER',
 ];
 
 let ready = null;
@@ -108,7 +109,7 @@ class PostgresShardStore {
         await ensureTables();
         const { rows } = await seasonPool.query(`
             SELECT role, node_name, shard_ids, pid, cpu_pct, ram_mb, ram_total_mb,
-                   max_shards,
+                   max_shards, shard_count,
                    EXTRACT(EPOCH FROM (NOW() - last_heartbeat)) * 1000 AS age_ms,
                    CASE WHEN stable_since IS NULL THEN NULL
                         ELSE EXTRACT(EPOCH FROM (NOW() - stable_since)) * 1000 END AS stable_age_ms
@@ -126,6 +127,7 @@ class PostgresShardStore {
                 ageMs: row.age_ms == null ? null : Math.round(Number(row.age_ms)),
                 stableSinceAgeMs: row.stable_age_ms == null ? null : Math.round(Number(row.stable_age_ms)),
                 maxShards: toNum(row.max_shards),
+                globalShardCount: toNum(row.shard_count),
                 cpuPercent: toNum(row.cpu_pct),
                 ramMB: toNum(row.ram_mb),
                 ramTotalMB: toNum(row.ram_total_mb),

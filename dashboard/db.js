@@ -4500,6 +4500,7 @@ async function ensureNodeStatusTables() {
             'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS heartbeat_interval_ms INTEGER',
             'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS stable_since TIMESTAMP',
             'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS max_shards INTEGER',
+            'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_count INTEGER',
         ]) {
             await p.query(ddl).catch(() => {});
         }
@@ -4513,7 +4514,7 @@ async function getNodeStats() {
         p.query(`
             SELECT role, node_name, last_heartbeat, active, guild_count, member_count,
                    shard_ids, shard_ready, shard_total, started_at, cpu_pct,
-                   ram_mb, ram_total_mb, pid, version, stable_since, max_shards,
+                   ram_mb, ram_total_mb, pid, version, stable_since, max_shards, shard_count,
                    EXTRACT(EPOCH FROM (NOW() - last_heartbeat)) * 1000 AS age_ms,
                    CASE WHEN started_at IS NULL THEN NULL
                         ELSE EXTRACT(EPOCH FROM (NOW() - started_at)) END AS uptime_s
@@ -4565,6 +4566,7 @@ async function getNodeStats() {
     // shard_total is the number of shards ONE node serves, so it can never be
     // the fleet size; derive the fleet size from the highest shard id instead.
     const shardCount = Number(process.env.SHARD_COUNT)
+        || Math.max(0, ...rows.map(r => Number(r.shard_count) || 0))
         || (assignments.length ? Math.max(...assignments.map(a => a.shardId)) + 1 : 0)
         || Math.max(0, ...rows.map(r => Number(r.shard_total) || 0));
     const staleAfterMs = Number(process.env.SHARD_LEASE_MS)
@@ -4588,6 +4590,7 @@ async function getNodeStats() {
             version: row.version || null,
             lastHeartbeat: row.last_heartbeat,
             maxShards: row.max_shards == null ? null : Number(row.max_shards),
+            globalShardCount: row.shard_count == null ? null : Number(row.shard_count),
             stableSinceAgeMs: row.stable_since == null
                 ? null
                 : Math.max(0, Date.now() - new Date(row.stable_since).getTime()),

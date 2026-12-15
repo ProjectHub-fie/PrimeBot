@@ -167,7 +167,7 @@ const CATALOG = {
             { names: ['about', 'ab'], desc: 'Information about the bot' },
             { names: ['stats', 'statistics'], desc: 'Bot statistics and server count' },
             { names: ['updates', 'ulog'], desc: 'Latest bot updates and features' },
-            { names: ['ping'], desc: 'Check bot latency and connection status' },
+            { names: ['ping'], desc: 'Check latency, database and active-active shard cluster status' },
             { names: ['si', 'serverinfo', 'server'], desc: 'Server information — owner, members, channels, roles, boosts' },
         ],
     },

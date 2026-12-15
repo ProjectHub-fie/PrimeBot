@@ -109,7 +109,11 @@ function createShardRuntime({
     /** Telemetry merged into the heartbeat row. */
     function telemetry(target = client) {
         const state = shardState(target);
-        if (!state.shardTotal && !state.shardIds.length) return null;
+        // A single-active standby (sharding disabled) reports nothing. An
+        // active-active node always publishes its cluster shard count, even
+        // while it owns no shards, so a mismatched SHARD_COUNT is visible
+        // before it tries to reclaim.
+        if (!state.shardTotal && !state.shardIds.length && !enabled) return null;
         return {
             shardIds: state.shardIds,
             shardReady: state.shardReady,
@@ -119,6 +123,9 @@ function createShardRuntime({
             ramMB: memoryMB(),
             ramTotalMB: Math.round(os.totalmem() / 1024 / 1024),
             maxShards: config.maxPerNode,
+            // The cluster-wide Discord shard count, not this node's slice. A
+            // recovered node whose SHARD_COUNT disagrees must not reclaim.
+            shardCount: config.shardCount,
             pid: process.pid,
             version: process.env.npm_package_version || null,
         };

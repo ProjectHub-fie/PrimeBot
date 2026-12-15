@@ -44,7 +44,7 @@ function classifyNode(row, config, now = Date.now()) {
     if (!row) {
         return {
             role: null, nodeName: null, ageMs: null, alive: false, stable: false,
-            accepting: false, reclaimReady: false, known: false, reason: 'missing',
+            accepting: false, reclaimReady: false, configMatches: true, known: false, reason: 'missing',
             shardCount: 0, maxShards: config.maxPerNode,
             cpuPercent: null, ramPercent: null, shardIds: null,
         };
@@ -58,6 +58,12 @@ function classifyNode(row, config, now = Date.now()) {
     const maxShards = Math.max(1, num(row.maxShards) || config.maxPerNode);
     const shardIds = Array.isArray(row.shardIds) ? row.shardIds.map(Number).filter(Number.isInteger) : null;
     const shardCount = shardIds ? shardIds.length : Math.max(0, num(row.shardCount) || 0);
+    // The cluster-wide SHARD_COUNT a node publishes. A node configured with a
+    // different total computes a different plan, so it must not claim or
+    // reclaim shards until it is fixed.
+    const reportedGlobalShardCount = num(row.globalShardCount);
+    const configMatches = reportedGlobalShardCount == null
+        || reportedGlobalShardCount === Number(config.shardCount);
     // stableSinceAgeMs is how long the node has been continuously heartbeating.
     // A node that just restarted has a small value; one that never failed has
     // a large one. Unknown (legacy row) is treated as stable.
@@ -68,6 +74,7 @@ function classifyNode(row, config, now = Date.now()) {
     const overShards = shardCount >= maxShards;
     let reason = 'ok';
     if (!alive) reason = 'unhealthy';
+    else if (!configMatches) reason = 'config_mismatch';
     else if (overCpu) reason = 'cpu_capacity';
     else if (overRam) reason = 'ram_capacity';
     else if (overShards) reason = 'shard_capacity';
@@ -82,8 +89,9 @@ function classifyNode(row, config, now = Date.now()) {
         // A node may serve NEW (unowned/failover) shards as soon as it is alive
         // and under capacity. Reclaiming a preferred shard from a temporary
         // owner additionally requires `reclaimReady` (the stability window).
-        accepting: alive && !overCpu && !overRam && !overShards,
-        reclaimReady: alive && stable && !overCpu && !overRam && !overShards,
+        accepting: alive && configMatches && !overCpu && !overRam && !overShards,
+        reclaimReady: alive && configMatches && stable && !overCpu && !overRam && !overShards,
+        configMatches,
         reason,
         shardCount,
         maxShards,

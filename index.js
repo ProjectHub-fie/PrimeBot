@@ -125,6 +125,10 @@ const client = new Client({
 // enhanceConnection(client);
 
 
+// Expose the shard runtime to command handlers so /ping, /ses and /stats can
+// report the real cluster role/shard without importing index.js.
+client.shardRuntime = shardRuntime;
+
 // Initialize collections for commands
 client.commands = new Collection();
 
