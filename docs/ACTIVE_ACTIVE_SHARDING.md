@@ -126,7 +126,7 @@ Music stays on Lavalink; audio is not processed on every shard host.
 
 ## Monitoring
 
-`/stats` (public) and `$stats` show:
+The public `/stats` page and `$ping` show:
 
 - Cluster 1/2/3 status: active, unhealthy, recovering, offline.
 - Current and preferred shards per cluster.
@@ -135,6 +135,12 @@ Music stays on Lavalink; audio is not processed on every shard host.
 - Capacity and recovery stability.
 - Last heartbeat, CPU and RAM.
 - Recent failover / recovery / capacity events.
+
+`$ses` shows the one cluster and shard hosting the guild where the command was
+used, plus that shard's gateway ping.
+
+`$stats` is intentionally a general bot-statistics card: it does **not** show
+cluster, node or shard details.
 
 A node is never shown Active just because its process is running. It must own
 shards.

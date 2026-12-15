@@ -2621,11 +2621,14 @@ been stable for `SHARD_RECOVERY_STABILITY_MS`.
   verification. A DB read failure is treated as unverifiable ownership: the node
   keeps serving through a short blip, then drops its shards after one lease
   instead of risking a duplicate owner when a peer can still reach the registry.
-- **Status:** `$stats` and the public `/stats` page show Cluster 1/2/3, active /
-  unhealthy / recovering / offline, current and preferred shards, temporary
-  (transferred) shard count, ownership generation, capacity, last heartbeat, CPU
-  and RAM, plus recent failover/recovery events. A node is not shown Active just
-  because its process is running — it must own shards.
+- **Status surfaces:** the public `/stats` page and `$ping` show Cluster 1/2/3,
+  active / unhealthy / recovering / offline, current and preferred shards,
+  temporary (transferred) shard count, ownership generation, capacity, last
+  heartbeat, CPU and RAM, plus recent failover/recovery events. `$ses` shows the
+  single cluster and shard hosting the current guild, with that shard's ping.
+  `$stats` deliberately shows only general bot statistics — no cluster, node or
+  shard details. A node is not shown Active just because its process is running
+  — it must own shards.
 - **Background jobs:** `utils/sharding/globalJobs.js`:
   - per-shard: `isGuildOwnedBy(client, guildId)` before acting on a guild;
   - fleet-wide singleton: `runGlobalJob(name, { owner }, fn)` — an atomic lease

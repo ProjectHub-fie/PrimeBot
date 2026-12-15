@@ -431,7 +431,7 @@ const METADATA = {
     },
     ping: {
         category: 'Utility',
-        description: 'Measure gateway latency and database connectivity.',
+        description: 'Measure gateway latency, database connectivity and active-active shard cluster status.',
         usage: ['ping'],
     },
     np: {
