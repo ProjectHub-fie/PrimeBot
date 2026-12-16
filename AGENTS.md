@@ -1,5 +1,66 @@
 # PrimeBot — Agent Notes
 
+## Deployment — manual approval + SN1/SN2/SN3 rollout
+
+Releases are **prepared automatically** and **deployed manually**. Full operator
+guide: `docs/DEPLOYMENT.md`.
+
+- **Two workflows, one gate.** `.github/workflows/release-prepare.yml` runs on
+  every push to `main`: `npm ci`, `scripts/validate-deployment-config.js`,
+  `npm test`, then `scripts/release-manifest.js` writes a manifest (release id
+  `<sha12>-r<run_number>`, exact SHA, workflow run id, preparation time, test
+  totals), pushes the tag `release-<id>` and uploads the `release-manifest`
+  artifact. It holds **no deployment secret and no environment**, so a merge can
+  never deploy. `.github/workflows/deploy-production.yml` is `workflow_dispatch`
+  **only** (no `push`/`pull_request`/`workflow_run`/`schedule`) and its single
+  job sits behind `environment: production` (required reviewers). That is the
+  approval gate — `tests/deploymentWorkflow.test.js` asserts all of it.
+- **One job, one approval.** The deploy workflow is deliberately a single job:
+  GitHub evaluates environment protection per job, so a second job referencing
+  `production` would prompt for approval twice.
+- **The approved SHA is pinned, never `github.sha`.** `workflow_dispatch` runs on
+  the default-branch head, so the workflow checks out
+  `inputs.commit_sha` and verifies: the prepare run's `head_sha` == that SHA, the
+  manifest agrees, tag `release-<id>` points at it, and `main` is still at that
+  SHA (otherwise it fails with `OUTDATED`).
+- **Rollout is serial and stops on failure.** `scripts/deploy-rollout.js` sends
+  one signed request per node in `DEPLOYMENT_STAGE_ORDER` (sn1 → sn2 → sn3),
+  waits for the restarted node to report the approved SHA, and stops at the
+  first failure/manual step. Later nodes keep the previous release.
+- **The node proves the deploy, not the workflow.** A node is `DEPLOYED` only
+  when the **restarted process** publishes the approved commit
+  (`bot_node_status.commit_sha`, from `shared/buildInfo.js`). A process reporting
+  a different SHA is marked `STALE` and stops the rollout.
+- **Receiver is opt-in and the startup command is untouched.** `index.js` calls
+  `deployment.startDeployment()`; it returns `null` unless
+  `DEPLOYMENT_ENABLED=true` and `DEPLOYMENT_WEBHOOK_SECRET` is ≥16 chars.
+  `npm start` → `node start-bot.js` → `index.js` is unchanged (asserted by
+  `tests/deploymentRelease.test.js`).
+- **Request security:** HMAC-SHA256 over `timestamp\nnonce\nbody`
+  (`utils/deployment/auth.js`), constant-time compare, ±5 min window, single-use
+  nonce in `bot_deployment_nonce` (survives restarts), plus GitHub verification
+  of the release tag + prepare run (`releaseVerifier.js`). The secret is passed
+  through `redact()` before any log/response.
+- **One rollout at a time:** `bot_deployment_lock` is a single row updated with a
+  conditional `ON CONFLICT ... WHERE expires_at < NOW()`; an expired lock can be
+  taken over, a live one only by its own owner.
+- **Shard safety:** `utils/deployment/shardSafety.js` refuses a restart when a
+  shard is unowned or doubly owned, when the remaining healthy nodes lack
+  capacity, or when no healthy survivor exists. 3 nodes ≠ 12 shards: node count
+  is `DEPLOYMENT_STAGE_ORDER`, shard count is `SHARD_COUNT=12`.
+- **Wispbyte:** its public site blocks automated access (403) and documents no
+  restart/pull API, so nothing was invented. The receiver needs
+  `DEPLOYMENT_RESTART_COMMAND`; without it the node reports `RESTART_REQUIRED`
+  (files staged, manual restart from the panel) instead of a false `DEPLOYED`.
+- **Dashboard is read-only.** `/api/deployment` is `requireAuth` +
+  `canBypassFeatureGates` (owner) and there is no POST/PUT/PATCH/DELETE — a
+  dashboard button would bypass the GitHub environment approval. The `/stats`
+  panel (`dashboard/public/js/deployment.js`) hides itself on 401/403.
+- **State lives in the SEASON DB** (`bot_deployment_release/_state/_node/_lock/
+  _nonce/_audit`, migration `0042_deployment_control.sql`, also self-created by
+  `utils/deployment/store.js`). Same pool as `bot_node_status` and
+  `bot_shard_assignment` — no new database or service.
+
 ## Dashboard (Vercel) auth — known gotchas
 
 The dashboard is deployed to Vercel as a serverless Express app (`dashboard/server.js` via `vercel.json`). Login uses Discord OAuth2 → `/auth/callback` → redirect to `/`. **The dashboard is now a server-rendered multi-page app (MPA)**, not a SPA: each route is a real HTML page rendered by Express. The old `dashboard/public/index.html` + `dashboard/public/app.js` SPA are gone.

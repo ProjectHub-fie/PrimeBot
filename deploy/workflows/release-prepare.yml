@@ -1,0 +1,129 @@
+# Release preparation for the SN1 + SN2 + SN3 fleet.
+#
+# This workflow only PREPARES a release: it installs, runs the full suite,
+# writes a release manifest (release id + exact SHA + run id + preparation
+# time), tags the commit `release-<id>` and uploads the manifest. It never
+# touches a node and holds no deployment secret, so a merge to main can never
+# deploy by itself.
+#
+# Deployment is a separate, manual workflow (deploy-production.yml) that runs
+# against the tag produced here.
+name: Release Prepare
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+run-name: Prepare release (${{ github.sha }})
+
+permissions:
+  contents: write # push the release-<id> tag
+  actions: read
+
+concurrency:
+  group: release-prepare
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      - name: Validate deployment configuration
+        # Fails the release (not the node) when the deployment wiring is
+        # internally inconsistent — a bad stage order or a shard count that
+        # cannot be spread over the nodes.
+        run: node scripts/validate-deployment-config.js
+
+      - name: Run the full test suite
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/release"
+          npm test 2>&1 | tee "$RUNNER_TEMP/release/tests.log"
+
+      - name: Build the release manifest
+        id: manifest
+        run: |
+          node scripts/release-manifest.js \
+            --out "$RUNNER_TEMP/release/release-manifest.json" \
+            --sha "${{ github.sha }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-number "${{ github.run_number }}" \
+            --tests-passed "$(grep -aE '^(#|ℹ) pass ' "$RUNNER_TEMP/release/tests.log" | awk '{print $NF}' | tail -1)" \
+            --tests-failed "$(grep -aE '^(#|ℹ) fail ' "$RUNNER_TEMP/release/tests.log" | awk '{print $NF}' | tail -1)" \
+            --skipped "$(grep -aE '^(#|ℹ) skipped ' "$RUNNER_TEMP/release/tests.log" | awk '{print $NF}' | tail -1)" \
+            --node-order "${DEPLOYMENT_STAGE_ORDER:-sn1,sn2,sn3}" \
+            --shard-count "${SHARD_COUNT:-12}" \
+            --mark ready
+        env:
+          DEPLOYMENT_STAGE_ORDER: ${{ vars.DEPLOYMENT_STAGE_ORDER }}
+          SHARD_COUNT: ${{ vars.SHARD_COUNT }}
+
+      - name: Tag the prepared commit
+        # The tag is the binding between release id and SHA that every node
+        # verifies before it changes files.
+        run: |
+          git tag -f "${{ steps.manifest.outputs.tag }}" "${{ steps.manifest.outputs.commit_sha }}"
+          git push origin "refs/tags/${{ steps.manifest.outputs.tag }}" --force
+
+      - name: Upload the release manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest
+          path: ${{ runner.temp }}/release/release-manifest.json
+          retention-days: 90
+
+      - name: Upload the test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tests-log
+          path: ${{ runner.temp }}/release/tests.log
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Write the step summary
+        if: always()
+        run: |
+          MANIFEST="$RUNNER_TEMP/release/release-manifest.json"
+          echo "### Release preparation" >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "$MANIFEST" ]; then
+            node -e '
+              const m = require(process.argv[1]);
+              console.log(`- Release: \`${m.releaseId}\``);
+              console.log(`- Commit: \`${m.commitSha}\``);
+              console.log(`- Workflow run: ${m.workflowRunId}`);
+              console.log(`- Prepared at: ${m.preparedAt}`);
+              console.log(`- Tests: ${m.tests.passed} passed / ${m.tests.failed} failed (${m.tests.skipped} skipped)`);
+              console.log(`- Status: **${m.status}**`);
+              console.log("");
+              console.log("Deploy with **Deploy Production** → release id `" + m.releaseId + "`.");
+            ' "$MANIFEST" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "> :x: no manifest was produced — this release is not deployable" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Record a failed preparation
+        if: failure()
+        run: |
+          # No tag is pushed and no deployable manifest is uploaded for a failed
+          # preparation, so the release cannot be approved by accident.
+          echo "> :x: preparation FAILED — this commit is not deployable" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::release preparation failed; no release tag was created"
