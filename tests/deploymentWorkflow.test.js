@@ -9,9 +9,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const WORKFLOWS = path.join(__dirname, '..', '.github', 'workflows');
+const ROOT = path.join(__dirname, '..');
+// Authored in deploy/workflows/, copied into .github/workflows/ by
+// scripts/install-workflows.js (a token without the `workflow` scope cannot push
+// into .github/workflows/). Validate whichever copy is authoritative.
+const INSTALLED_WORKFLOWS = path.join(ROOT, '.github', 'workflows');
+const SOURCE_WORKFLOWS = path.join(ROOT, 'deploy', 'workflows');
+const WORKFLOWS = fs.existsSync(path.join(INSTALLED_WORKFLOWS, 'deploy-production.yml'))
+    ? INSTALLED_WORKFLOWS
+    : SOURCE_WORKFLOWS;
 const DEPLOY = fs.readFileSync(path.join(WORKFLOWS, 'deploy-production.yml'), 'utf8');
 const PREPARE = fs.readFileSync(path.join(WORKFLOWS, 'release-prepare.yml'), 'utf8');
+const { install, FILES } = require('../scripts/install-workflows');
 
 /** Keys directly under a top-level mapping key (e.g. the `on:` triggers). */
 function childKeys(yaml, key) {
@@ -125,6 +134,18 @@ test('workflows: the deployment docs and env example describe the same flow', ()
     }
     assert.match(docs, /Wispbyte/);
     assert.match(docs, /approval/i);
+});
+
+test('workflows: the authored copies exist and the installer keeps them in sync', () => {
+    for (const name of FILES) {
+        assert.ok(fs.existsSync(path.join(SOURCE_WORKFLOWS, name)), `deploy/workflows/${name} is missing`);
+    }
+    // Only assert the installed state when the files have actually been copied
+    // in; a fresh checkout that has not run the installer yet is still valid.
+    if (WORKFLOWS === INSTALLED_WORKFLOWS) {
+        const result = install({ check: true, log: () => {} });
+        assert.equal(result.ok, true, JSON.stringify(result.pending));
+    }
 });
 
 test('workflows: every workflow file is valid UTF-8 text with an on: and jobs: block', () => {

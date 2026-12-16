@@ -22,7 +22,8 @@
     "profile": "node scripts/cpu-profile.js",
     "deploy:manifest": "node scripts/release-manifest.js",
     "deploy:validate": "node scripts/validate-deployment-config.js",
-    "deploy:rollout": "node scripts/deploy-rollout.js"
+    "deploy:rollout": "node scripts/deploy-rollout.js",
+    "deploy:install-workflows": "node scripts/install-workflows.js"
   },
   "dependencies": {
     "@discordjs/util": "^1.1.1",

@@ -19,7 +19,14 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const KNOWN_NODES = new Set(['sn1', 'sn2', 'sn3']);
-const WORKFLOWS = path.join(ROOT, '.github', 'workflows');
+const INSTALLED_WORKFLOWS = path.join(ROOT, '.github', 'workflows');
+// The workflows are authored in deploy/workflows/ (a token without the
+// `workflow` scope cannot push into .github/workflows/) and copied in by
+// scripts/install-workflows.js. Validate whichever copy is authoritative here.
+const SOURCE_WORKFLOWS = path.join(ROOT, 'deploy', 'workflows');
+const WORKFLOWS = fs.existsSync(path.join(INSTALLED_WORKFLOWS, 'deploy-production.yml'))
+    ? INSTALLED_WORKFLOWS
+    : SOURCE_WORKFLOWS;
 
 function read(file) {
     return fs.readFileSync(path.join(ROOT, file), 'utf8');
@@ -75,6 +82,18 @@ function validateWorkflows() {
     }
     if (/DEPLOYMENT_WEBHOOK_SECRET:\s*\$\{\{\s*inputs\./.test(deploy)) {
         problems.push('deploy-production.yml must read the secret from secrets, never from inputs');
+    }
+
+    if (fs.existsSync(path.join(SOURCE_WORKFLOWS, 'deploy-production.yml'))
+        && fs.existsSync(path.join(INSTALLED_WORKFLOWS, 'deploy-production.yml'))) {
+        // Both copies present: they must not drift apart.
+        for (const name of ['deploy-production.yml', 'release-prepare.yml']) {
+            const source = fs.readFileSync(path.join(SOURCE_WORKFLOWS, name), 'utf8');
+            const installed = fs.readFileSync(path.join(INSTALLED_WORKFLOWS, name), 'utf8');
+            if (source !== installed) {
+                problems.push(`${name} differs between deploy/workflows and .github/workflows — run scripts/install-workflows.js`);
+            }
+        }
     }
 
     if (fs.existsSync(preparePath)) {

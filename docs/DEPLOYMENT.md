@@ -57,6 +57,21 @@ restart — this is **not** a success).
 
 ## 3. One-time setup
 
+### 3.0 Install the workflow files (once)
+
+The two workflows are authored in `deploy/workflows/` and copied into
+`.github/workflows/` by a script:
+
+```bash
+npm run deploy:install-workflows        # copy missing/changed files
+npm run deploy:install-workflows -- --check   # verify they are in sync
+```
+
+They live there because a token without the `workflow` scope cannot push into
+`.github/workflows/` at all — GitHub answers `404` for those paths. Once the
+copies are installed and committed, `scripts/validate-deployment-config.js`
+fails if the two locations ever drift apart.
+
 ### 3.1 Protect the `production` environment
 
 1. Repository → **Settings → Environments → New environment → `production`**.
@@ -251,8 +266,9 @@ taken over. The panel shows `Lock: <owner> · expired` when that is the case.
 
 | Added | Purpose |
 | --- | --- |
-| `.github/workflows/release-prepare.yml` | Test, tag, manifest on merge. |
-| `.github/workflows/deploy-production.yml` | Manual, environment-protected rollout. |
+| `deploy/workflows/release-prepare.yml` → `.github/workflows/` | Test, tag, manifest on merge. |
+| `deploy/workflows/deploy-production.yml` → `.github/workflows/` | Manual, environment-protected rollout. |
+| `scripts/install-workflows.js` | Copies the two workflows into `.github/workflows/` (idempotent, `--check` for CI). |
 | `utils/deployment/{config,auth,store,coordinator,git,releaseVerifier,receiver,shardSafety,notify,index}.js` | Receiver, state machine, lock, verification, pre-flight, notifications. |
 | `scripts/{release-manifest,deploy-rollout,validate-deployment-config}.js` | Manifest, rolling rollout driver, config guards. |
 | `migrations/0042_deployment_control.sql` | Deployment tables (also self-created at first use). |
