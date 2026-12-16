@@ -43,6 +43,10 @@ if (!shardRuntime.enabled
 const IS_SECONDARY = process.env.BOT_FAILOVER_ENABLED !== 'false' &&
                      (['sn2', 'sn3', 'secondary', 'tertiary'].includes(process.env.NODE_ROLE));
 
+// Opt-in escape hatch, read once: a node that cannot reach the registry serves
+// every shard itself instead of standing by. Duplicate sessions are the cost.
+const SHARD_FAIL_OPEN = String(process.env.SHARD_FAIL_OPEN || '').toLowerCase() === 'true';
+
 if (SHARDING_ENABLED) {
     console.log(
         `[SHARD] Active-active sharding enabled: ${shardRuntime.config.shardCount} shards across ${shardRuntime.config.nodes.join(', ')} `
@@ -50,8 +54,13 @@ if (SHARDING_ENABLED) {
         + `failover=${shardRuntime.config.failoverEnabled ? 'on' : 'off'}, recovery-stability=${Math.round(shardRuntime.config.recoveryStabilityMs / 1000)}s).`,
     );
     shardRuntime.checkStore().then((check) => {
-        if (check.ok) console.log('[SHARD] Shard store ready (bot_shard_assignment).');
-        else console.error(`[SHARD] Shard store UNAVAILABLE: ${check.error || check.reason} — the primary node will serve every shard so the bot stays online.`);
+        if (check.ok) console.log(`[SHARD] Shard store ready (bot_shard_assignment)${check.store ? ` via ${check.store}` : ''}.`);
+        else console.error(
+            `[SHARD] Shard store UNAVAILABLE: ${check.error || check.reason}${check.store ? ` (store: ${check.store})` : ''} — `
+            + (SHARD_FAIL_OPEN
+                ? 'SHARD_FAIL_OPEN is set, so the primary will serve every shard itself.'
+                : 'this node will not claim shards; set SHARD_FAIL_OPEN=true on the primary only if you accept duplicate sessions.'),
+        );
     }).catch(() => {});
 } else if (shardRuntime.enabled) {
     // SHARD_MODE=static with SHARD_COUNT set: still single-active. The node that
@@ -1032,7 +1041,7 @@ async function connectBot(leaseAlreadyAcquired = false) {
                 // deliberately; the primary role is the only one that may.
                 const primaryRole = shardRuntime.config.nodes[0];
                 const isPrimary = shardRuntime.identity.role === primaryRole;
-                const forced = String(process.env.SHARD_FAIL_OPEN || '').toLowerCase() === 'true';
+                const forced = SHARD_FAIL_OPEN;
                 if (isPrimary && forced) {
                     shardRuntime.serveAllShards(client);
                     console.warn(

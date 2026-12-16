@@ -302,15 +302,47 @@ function createShardRuntime({
         return true;
     }
 
+    function describeStore() {
+        if (!shardStore) return 'none';
+        const proto = Object.getOwnPropertyNames(Object.getPrototypeOf(shardStore) || {})
+            .filter(name => name !== 'constructor');
+        const own = Object.keys(shardStore);
+        const methods = [...new Set([...proto, ...own])].sort();
+        const name = (shardStore.constructor && shardStore.constructor.name) || 'object';
+        return `${name}{${methods.join(',')}}`;
+    }
+
+    /**
+     * Resolve a probe instead of assuming one method exists. `ensureTables` is
+     * the schema hook; a store that has no schema (in-memory, or a future
+     * adapter) answers with any read. Assuming `store.ensureTables` used to
+     * fail with "shardStore.ensureTables is not a function" on a store that was
+     * perfectly healthy, which read as "the registry is down".
+     */
+    function storeProbe() {
+        if (!shardStore) return null;
+        if (typeof shardStore.ensureTables === 'function') return () => shardStore.ensureTables();
+        if (typeof shardStore.listNodes === 'function') return () => shardStore.listNodes();
+        return null;
+    }
+
     /** Check the shard store before relying on it (boot diagnostics). */
     async function checkStore() {
         if (!enabled) return { ok: false, reason: 'disabled' };
         if (config.isStatic) return { ok: true, reason: 'static' };
+        const probe = storeProbe();
+        if (!probe) {
+            return {
+                ok: false,
+                reason: 'store_has_no_probe',
+                error: `shard store exposes neither ensureTables() nor listNodes() (store: ${describeStore()})`,
+            };
+        }
         try {
-            await shardStore.ensureTables();
-            return { ok: true };
+            await probe();
+            return { ok: true, store: describeStore() };
         } catch (err) {
-            return { ok: false, error: err.message };
+            return { ok: false, error: err.message, store: describeStore() };
         }
     }
 

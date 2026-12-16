@@ -158,6 +158,22 @@ capacity blocks are de-duplicated to one line per shard per minute. When the
 preferred node is down, the first healthy node in plan order reports the block
 so it is never silent.
 
+### `[SHARD] Shard store UNAVAILABLE`
+
+The boot probe reports the registry it actually reached, so the line is now
+specific:
+
+```
+[SHARD] Shard store ready (bot_shard_assignment) via PostgresShardStore{claim,ensureTables,listNodes,...}.
+[SHARD] Shard store UNAVAILABLE: ECONNREFUSED 5432 (store: PostgresShardStore{...}) — this node will not claim shards; ...
+[SHARD] Shard store UNAVAILABLE: shard store exposes neither ensureTables() nor listNodes() (store: Object{}) — ...
+```
+
+The third form means the injected store object is not a shard store at all —
+a wiring bug, not a database problem. A line ending in `is not a function` is
+never a database failure: it means the probe called a method the store does not
+have, which is what produced the original false alarm.
+
 ## 6. Capacity
 
 A survivor takes a shard only while it is under `SHARD_MAX_PER_NODE`,
