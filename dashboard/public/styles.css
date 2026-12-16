@@ -577,6 +577,19 @@ code {
   margin-bottom: 18px;
 }
 .stats-band-title { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-dim); }
+/* Deployment Manager panel (/stats). Read-only view of the rollout state. */
+.deploy-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin: 14px 0 4px; }
+.deploy-item { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 10px; background: var(--surface-2, rgba(255,255,255,0.03)); }
+.deploy-item-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-faint); }
+.deploy-item-value { font-size: 13.5px; font-weight: 600; color: var(--text); word-break: break-word; }
+.deploy-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: 0.03em; }
+.deploy-pill.ok { background: rgba(46, 204, 113, 0.15); color: #2ecc71; }
+.deploy-pill.warn { background: rgba(241, 196, 15, 0.15); color: #f1c40f; }
+.deploy-pill.bad { background: rgba(231, 76, 60, 0.15); color: #e74c3c; }
+.deploy-sha-mismatch { color: #e74c3c; font-weight: 600; }
+.deploy-empty { text-align: center; color: var(--text-faint); padding: 14px 0; }
+.deploy-note { margin: 10px 0 0; font-size: 12px; color: var(--text-faint); }
+.deploy-band .fleet-nodes-wrap { display: block; }
 .stats-band-sub { font-size: 12.5px; color: var(--text-faint); font-weight: 500; }
 
 .stats-cards {

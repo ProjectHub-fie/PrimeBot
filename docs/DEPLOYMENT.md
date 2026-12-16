@@ -1,0 +1,278 @@
+# Manual approval + automated multi-node deployment
+
+This document describes how PrimeBot is released to the **SN1 + SN2 + SN3** fleet
+(3 nodes, **12 Discord shards**, active-active) and how to operate, recover and
+roll back a deployment.
+
+The short version:
+
+```
+AI agent opens PR ──▶ you review + merge to main ──▶ Release Prepare (tests, tag, manifest)
+                                                        │
+                                                        ▼
+                              you run "Deploy Production" and approve the
+                              `production` environment ──▶ SN1 ──▶ SN2 ──▶ SN3
+```
+
+A merge to `main` **never** deploys. It only produces a tested, tagged,
+identifiable release. Deploying requires two human actions: starting the
+workflow and approving the protected environment.
+
+---
+
+## 1. What runs where
+
+| Piece | Location | Purpose |
+| --- | --- | --- |
+| `release-prepare.yml` | GitHub Actions, on push to `main` | Installs, validates config, runs the full suite, writes the manifest, tags `release-<id>`. No deployment secret. |
+| `deploy-production.yml` | GitHub Actions, `workflow_dispatch` only | Approval gate (`production` environment), release verification, rolling rollout. |
+| `utils/deployment/*` | Bot process | Receiver (per node), coordinator state machine, persistent lock, shard pre-flight, audit, owner notifications. |
+| `bot_deployment_*` tables | SEASON database | Release records, rollout state, per-node status, lock, nonce replay protection, audit trail. |
+| Deployment panel | `/stats` (dashboard) | Read-only view of the rollout. No deploy button by design. |
+
+Node count and shard count are different things: `DEPLOYMENT_STAGE_ORDER=sn1,sn2,sn3`
+is three **nodes**; `SHARD_COUNT=12` is twelve **shards** distributed across them
+by the existing sharding coordinator.
+
+---
+
+## 2. Release lifecycle
+
+| Status | Meaning |
+| --- | --- |
+| `IDLE` | Nothing prepared yet. |
+| `AWAITING_APPROVAL` | Release prepared and tested; waiting for the owner to run and approve a deployment. |
+| `DEPLOYING` | A rollout is running (SN1 → SN2 → SN3). |
+| `HEALTH_CHECK` | A node restarted; waiting for it to report the approved SHA. |
+| `DEPLOYED` | All three nodes report the approved SHA. |
+| `FAILED` | The rollout stopped. Later nodes were not touched. |
+| `ROLLBACK` | The rollout stopped and a rollback target is known and available. |
+| `OUTDATED` | `main` moved past the release; prepare the newer commit instead. |
+
+Per node: `PENDING → DEPLOYING → DEPLOYED`, or `FAILED`, `STALE` (reported a
+different commit), or `RESTART_REQUIRED` (files staged, host needs a manual
+restart — this is **not** a success).
+
+---
+
+## 3. One-time setup
+
+### 3.1 Protect the `production` environment
+
+1. Repository → **Settings → Environments → New environment → `production`**.
+2. Enable **Required reviewers** and add yourself (and anyone else allowed to
+   ship). This is the approval gate: without approval the deploy workflow's only
+   job never starts.
+3. Optionally restrict **Deployment branches** to `main`.
+
+### 3.2 Repository variables
+
+| Variable | Example | Meaning |
+| --- | --- | --- |
+| `DEPLOYMENT_STAGE_ORDER` | `sn1,sn2,sn3` | Rollout order. Never parallel. |
+| `SHARD_COUNT` | `12` | Total gateway shards (must be ≥ node count). |
+| `PRODUCTION_URL` | `https://…` | Cosmetic link for the environment. |
+
+### 3.3 Secrets
+
+| Secret | Where | Purpose |
+| --- | --- | --- |
+| `DEPLOYMENT_WEBHOOK_SECRET` | environment `production` | HMAC-SHA256 key shared with every node's receiver. Generate with `openssl rand -hex 32`. |
+| `NODE_SN1_DEPLOY_URL` | environment `production` | Base URL of SN1's receiver, e.g. `https://sn1.example.com`. |
+| `NODE_SN2_DEPLOY_URL` | environment `production` | Same for SN2. |
+| `NODE_SN3_DEPLOY_URL` | environment `production` | Same for SN3. |
+
+`GITHUB_TOKEN` is used by the workflow for verification; it is provided by
+Actions and needs no configuration.
+
+### 3.4 Per-node configuration
+
+Add to each host's environment (see `.env.example` for the full list):
+
+```bash
+NODE_ROLE=sn1                       # sn2 on the second host, sn3 on the third
+SHARD_COUNT=12                      # same on every host
+SHARD_NODES=sn1,sn2,sn3             # same on every host
+
+DEPLOYMENT_ENABLED=true
+DEPLOYMENT_WEBHOOK_SECRET=<same value as the GitHub secret>
+DEPLOYMENT_REPO_DIR=/home/container # the checkout the receiver updates
+DEPLOYMENT_RESTART_COMMAND=<command that restarts this app>
+DEPLOYMENT_GITHUB_TOKEN=<read-only token for release verification>
+```
+
+Without `DEPLOYMENT_ENABLED=true` the receiver never starts, no port is opened
+and nothing about the bot changes. `DEPLOYMENT_NODE_ID` defaults to `NODE_ROLE`.
+
+**The startup command is unchanged.** Every host still runs `npm start`
+(`node start-bot.js`), which spawns `index.js` with the same heap flags and
+restart backoff as before. The receiver is started from inside `index.js` and is
+inert unless enabled.
+
+---
+
+## 4. Deploying a release
+
+1. Merge the PR. **Release Prepare** runs the full suite and prints:
+
+   ```
+   - Release: `66bef13e3d9f-r42`
+   - Commit: `66bef13e3d9f…`
+   - Status: **READY**
+   ```
+
+2. GitHub → **Actions → Deploy Production → Run workflow**:
+   - `release_id` — from the summary above
+   - `commit_sha` — the full SHA from the summary
+   - `prepare_run_id` — the Release Prepare run id
+   - `confirm` — type `deploy`
+
+3. Approve the `production` environment when GitHub asks. One approval covers
+   the whole run (the workflow has exactly one job, so there is exactly one gate).
+
+4. Watch the rollout. The job verifies, in order:
+   - the actor has `admin`/`maintain` permission;
+   - the prepare run succeeded **for this exact SHA**;
+   - the manifest's release id, SHA and test result agree;
+   - the tag `release-<id>` points at this SHA;
+   - `main` is still at this SHA (otherwise the release is `OUTDATED` and the
+     run fails — approval must never ship a newer or older commit by accident);
+   - then SN1 → SN2 → SN3, each waiting until the restarted process reports the
+     approved SHA.
+
+If a node fails, the rollout stops: later nodes keep running the previous
+release, so the fleet is never left half-upgraded.
+
+---
+
+## 5. Wispbyte: what is automatic and what is not
+
+The nodes are hosted on **Wispbyte**. Its public site blocks automated access
+(HTTP 403) and it publishes no documented REST API for "restart this server" or
+"pull this commit". **No endpoint was invented.** The receiver therefore drives
+the deployment with two host-provided primitives:
+
+- a **checkout** (`DEPLOYMENT_REPO_DIR` + `git`), and
+- a **restart command** (`DEPLOYMENT_RESTART_COMMAND`) that the host itself
+  provides.
+
+What that means in practice:
+
+| Host capability | Result |
+| --- | --- |
+| Inbound HTTPS to the receiver **and** a restart command | Fully automatic SN1 → SN2 → SN3 rollout. |
+| Restart command only (no inbound HTTPS) | Run the workflow, then restart each host from the Wispbyte panel in the printed order. The panel shows `RESTART_REQUIRED` until the restarted node reports the approved SHA. |
+| Neither | Preparation + approval are still fully automated and audited; the deployment stops with `RESTART_REQUIRED` and a clear message instead of pretending to succeed. |
+
+The receiver never reports `DEPLOYED` on the strength of "I started a process".
+A node is `DEPLOYED` only when the **restarted** process publishes the approved
+commit in its heartbeat (`bot_node_status.commit_sha`).
+
+If Wispbyte later exposes a restart API, set `DEPLOYMENT_RESTART_COMMAND` to the
+call (for example `curl -fsS -X POST "$WISP_RESTART_URL"`) and nothing else
+changes.
+
+---
+
+## 6. Recovery and rollback
+
+**A node failed mid-rollout**
+
+1. Open `/stats` → Deployment panel: the failed node shows `FAILED` with the
+   reason, and the lock is released.
+2. Fix the cause (usually a missing restart command or a dirty checkout).
+3. Re-run **Deploy Production** with the same release id. The coordinator resumes
+   the same release; nodes already `DEPLOYED` are skipped.
+
+**A node is running the wrong commit (`STALE`)**
+
+The node answered with a SHA that is not the approved one. The rollout stops and
+the owner is notified. Restart the host so it picks up the checkout, then re-run
+the deployment.
+
+**A node is unreachable**
+
+The rollout stops at that node. Nodes before it run the new release, nodes after
+it run the previous one. Re-run the deployment once the node is back; the
+coordinator continues from the first non-deployed stage.
+
+**Rolling back**
+
+Rollback is offered only when the previous release is known (a `READY` row in
+`bot_deployment_release`) and rollback is supported by the caller. Otherwise the
+state is `FAILED` with `rollbackStatus=UNAVAILABLE` — a rollback to an unknown
+commit is never attempted. To roll back, re-deploy the previous release id
+through the same approval flow.
+
+**The lock is stuck**
+
+The lock expires after `DEPLOYMENT_LOCK_TTL_MS` (15 minutes) and may then be
+taken over. The panel shows `Lock: <owner> · expired` when that is the case.
+
+---
+
+## 7. Security model
+
+- **Approval cannot be bypassed.** The deploy workflow has no `push`,
+  `pull_request`, `workflow_run` or `schedule` trigger, and its only job is
+  behind the `production` environment. The dashboard is read-only; there is no
+  "deploy" or "rollback" button that could skip the gate.
+- **Requests are authenticated and replay-proof.** HMAC-SHA256 over
+  `timestamp\nnonce\nbody`, constant-time comparison, ±5 minute window, and
+  single-use nonces stored in the database so a replay survives a restart.
+- **A signed request is not enough.** The receiver verifies the release tag
+  `release-<id>` points at the requested SHA and that the prepare workflow run
+  for that SHA concluded `success`.
+- **Only an exact SHA is deployed.** The checkout is by SHA, never by branch; a
+  dirty working tree is refused unless `DEPLOYMENT_ALLOW_DIRTY=true`.
+- **One rollout at a time.** A single-row Postgres lock (`bot_deployment_lock`)
+  is taken before any file changes and only released by its owner or on expiry.
+- **Secrets are never logged.** Every log line and error passes through
+  `redact()`, and the tests assert the secret never appears in the output.
+- **Least privilege.** The deploy workflow has `contents: read`; only the
+  preparation workflow may write (to push the release tag).
+
+---
+
+## 8. Configuration report
+
+**Reused as-is**
+
+| Existing | Role in the deployment system |
+| --- | --- |
+| `npm start` → `node start-bot.js` → `index.js` | Unchanged. The receiver starts inside `index.js`. |
+| `NODE_ROLE` / `SHARD_NODES` / `SHARD_COUNT` (12) | `DEPLOYMENT_NODE_ID` defaults to `NODE_ROLE`; shard count and node order come from the same values. |
+| `bot_node_status` (SEASON DB) | Now also carries `commit_sha` + `release_id`, so the verifier reads what each node actually runs. |
+| `utils/sharding/*` coordinator | Supplies the live snapshot used by the shard pre-flight check. |
+| `dashboard/auth.js` (`canBypassFeatureGates`) | Owner gate for `/api/deployment`. |
+| `SEASON_DATABASE_URL` pool | Stores all deployment state; no new database or service. |
+
+**Added**
+
+| Added | Purpose |
+| --- | --- |
+| `.github/workflows/release-prepare.yml` | Test, tag, manifest on merge. |
+| `.github/workflows/deploy-production.yml` | Manual, environment-protected rollout. |
+| `utils/deployment/{config,auth,store,coordinator,git,releaseVerifier,receiver,shardSafety,notify,index}.js` | Receiver, state machine, lock, verification, pre-flight, notifications. |
+| `scripts/{release-manifest,deploy-rollout,validate-deployment-config}.js` | Manifest, rolling rollout driver, config guards. |
+| `migrations/0042_deployment_control.sql` | Deployment tables (also self-created at first use). |
+| `dashboard/deploymentView.js`, `/api/deployment`, `/stats` panel | Read-only deployment visibility. |
+| `DEPLOYMENT_*` env vars | Documented in `.env.example`. |
+
+**Not changed:** the sharding plan, the startup command, the existing test
+workflow, and every behaviour on a host without `DEPLOYMENT_ENABLED`.
+
+---
+
+## 9. Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `release_tag_unavailable:404` | Preparation did not push the tag | Re-run Release Prepare; check `contents: write`. |
+| `release_not_verified` | Prepare run not successful, or run/SHA mismatch | Deploy the release id from the successful run's summary. |
+| `deployment_lock_held` | Another rollout is running or a stale lock exists | Wait for expiry (`DEPLOYMENT_LOCK_TTL_MS`), then re-run. |
+| `dirty_checkout` | Local edits on the host | Commit/stash them, or set `DEPLOYMENT_ALLOW_DIRTY=true` deliberately. |
+| `restart_command_unconfigured` | No `DEPLOYMENT_RESTART_COMMAND` | Restart the host manually; the panel shows `RESTART_REQUIRED`. |
+| `stale_node` | Node reported a different SHA | Restart the host and re-run. |
+| `insufficient_capacity:4>0` | Remaining nodes cannot absorb the shards | Add capacity or lower `SHARD_MAX_PER_NODE` pressure before retrying. |
+| `release is OUTDATED` | `main` moved past the release | Prepare and deploy the newer commit. |

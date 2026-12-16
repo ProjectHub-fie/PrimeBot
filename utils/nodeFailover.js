@@ -11,6 +11,7 @@ const { sql } = require('drizzle-orm');
 // id. They used to disagree (the pulse fell back to the literal 'local'), which
 // collapsed all three nodes into one monitoring row.
 const { normalizeNodeRole, resolveNodeIdentity } = require('./nodeIdentity');
+const { getBuildInfo } = require('../shared/buildInfo');
 
 // Role priority: lower number = higher priority (wins the lease).
 // sn1 always wins; sn2 beats sn3; sn3 is last resort.
@@ -237,6 +238,11 @@ async function ensureTable() {
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS stable_since TIMESTAMP`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS max_shards INTEGER`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_count INTEGER`);
+    // Which exact commit this process is running. The deployment verifier
+    // compares it with the approved release; a stale process is visible here
+    // even before it answers anything.
+    await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS commit_sha VARCHAR(40)`);
+    await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS release_id VARCHAR(64)`);
     tableReady = true;
 }
 
@@ -259,6 +265,7 @@ async function writeHeartbeat(role, active) {
     // inactiveMarked). markInactive() itself passes active=false and is allowed.
     if (active && inactiveMarked) return;
     await ensureTable();
+    const buildInfo = getBuildInfo();
     // Live guild/member counts from the connected client, when a provider is
     // registered (only the ACTIVE node is logged in, so only it has counts).
     // A provider failure must never break the heartbeat itself.
@@ -287,7 +294,7 @@ async function writeHeartbeat(role, active) {
         INSERT INTO bot_node_status (
             role, node_name, last_heartbeat, active, guild_count, member_count, heartbeat_interval_ms,
             shard_ids, shard_ready, shard_total, started_at, cpu_pct, ram_mb, ram_total_mb, pid, version,
-            stable_since, max_shards, shard_count
+            stable_since, max_shards, shard_count, commit_sha, release_id
         )
         VALUES (
             ${role}, ${NODE_NAME}, NOW(), ${active}, ${guildCount}, ${memberCount}, ${intervalMs},
@@ -302,7 +309,9 @@ async function writeHeartbeat(role, active) {
             ${shard ? shard.version ?? null : null},
             NOW(),
             ${shard ? shard.maxShards ?? null : null},
-            ${shard ? shard.shardCount ?? null : null}
+            ${shard ? shard.shardCount ?? null : null},
+            ${buildInfo.commitSha},
+            ${buildInfo.releaseId}
         )
         ON CONFLICT (role) DO UPDATE SET
             node_name = EXCLUDED.node_name,
@@ -322,6 +331,8 @@ async function writeHeartbeat(role, active) {
             version = EXCLUDED.version,
             max_shards = EXCLUDED.max_shards,
             shard_count = EXCLUDED.shard_count,
+            commit_sha = EXCLUDED.commit_sha,
+            release_id = EXCLUDED.release_id,
             -- A gap longer than the failure timeout is a restart / partition:
             -- restart the stability clock so the node reclaims its preferred
             -- shards only after SHARD_RECOVERY_STABILITY_MS of healthy beats.
@@ -369,10 +380,11 @@ async function writeHeartbeatWithLease(role) {
     }
 
     const intervalMs = currentHeartbeatIntervalMs();
+    const buildInfo = getBuildInfo();
     const result = await seasonDb.execute(sql`
         WITH hb AS (
-            INSERT INTO bot_node_status (role, node_name, last_heartbeat, active, guild_count, member_count, heartbeat_interval_ms, stable_since)
-            VALUES (${role}, ${NODE_NAME}, NOW(), true, ${guildCount}, ${memberCount}, ${intervalMs}, NOW())
+            INSERT INTO bot_node_status (role, node_name, last_heartbeat, active, guild_count, member_count, heartbeat_interval_ms, stable_since, commit_sha, release_id)
+            VALUES (${role}, ${NODE_NAME}, NOW(), true, ${guildCount}, ${memberCount}, ${intervalMs}, NOW(), ${buildInfo.commitSha}, ${buildInfo.releaseId})
             ON CONFLICT (role) DO UPDATE SET
                 node_name = EXCLUDED.node_name,
                 last_heartbeat = NOW(),
@@ -380,6 +392,8 @@ async function writeHeartbeatWithLease(role) {
                 guild_count = EXCLUDED.guild_count,
                 member_count = EXCLUDED.member_count,
                 heartbeat_interval_ms = EXCLUDED.heartbeat_interval_ms,
+                commit_sha = EXCLUDED.commit_sha,
+                release_id = EXCLUDED.release_id,
                 stable_since = CASE
                     WHEN bot_node_status.last_heartbeat < NOW() - (${SHARD_FAILURE_TIMEOUT_MS}::int * INTERVAL '1 millisecond')
                         THEN NOW()

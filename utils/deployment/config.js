@@ -1,0 +1,109 @@
+/**
+ * Deployment receiver / coordinator configuration.
+ *
+ * Everything is opt-in. With `DEPLOYMENT_ENABLED` unset the receiver never
+ * starts, no port is opened and the bot behaves exactly as before — which is
+ * also what every node does today on Wispbyte, where inbound HTTP is not
+ * guaranteed.
+ *
+ * Node identity is NOT a new concept: `DEPLOYMENT_NODE_ID` defaults to the
+ * existing shard `NODE_ROLE` (utils/nodeIdentity.js), so one variable per host
+ * keeps the shard plan and the deployment plan in agreement.
+ */
+
+const path = require('path');
+const { normalizeNodeRole, resolveNodeIdentity } = require('../nodeIdentity');
+
+const DEFAULTS = Object.freeze({
+    port: 8790,
+    bind: '0.0.0.0',
+    replayWindowMs: 5 * 60 * 1000,
+    lockTtlMs: 15 * 60 * 1000,
+    healthTimeoutMs: 3 * 60 * 1000,
+    restartTimeoutMs: 2 * 60 * 1000,
+    stageOrder: ['sn1', 'sn2', 'sn3'],
+    githubRepo: 'ProjectHub-fie/PrimeBot',
+    releaseWorkflow: 'release-prepare.yml',
+});
+
+const MIN_SECRET_LENGTH = 16;
+
+function toInt(value, fallback) {
+    const n = Number.parseInt(value, 10);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function toBool(value, fallback) {
+    if (value == null || value === '') return fallback;
+    const v = String(value).trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(v)) return true;
+    if (['0', 'false', 'no', 'off'].includes(v)) return false;
+    return fallback;
+}
+
+function parseStageOrder(raw) {
+    const list = String(raw || '')
+        .split(',')
+        .map(v => v.trim().toLowerCase())
+        .filter(Boolean);
+    return list.length ? [...new Set(list)] : [...DEFAULTS.stageOrder];
+}
+
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {ReturnType<typeof resolveDeploymentConfig>}
+ */
+function resolveDeploymentConfig(env = process.env) {
+    const requested = toBool(env.DEPLOYMENT_ENABLED, false);
+    const identity = resolveNodeIdentity(env);
+    const explicitNodeId = String(env.DEPLOYMENT_NODE_ID || '').trim().toLowerCase();
+    const nodeId = explicitNodeId || identity.role;
+    const secret = String(env.DEPLOYMENT_WEBHOOK_SECRET || '');
+    const stageOrder = parseStageOrder(env.DEPLOYMENT_STAGE_ORDER);
+    const repoDir = path.resolve(env.DEPLOYMENT_REPO_DIR || path.join(__dirname, '..', '..'));
+
+    const problems = [];
+    if (requested) {
+        if (secret.length < MIN_SECRET_LENGTH) {
+            problems.push(`DEPLOYMENT_WEBHOOK_SECRET must be at least ${MIN_SECRET_LENGTH} characters`);
+        }
+        if (!stageOrder.includes(nodeId)) {
+            problems.push(`DEPLOYMENT_NODE_ID=${nodeId} is not in DEPLOYMENT_STAGE_ORDER (${stageOrder.join(',')})`);
+        }
+        if (normalizeNodeRole(nodeId) !== nodeId) {
+            problems.push(`DEPLOYMENT_NODE_ID=${nodeId} is not a recognised node role`);
+        }
+    }
+
+    return {
+        // A receiver with an unusable configuration stays OFF instead of
+        // listening with a weak/absent secret.
+        enabled: requested && problems.length === 0,
+        requested,
+        problems,
+        nodeId,
+        role: identity.role,
+        secret,
+        port: toInt(env.DEPLOYMENT_PORT, DEFAULTS.port),
+        bind: String(env.DEPLOYMENT_BIND || DEFAULTS.bind),
+        repoDir,
+        restartCommand: String(env.DEPLOYMENT_RESTART_COMMAND || '').trim() || null,
+        restartTimeoutMs: toInt(env.DEPLOYMENT_RESTART_TIMEOUT_MS, DEFAULTS.restartTimeoutMs),
+        healthTimeoutMs: toInt(env.DEPLOYMENT_HEALTH_TIMEOUT_MS, DEFAULTS.healthTimeoutMs),
+        replayWindowMs: toInt(env.DEPLOYMENT_REPLAY_WINDOW_MS, DEFAULTS.replayWindowMs),
+        lockTtlMs: toInt(env.DEPLOYMENT_LOCK_TTL_MS, DEFAULTS.lockTtlMs),
+        stageOrder,
+        githubRepo: String(env.DEPLOYMENT_GITHUB_REPO || DEFAULTS.githubRepo).trim(),
+        githubToken: String(env.DEPLOYMENT_GITHUB_TOKEN || env.GITHUB_TOKEN || '').trim() || null,
+        // Never allow a release to be accepted on the strength of its payload
+        // alone: the workflow run that prepared it must be verified.
+        verifyRelease: toBool(env.DEPLOYMENT_VERIFY_RELEASE, true),
+        releaseWorkflow: String(env.DEPLOYMENT_RELEASE_WORKFLOW || DEFAULTS.releaseWorkflow).trim(),
+        notifyUserId: String(env.DEPLOYMENT_NOTIFY_USER_ID || '').trim() || null,
+        allowDirtyCheckout: toBool(env.DEPLOYMENT_ALLOW_DIRTY, false),
+        minSecretLength: MIN_SECRET_LENGTH,
+        defaults: DEFAULTS,
+    };
+}
+
+module.exports = { resolveDeploymentConfig, DEFAULTS, MIN_SECRET_LENGTH, parseStageOrder };
