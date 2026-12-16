@@ -18,16 +18,59 @@
  * restart is required instead of guessing — it never drops existing shards.
  */
 
+const fs = require('fs');
+const path = require('path');
+
 const CLOSE_CODE_NORMAL = 1000;
 
-function loadShardClass() {
-    try {
-        // Private path, pinned to the installed discord.js version.
-        // eslint-disable-next-line global-require
-        return require('discord.js/src/client/websocket/WebSocketShard');
-    } catch (_) {
-        return null;
+/**
+ * discord.js v14 declares an `exports` map that exposes only the package root,
+ * so `require('discord.js/src/client/websocket/WebSocketShard')` throws
+ * ERR_PACKAGE_PATH_NOT_EXPORTED. Resolving the package root and requiring the
+ * file by ABSOLUTE path bypasses the exports map, which is what keeps runtime
+ * shard adoption working. Without this the controller reports
+ * `supported: false`, the runtime can never adopt a failed peer's shards, and
+ * those shards stay unserved even though every node is online.
+ */
+function packageRootOf(specifier) {
+    const entry = require.resolve(specifier);
+    let dir = path.dirname(entry);
+    while (dir && dir !== path.dirname(dir)) {
+        if (fs.existsSync(path.join(dir, 'package.json'))) return dir;
+        dir = path.dirname(dir);
     }
+    return null;
+}
+
+function resolveShardClassPath() {
+    const attempts = [];
+    try {
+        const root = packageRootOf('discord.js');
+        if (root) attempts.push(path.join(root, 'src', 'client', 'websocket', 'WebSocketShard.js'));
+    } catch (err) {
+        attempts.push({ error: `discord.js not resolvable: ${err.message}` });
+    }
+    attempts.push('discord.js/src/client/websocket/WebSocketShard');
+    return attempts;
+}
+
+function loadShardClass() {
+    for (const candidate of resolveShardClassPath()) {
+        if (typeof candidate !== 'string') continue;
+        try {
+            // eslint-disable-next-line global-require, import/no-dynamic-require
+            const mod = require(candidate);
+            const Class = mod && mod.default ? mod.default : mod;
+            if (typeof Class === 'function') return { Class, path: candidate, error: null };
+        } catch (err) {
+            // Try the next candidate.
+        }
+    }
+    return {
+        Class: null,
+        path: null,
+        error: 'WebSocketShard is not reachable in this discord.js build — runtime shard adoption is unavailable',
+    };
 }
 
 class ShardGatewayController {
@@ -36,7 +79,10 @@ class ShardGatewayController {
         this.logger = logger;
         this.delayMs = Math.max(0, Number(delayMs) || 0);
         this.sleep = sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
-        this.ShardClass = loadShardClass();
+        const loaded = loadShardClass();
+        this.ShardClass = loaded.Class;
+        this.shardClassPath = loaded.path;
+        this.loadError = loaded.error;
     }
 
     setClient(client) {
@@ -54,13 +100,27 @@ class ShardGatewayController {
 
     /** True when the installed discord.js exposes the shard add/remove path. */
     supports() {
+        return this.diagnose().supported;
+    }
+
+    /**
+     * Why runtime adoption is (un)available. Surfaced in `/stats` so a fleet
+     * that cannot adopt shards is visible instead of silently failing over into
+     * nothing.
+     */
+    diagnose() {
         const { ws, strategy } = this._layers();
-        return Boolean(
-            ws && strategy
-            && typeof strategy.spawn === 'function'
-            && strategy.shards && typeof strategy.shards.get === 'function'
-            && this.ShardClass,
-        );
+        const missing = [];
+        if (!ws) missing.push('client.ws');
+        if (!strategy) missing.push('client.ws._ws.strategy');
+        if (ws && strategy && typeof strategy.spawn !== 'function') missing.push('strategy.spawn');
+        if (ws && strategy && !(strategy.shards && typeof strategy.shards.get === 'function')) missing.push('strategy.shards');
+        if (!this.ShardClass) missing.push(`WebSocketShard (${this.loadError || 'not found'})`);
+        return {
+            supported: missing.length === 0,
+            missing,
+            shardClass: this.shardClassPath || null,
+        };
     }
 
     /** Shard ids this process currently has a gateway session for. */

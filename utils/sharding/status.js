@@ -17,6 +17,8 @@
  * shards are the ones whose current owner is not their preferred owner.
  */
 
+const { auditShards, summarizeNodeReadiness } = require('./diagnostics');
+
 const ROLE_ORDER = ['sn1', 'sn2', 'sn3'];
 
 /** User-facing label. Internal role keys (sn1…) stay untouched. */
@@ -77,6 +79,11 @@ function describeFleet({
     shardCount = 0,
     staleAfterMs = 90000,
     recoveryStabilityMs = 60000,
+    // Per-shard gateway facts (shardId -> { connected, ready, ... }) and the
+    // planner's capacity blocks. Both are optional: the dashboard aggregates
+    // from the database alone and passes nothing.
+    gateway = {},
+    capacityBlocked = [],
     now = Date.now(),
 } = {}) {
     const byRole = new Map();
@@ -212,6 +219,25 @@ function describeFleet({
     const assignedShards = new Set([...ownersFromDb.keys()].filter(id => id >= 0 && id < Math.max(shardCount, 0)));
     const readyShards = clusters.reduce((sum, c) => sum + (c.shardReady == null ? 0 : Math.min(c.shardReady, c.shardTotal || 0)), 0);
 
+    // Per-shard truth: owner, preferred owner, epoch, lease, gateway, READY.
+    // `totals.shardsReady` above comes from the heartbeats; this table is the
+    // one that can answer "which shard is actually serving this guild".
+    const shardAudit = auditShards({
+        assignments,
+        nodes,
+        gateway,
+        shardCount,
+        capacityBlocked,
+        config: { leaseMs: staleAfterMs, failureTimeoutMs: staleAfterMs },
+        now,
+    });
+    const nodeReadiness = summarizeNodeReadiness({
+        nodes,
+        gateway,
+        config: { failureTimeoutMs: staleAfterMs },
+        now,
+    });
+
     const online = clusters.filter(c => c.health !== 'offline' && c.health !== 'never');
     const totals = {
         shards: shardCount,
@@ -242,6 +268,13 @@ function describeFleet({
         recoveryEvents: (events || []).filter(e => e.type === 'recovery').length,
         capacityEvents: (events || []).filter(e => e.type === 'capacity_exhausted').length,
         events: (events || []).slice(0, 50),
+        // Shard-level truth, separate from node health.
+        shardsNotReady: shardAudit.summary.notReady,
+        shardsUnassigned: shardAudit.summary.unassigned,
+        shardsTemporary: shardAudit.summary.temporary,
+        shardConflicts: shardAudit.summary.conflicts,
+        shardsCapacityBlocked: shardAudit.summary.capacityBlocked,
+        shardsLeaseExpired: shardAudit.summary.leaseExpired,
     };
 
     return {
@@ -249,6 +282,18 @@ function describeFleet({
         // `nodes` is kept as an alias: existing API consumers read this field.
         nodes: clusters,
         totals,
+        // Per-shard ownership/readiness and per-node readiness. A node can be
+        // `online` and still have `shardsReady: 0` — that is the state that
+        // makes the bot look offline in some guilds.
+        shards: shardAudit.shards,
+        shardAudit: {
+            summary: shardAudit.summary,
+            unassigned: shardAudit.unassigned,
+            notReady: shardAudit.notReady,
+            conflicts: shardAudit.conflicts,
+            capacityBlocked: shardAudit.capacityBlocked,
+        },
+        nodeReadiness,
         duplicates,
         // Missing telemetry is never healthy: an unknown cluster could be the
         // one serving half the fleet.

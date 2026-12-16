@@ -3840,7 +3840,15 @@ module.exports = {
                                 ramMB: row.ram_mb == null ? null : Number(row.ram_mb),
                                 maxShards: row.max_shards == null ? null : Number(row.max_shards),
                             }));
-                            const fleet = describeFleet({ nodes: rows, assignments, events: shardEvents, shardCount, staleAfterMs });
+                            // This process only knows its OWN gateway sessions, so
+                            // remote shards stay `owned` (unknown) instead of being
+                            // reported as not ready.
+                            const gateway = runtime && typeof runtime.gatewayDiagnostics === 'function'
+                                ? runtime.gatewayDiagnostics()
+                                : {};
+                            const fleet = describeFleet({
+                                nodes: rows, assignments, events: shardEvents, shardCount, staleAfterMs, gateway,
+                            });
                             const icon = (health) => health === 'online' ? '🟢'
                                 : health === 'offline' ? '🔴'
                                     : health === 'never' ? '⚪' : '🟡';
@@ -3862,6 +3870,21 @@ module.exports = {
                             shardSummary = `**${fleet.totals.shardsAssigned}/${fleet.totals.shards || shardCount}** assigned · `
                                 + `**${fleet.totals.shardsReady}** ready · **${fleet.totals.clustersActive}** active cluster(s) · `
                                 + `**${fleet.totals.transferred}** temporary`;
+                            // Shard-level faults are listed explicitly: "all clusters
+                            // online" and "every shard served" are different facts.
+                            const audit = fleet.shardAudit || { summary: {}, unassigned: [], notReady: [], capacityBlocked: [] };
+                            if (audit.unassigned && audit.unassigned.length) {
+                                shardSummary += `\n🔴 Unassigned shards: ${audit.unassigned.join(', ')}`;
+                            }
+                            if (audit.notReady && audit.notReady.length) {
+                                shardSummary += `\n🟡 Not ready: ${audit.notReady.map(s => `${s.shardId} (${s.state})`).join(', ')}`;
+                            }
+                            if (audit.capacityBlocked && audit.capacityBlocked.length) {
+                                shardSummary += `\n🟠 Capacity-blocked: ${audit.capacityBlocked.map(s => `${s.shardId} (${s.reason})`).join(', ')}`;
+                            }
+                            if (runtime && runtime.gatewaySupported === false) {
+                                shardSummary += '\n🔴 Runtime shard adoption unavailable — a restart is required to change this node\'s shards.';
+                            }
                             const latest = shardEvents[0];
                             if (latest) {
                                 const from = (fleet.clusters.find(c => c.role === latest.fromRole) || {}).label || latest.fromRole || '?';

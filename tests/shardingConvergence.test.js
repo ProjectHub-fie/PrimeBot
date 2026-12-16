@@ -301,13 +301,17 @@ test('a claim that cannot reach the store reports coordinator_error, not a crash
     assert.match(check.error, /ECONNREFUSED/);
 });
 
-test('index.js fails open on the primary role only', () => {
+test('index.js fails open on the primary role only, and only when asked', () => {
     const fs = require('node:fs');
     const path = require('node:path');
     const src = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
 
     assert.match(src, /const primaryRole = shardRuntime\.config\.nodes\[0\];/);
-    assert.match(src, /isPrimary && \(claim\.reason === 'coordinator_error' \|\| forced\)/);
+    // A registry error alone must NOT make one node serve every shard: a peer
+    // may still be serving them, and two sessions per shard is a reconnect war.
+    assert.match(src, /if \(isPrimary && forced\) \{/);
+    assert.ok(!/claim\.reason === 'coordinator_error' \|\| forced/.test(src),
+        'fail-open is opt-in, not triggered by a store error');
     assert.match(src, /shardRuntime\.serveAllShards\(client\);/);
     assert.match(src, /SHARD_FAIL_OPEN/, 'a manual override exists');
     // The fail-open path must not also start the standby loop (it is serving).

@@ -40,6 +40,9 @@ class ShardCoordinator {
         this._recovering = new Set();
         this._lastCapacityEventAt = new Map();
         this._lastPlan = null;
+        this._deadRoles = new Set();
+        this._knownRoles = new Set();
+        this._lastFleet = null;
     }
 
     /** Adopt a different role (only used when NODE_ROLE is unset). */
@@ -134,13 +137,18 @@ class ShardCoordinator {
         // list — that is how a restarted node releases the larger share it no
         // longer serves.
         const selfIsThisProcess = selfRow && Number(selfRow.pid) === process.pid;
-        const selfRowStale = !selfRow || (Number(selfRow.ageMs) || 0) > this.config.failureTimeoutMs;
         const selfHasPublished = selfRow && Array.isArray(selfRow.shardIds);
+        // A node whose heartbeat has not published a shard list yet still serves
+        // what the registry says it owns. Treating a stale-but-unpublished row as
+        // "serves nothing" made the planner release the node's OWN shards during
+        // a heartbeat hiccup — a self-inflicted outage. A PREVIOUS process's
+        // published list is still trusted, which is how a restart sheds the
+        // larger share it no longer serves.
         const selfServedIds = selfHasPublished
             ? (selfIsThisProcess
                 ? [...new Set([...selfRow.shardIds, ...ownedNow, ...this._owned])]
                 : [...selfRow.shardIds])
-            : (selfRowStale ? [] : [...new Set([...ownedNow, ...this._owned])]);
+            : [...new Set([...ownedNow, ...this._owned])];
         const effectiveNodes = nodes.filter(row => row.role !== this.role).concat([{
             role: this.role,
             nodeName: this.nodeName,
@@ -153,8 +161,30 @@ class ShardCoordinator {
             ramTotalMB: selfRow ? selfRow.ramTotalMB : null,
         }]);
         const fleet = planFleet({ assignments, nodes: effectiveNodes, plan, config: this.config });
+        this._lastFleet = fleet;
         const myState = fleet.states.get(this.role)
             || { accepting: false, maxShards: this.config.maxPerNode, shardCount: ownedNow.size };
+
+        // Announce a peer that just stopped heartbeating exactly once per
+        // outage. The shards themselves are claimed further down; this line is
+        // what makes the detection visible in the logs.
+        const reclaimAfterMs = this.config.timing
+            ? this.config.timing.reclaimAfterMs
+            : Math.max(this.config.leaseMs, this.config.failureTimeoutMs);
+        for (const [role, state] of fleet.states) {
+            if (role === this.role) continue;
+            if (state.known && state.alive) {
+                this._knownRoles.add(role);
+                this._deadRoles.delete(role);
+                continue;
+            }
+            // Only a node we have actually seen alive can "expire"; an unknown
+            // role at boot is not an outage.
+            if (!this._knownRoles.has(role) || this._deadRoles.has(role)) continue;
+            this._deadRoles.add(role);
+            const ageSeconds = state.ageMs == null ? 'no heartbeat' : `${Math.round(state.ageMs / 1000)}s ago`;
+            this.logger.warn(`[SHARD-FAILOVER] Node ${role} heartbeat expired (last seen ${ageSeconds}) — its shards become claimable when their lease lapses (${reclaimAfterMs}ms).`);
+        }
 
         // 1. Request handovers for preferred shards a temporary owner is holding.
         const requested = [];
@@ -166,7 +196,10 @@ class ShardCoordinator {
                     fromRole: handover.fromRole,
                     toRole: this.role,
                 }).catch(() => false);
-                if (ok) requested.push(handover);
+                if (ok) {
+                    requested.push(handover);
+                    this.logger.log(`[SHARD-RECOVERY] Handover requested: shard ${handover.shardId} ${handover.fromRole} -> ${this.role}`);
+                }
             }
         }
 
@@ -229,9 +262,14 @@ class ShardCoordinator {
             this._recovering.delete(shardId);
             if (row && row.ownerRole && row.ownerRole !== this.role) {
                 takenOver.push(shardId);
+                const fromRole = row.ownerRole;
+                const fromState = fleet.states.get(fromRole);
+                const cause = !fromState || !fromState.alive ? 'owner_unhealthy' : 'owner_not_serving';
+                this.logger.warn(`[SHARD-FAILOVER] Shard ${shardId} reassignment: ${fromRole} -> ${this.role} (${cause})`);
+                this.logger.log(`[SHARD-FAILOVER] Shard ${shardId} ownership acquired, epoch=${claimed.epoch}`);
                 events.push({
-                    type: 'failover', shardId, fromRole: row.ownerRole, toRole: this.role,
-                    reason: row.assignmentReason || 'owner_unhealthy',
+                    type: 'failover', shardId, fromRole, toRole: this.role,
+                    reason: row.assignmentReason || cause,
                 });
             }
         }
@@ -266,6 +304,7 @@ class ShardCoordinator {
             if (idx >= 0) owned.splice(idx, 1);
             delete epochs[handover.shardId];
             released.push(handover.shardId);
+            this.logger.log(`[SHARD-RECOVERY] Handover accepted: shard ${handover.shardId} released by ${this.role} for preferred owner ${handover.toRole}`);
             events.push({
                 type: 'recovery', shardId: handover.shardId, fromRole: this.role,
                 toRole: handover.toRole, reason: 'preferred_recovery',
@@ -309,12 +348,25 @@ class ShardCoordinator {
         // 5. Diagnostics. Capacity exhaustion is logged once per shard per
         //    minute, and only by the preferred node (one writer, no storm).
         const now = Date.now();
+        // The preferred node normally reports its own blocked shards (one
+        // writer, no storm). When that node is DOWN nobody would report them, so
+        // the first healthy node in the plan order takes over the reporting.
+        const reporterRole = fleet.order.find((role) => {
+            const state = fleet.states.get(role);
+            return state && state.alive;
+        }) || null;
         for (const exhausted of fleet.capacityExhausted) {
-            if (exhausted.preferredRole && exhausted.preferredRole !== this.role) continue;
+            const preferredState = exhausted.preferredRole ? fleet.states.get(exhausted.preferredRole) : null;
+            const preferredAlive = Boolean(preferredState && preferredState.alive);
+            if (preferredAlive) {
+                if (exhausted.preferredRole !== this.role) continue;
+            } else if (reporterRole !== this.role) {
+                continue;
+            }
             const last = this._lastCapacityEventAt.get(exhausted.shardId) || 0;
             if (now - last < 60000) continue;
             this._lastCapacityEventAt.set(exhausted.shardId, now);
-            this.logger.warn(`[SHARD] capacity exhausted for shard ${exhausted.shardId} — keeping existing ownership (preferred=${exhausted.preferredRole || '-'} current=${exhausted.currentRole || '-'}). Raise SHARD_MAX_PER_NODE or reduce per-node load.`);
+            this.logger.warn(`[SHARD-FAILOVER] Shard ${exhausted.shardId} blocked: ${exhausted.reason || 'capacity_exhausted'} (preferred=${exhausted.preferredRole || '-'} current=${exhausted.currentRole || '-'}) — keeping existing ownership; retrying next cycle. Raise SHARD_MAX_PER_NODE or reduce per-node load.`);
             events.push({
                 type: 'capacity_exhausted', shardId: exhausted.shardId,
                 fromRole: exhausted.currentRole || null,
@@ -419,13 +471,12 @@ class ShardCoordinator {
         // list — that is how a restarted node releases the larger share it no
         // longer serves.
         const selfIsThisProcess = selfRow && Number(selfRow.pid) === process.pid;
-        const selfRowStale = !selfRow || (Number(selfRow.ageMs) || 0) > this.config.failureTimeoutMs;
         const selfHasPublished = selfRow && Array.isArray(selfRow.shardIds);
         const selfServedIds = selfHasPublished
             ? (selfIsThisProcess
                 ? [...new Set([...selfRow.shardIds, ...ownedNow, ...this._owned])]
                 : [...selfRow.shardIds])
-            : (selfRowStale ? [] : [...new Set([...ownedNow, ...this._owned])]);
+            : [...new Set([...ownedNow, ...this._owned])];
         const effectiveNodes = nodes.filter(row => row.role !== this.role).concat([{
             role: this.role,
             nodeName: this.nodeName,

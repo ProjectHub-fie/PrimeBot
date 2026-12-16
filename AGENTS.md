@@ -1,5 +1,28 @@
 # PrimeBot — Agent Notes
 
+## Active-active sharding — failover, recovery, visibility
+
+Three nodes (SN1/SN2/SN3) serve 12 shards **simultaneously**; ownership lives in
+`bot_shard_assignment` with a fencing epoch. Full guide: `docs/SHARDING.md`.
+
+- **Two boundaries, not one.** A node is *detected* dead after
+  `SHARD_FAILURE_TIMEOUT_MS` (45s) but its shards are only *claimable* after
+  `SHARD_LEASE_MS` (60s). Never "fix" a slow failover by shortening the lease
+  below two heartbeats — that preempts healthy owners.
+- **Runtime adoption is load-bearing.** `utils/sharding/gateway.js` resolves
+  discord.js' `WebSocketShard` by absolute path because v14's `exports` map
+  blocks `discord.js/src/...`. If adoption reports `supported: false`,
+  `runtime.reconcile()` degrades to `renew_only` and **no shard is ever
+  reassigned** — that was a real outage. `diagnose()` now says what is missing.
+- **Five separate states** (node online / shard owned / lease valid / gateway
+  connected / shard READY). `/stats` exposes them separately; a node is never
+  "serving" without a READY shard. `utils/sharding/diagnostics.js` +
+  `visibility.js` (`shardId = (guildId >> 22) % SHARD_COUNT`) answer "why is the
+  bot offline in this guild".
+- **Legacy lease is inert in active-active mode**: `heldLease = !SHARDING_ENABLED
+  && …`, the standby monitor and gateway watchdog are not started, and
+  `startShardHeartbeatLoop` (no lease) is used. Don't wire the old takeover path
+  back in — scenario G in `tests/shardFailover.test.js` asserts the guards.
 ## Deployment — manual approval + SN1/SN2/SN3 rollout
 
 Releases are **prepared automatically** and **deployed manually**. Full operator

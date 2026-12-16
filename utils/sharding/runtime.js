@@ -63,6 +63,84 @@ function createShardRuntime({
     let lastReconcile = null;
     let lastClaimLabel = null;
     let verificationFailedSince = null;
+    // Per-shard gateway facts, fed by discord.js events (index.js) and by the
+    // adoption controller. Ownership and READY are different things: the
+    // registry can say this node owns shard 7 while its socket is down, and
+    // that is exactly the state that makes a guild look offline.
+    const gatewayState = new Map();
+
+    function gatewayEntry(shardId) {
+        const id = Number(shardId);
+        let entry = gatewayState.get(id);
+        if (!entry) {
+            entry = {
+                shardId: id,
+                connected: false,
+                ready: false,
+                lastReadyAt: null,
+                lastDisconnectAt: null,
+                lastDisconnectReason: null,
+                reconnectAttempts: 0,
+                guildCount: null,
+            };
+            gatewayState.set(id, entry);
+        }
+        return entry;
+    }
+
+    /**
+     * Record a gateway lifecycle event for one shard.
+     *
+     * `ready` is the only proof that Discord is serving the shard, so it is
+     * tracked separately from the socket being open.
+     */
+    function noteGatewayEvent(type, shardId, detail = {}) {
+        if (!enabled) return null;
+        const id = Number(shardId);
+        if (!Number.isInteger(id)) return null;
+        const entry = gatewayEntry(id);
+        switch (type) {
+            case 'ready':
+                entry.connected = true;
+                entry.ready = true;
+                entry.lastReadyAt = Date.now();
+                entry.reconnectAttempts = 0;
+                if (detail.guildCount != null) entry.guildCount = Number(detail.guildCount);
+                break;
+            case 'connect':
+                entry.connected = true;
+                break;
+            case 'disconnect':
+                entry.connected = false;
+                entry.ready = false;
+                entry.lastDisconnectAt = Date.now();
+                entry.lastDisconnectReason = detail.reason || (detail.code != null ? `code_${detail.code}` : 'unknown');
+                logger.warn(`[SHARD-FAILOVER] Shard ${id} gateway disconnected (${entry.lastDisconnectReason}) on ${identity.role}`);
+                break;
+            case 'reconnecting':
+                entry.connected = false;
+                entry.ready = false;
+                entry.reconnectAttempts += 1;
+                entry.lastDisconnectReason = detail.reason || entry.lastDisconnectReason || 'reconnecting';
+                break;
+            case 'error':
+                entry.lastDisconnectReason = detail.reason || 'error';
+                break;
+            case 'guildCount':
+                entry.guildCount = Number(detail.guildCount) || 0;
+                break;
+            default:
+                break;
+        }
+        return { ...entry };
+    }
+
+    /** Snapshot of the gateway facts, keyed by shard id. */
+    function gatewayDiagnostics() {
+        const out = {};
+        for (const [id, entry] of gatewayState) out[id] = { ...entry, role: identity.role };
+        return out;
+    }
 
     function cpuPercent() {
         try {
@@ -344,6 +422,13 @@ function createShardRuntime({
             if (gatewayCapable) {
                 const applied = await gatewayController.apply(desired);
                 const actual = Array.isArray(applied.current) ? applied.current : currentShards;
+                for (const shardId of applied.added || []) noteGatewayEvent('connect', shardId);
+                for (const shardId of applied.removed || []) {
+                    const entry = gatewayEntry(shardId);
+                    entry.connected = false;
+                    entry.ready = false;
+                    entry.guildCount = null;
+                }
                 const failed = desired.filter(id => !actual.includes(id));
                 if (failed.length) {
                     logger.warn(`[SHARD] could not adopt shard(s) ${failed.join(',')} — releasing them so a peer can serve.`);
@@ -358,6 +443,17 @@ function createShardRuntime({
                 currentShards = actual.filter(id => desired.includes(id));
             } else {
                 currentShards = desired;
+            }
+
+            // Preferred ownership restored: the shard is back where the plan
+            // wants it, which is the end of a recovery handover.
+            if (result.added && result.added.length) {
+                for (const shardId of result.added) {
+                    const entry = gatewayEntry(shardId);
+                    if (entry.ready) {
+                        logger.log(`[SHARD-RECOVERY] Shard ${shardId} restored to preferred owner ${identity.role}`);
+                    }
+                }
             }
 
             // Gateway-lost watchdog: owning shards but no READY gateway for too
@@ -459,7 +555,9 @@ function createShardRuntime({
         gateway: gatewayController,
         claim, negotiateRole, applyToClient, serveAllShards, checkStore, telemetry,
         reconcile, startLoop, stopLoop, release, releaseShards, noteShardFailure,
-        snapshot, planPreview,
+        snapshot, planPreview, noteGatewayEvent, gatewayDiagnostics,
+        get gatewaySupported() { return Boolean(gatewayController && gatewayController.supports()); },
+        get gatewayDiagnosis() { return gatewayController ? gatewayController.diagnose() : { supported: false, missing: ['no gateway controller'] }; },
         get shardIds() { return [...currentShards]; },
         get role() { return identity.role; },
         get epochs() { return coordinator ? Object.fromEntries(coordinator._epochs) : {}; },

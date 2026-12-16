@@ -4617,6 +4617,13 @@ async function getNodeStats() {
         nodes: fleet.clusters,
         clusters: fleet.clusters,
         totals: fleet.totals,
+        // Per-shard ownership/readiness and per-node readiness. The dashboard
+        // cannot see a node's live gateway, so `ready`/`connected` are only as
+        // fresh as the heartbeat that published them — which is exactly why
+        // they are reported separately from `health`.
+        shards: fleet.shards,
+        shardAudit: fleet.shardAudit,
+        nodeReadiness: fleet.nodeReadiness,
         duplicates: fleet.duplicates,
         healthy: fleet.healthy,
         shardCount,
