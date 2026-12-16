@@ -758,6 +758,36 @@ global.client = client;
 // a battle. We short-circuit that: the moment a shard disconnects we check the
 // DB lease; if we no longer hold it we call stepDown() before discord.js can
 // reconnect us and create double-interaction.
+// Gateway lifecycle → per-shard diagnostics. Ownership and READY are tracked
+// separately: "the node is online" says nothing about whether a shard is
+// actually serving the guilds that live on it.
+if (SHARDING_ENABLED) {
+    client.on('shardReady', (shardId) => {
+        let guildCount = null;
+        try {
+            guildCount = client.guilds.cache.reduce((sum, g) => sum + (Number(g.shardId) === Number(shardId) ? 1 : 0), 0);
+        } catch (_) { /* cache may be empty */ }
+        shardRuntime.noteGatewayEvent('ready', shardId, { guildCount });
+        console.log(`[SHARD] Shard ${shardId} READY on ${shardRuntime.identity.role}${guildCount == null ? '' : ` (${guildCount} guilds)`}.`);
+    });
+    client.on('shardReconnecting', (shardId) => {
+        shardRuntime.noteGatewayEvent('reconnecting', shardId);
+    });
+    client.on('shardResume', (shardId) => {
+        shardRuntime.noteGatewayEvent('connect', shardId);
+    });
+    client.on('shardError', (error, shardId) => {
+        shardRuntime.noteGatewayEvent('error', shardId, { reason: error && error.message ? error.message : 'error' });
+    });
+    client.on('guildCreate', (guild) => {
+        try {
+            const shardId = Number(guild.shardId);
+            const guildCount = client.guilds.cache.reduce((sum, g) => sum + (Number(g.shardId) === shardId ? 1 : 0), 0);
+            shardRuntime.noteGatewayEvent('guildCount', shardId, { guildCount });
+        } catch (_) { /* never throw from a cache recount */ }
+    });
+}
+
 client.on('shardDisconnect', async (closeEvent, shardId) => {
     // Active-active: discord.js only emits shardDisconnect for UNRECOVERABLE
     // close codes (auth/sharding/intents), so this shard will not come back on
@@ -766,6 +796,7 @@ client.on('shardDisconnect', async (closeEvent, shardId) => {
     if (SHARDING_ENABLED) {
         if (steppingDown) return;
         const code = closeEvent && closeEvent.code ? closeEvent.code : 'unknown';
+        shardRuntime.noteGatewayEvent('disconnect', shardId, { code });
         await shardRuntime.noteShardFailure(shardId, `close_${code}`).catch(() => {});
         return;
     }
@@ -982,14 +1013,17 @@ async function connectBot(leaseAlreadyAcquired = false) {
             // own shards (no duplicate sessions, no duplicate interactions).
             const claim = await shardRuntime.claim();
             if (!claim.shardIds.length) {
-                // FAIL-OPEN: an unreachable shard store (or a forced override)
-                // must never leave every node standing by — that is "the bot is
-                // completely offline". The PRIMARY role serves every shard
-                // instead, so exactly one process is online (no dual-active).
+                // FAIL-OPEN is OPT-IN, never automatic. A registry error is not
+                // proof that the fleet is down: it is just as likely to be this
+                // node's own partition or timeout. Serving every shard then would
+                // duplicate the sessions peers are already serving and Discord
+                // would kick them (close 4000) — a reconnect battle, not an
+                // outage fix. Set SHARD_FAIL_OPEN=true to accept that trade-off
+                // deliberately; the primary role is the only one that may.
                 const primaryRole = shardRuntime.config.nodes[0];
                 const isPrimary = shardRuntime.identity.role === primaryRole;
                 const forced = String(process.env.SHARD_FAIL_OPEN || '').toLowerCase() === 'true';
-                if (isPrimary && (claim.reason === 'coordinator_error' || forced)) {
+                if (isPrimary && forced) {
                     shardRuntime.serveAllShards(client);
                     console.warn(
                         `[SHARD] ${shardRuntime.identity.role} could not claim its shards (${claim.reason}${claim.error ? `: ${claim.error}` : ''}) `

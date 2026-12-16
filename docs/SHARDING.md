@@ -1,0 +1,187 @@
+# Active-active sharding — failover, recovery and visibility
+
+PrimeBot runs **one bot** across **three simultaneously active nodes** (SN1, SN2,
+SN3) serving **12 Discord shards**. Every shard has exactly one owner at any
+moment; ownership lives in the shared Postgres registry (`bot_shard_assignment`)
+and is enforced with an atomic claim + a fencing epoch.
+
+There is no primary, no standby and no leader election. Nothing in this document
+changes that.
+
+---
+
+## 1. The bug that stopped shards moving
+
+`utils/sharding/gateway.js` adopted a failed peer's shards at runtime by driving
+discord.js internals. It resolved the class it needs with
+
+```js
+require('discord.js/src/client/websocket/WebSocketShard');
+```
+
+discord.js 14 declares an `exports` map that exposes **only the package root**,
+so that require throws `ERR_PACKAGE_PATH_NOT_EXPORTED`. The class was `null`,
+`ShardGatewayController.supports()` returned `false` on every node, and
+`runtime.reconcile()` therefore took its `renew_only` branch:
+
+```js
+await coordinator.renew();          // keep what we have
+result = { added: [], removed: [], reason: 'renew_only' };
+```
+
+Two consequences, both reported:
+
+1. **A failed node's shards were never reassigned.** `coordinator.claim()` was
+   never called after boot, so no surviving node ever tried to take shard 4–7
+   from a dead SN2.
+2. **Guilds looked offline while every node was up.** A shard could be owned in
+   the registry (`owner_role = sn1`) with no gateway session behind it, because
+   the runtime could not add a shard either. "Node online" was true; "shard
+   READY" was not, and nothing surfaced the difference.
+
+The fix resolves the package root first and requires the file by absolute path,
+which bypasses the exports map, and keeps two fallbacks. `supports()` is now
+`diagnose()`, which reports *what* is missing (`client.ws`, `strategy.spawn`,
+`WebSocketShard`, …) instead of a bare `false`.
+
+## 2. Ownership lifecycle
+
+```
+boot ──▶ claim (before client.login) ──▶ publish heartbeat ──▶ login
+  │                                            │
+  │                                            ▼
+  │                                   reconcile every 10s
+  │                                   ├─ verifyOwnership (fencing)
+  │                                   ├─ claim targets
+  │                                   ├─ renew owned
+  │                                   ├─ release handovers
+  │                                   └─ apply to gateway (add/remove)
+  ▼
+graceful shutdown ──▶ release every shard (peers claim immediately)
+```
+
+1. **Startup** — the node computes the deterministic plan for
+   `SHARD_NODES`/`SHARD_COUNT`, claims only its own share, and applies the set to
+   `client.options.shards` *before* `client.login()`. A node that owns nothing
+   stands by; it never logs in "just in case".
+2. **Heartbeat** — `bot_node_status` gets `last_heartbeat`, `shard_ids`,
+   `shard_ready`, CPU/RAM and `stable_since` every `SHARD_HEARTBEAT_INTERVAL_MS`.
+3. **Failure detection** — a peer whose heartbeat is older than
+   `SHARD_FAILURE_TIMEOUT_MS` is dead for planning purposes.
+4. **Lease expiry** — a shard becomes *claimable* only when its row has not been
+   renewed for `SHARD_LEASE_MS`. This is the safety boundary: detection never
+   preempts a live owner.
+5. **Reconciliation** — every node runs the same pure planner against the same
+   snapshot and reaches the same decision; the atomic upsert decides who wins.
+6. **Reassignment** — a survivor claims the dead node's shards, bumping `epoch`.
+7. **Gateway** — the survivor adopts the shard at runtime (no reconnect of the
+   shards it already serves).
+8. **Renewal** — every owned shard is renewed each tick; losing the row or the
+   epoch fences the shard out immediately.
+9. **Recovery** — a returning node claims nothing until it has been healthy for
+   `SHARD_RECOVERY_STABILITY_MS`.
+10. **Handover** — the preferred node requests its shards back; the temporary
+    owner releases (at most `SHARD_RECOVERY_BATCH` per tick) and the preferred
+    node claims them.
+
+### Timing
+
+| Variable | Value | Meaning |
+|---|---:|---|
+| `SHARD_HEARTBEAT_INTERVAL_MS` | 15000 | heartbeat + ownership renew cadence |
+| `SHARD_FAILURE_TIMEOUT_MS` | 45000 | 3 missed beats → node declared unhealthy |
+| `SHARD_LEASE_MS` | 60000 | a shard lease lapses after this → claimable |
+| `SHARD_RECONCILE_INTERVAL_MS` | 10000 | claim/fence/release cadence |
+| `SHARD_RECOVERY_STABILITY_MS` | 60000 | healthy time before a node may reclaim |
+| `SHARD_RECOVERY_BATCH` | 2 | handovers per reconcile tick |
+| `SHARD_GATEWAY_LOST_TIMEOUT_MS` | 90000 | owned shards with no READY gateway are released |
+
+`SHARD_FAILURE_TIMEOUT_MS` is **not** raised to `SHARD_LEASE_MS` any more. They
+answer different questions, and `config.timing.reclaimAfterMs` (the lease) is
+what the logs quote. A value below two heartbeats is raised to that floor and a
+warning is emitted; a failure timeout longer than the lease produces a warning
+too, because reassignment then waits for the timeout.
+
+**With these values a dead node's shards are served by the survivors about 60 s
+after its last heartbeat** (detected at 45 s, claimable at 60 s).
+
+## 3. Five states that are not the same thing
+
+| State | Source | Question it answers |
+|---|---|---|
+| node online | `bot_node_status.last_heartbeat` | is the process alive? |
+| shard owned | `bot_shard_assignment.owner_role` | does the registry name an owner? |
+| lease valid | `renewed_at` age ≤ `SHARD_LEASE_MS` | is that owner still renewing? |
+| gateway connected | per-shard runtime | is there a WebSocket session? |
+| shard READY | `shardReady` event | did Discord accept the Identify? |
+
+`/stats` and `GET /api/stats` expose them separately (`shards[]`,
+`shardAudit`, `nodeReadiness`, `totals.shardsNotReady`, `totals.shardsUnassigned`,
+`totals.shardConflicts`, `totals.shardsCapacityBlocked`). A node is never shown
+as serving unless at least one of its shards is READY.
+
+## 4. "The bot is offline in this server"
+
+Guild → shard is Discord's own mapping:
+
+```js
+shardId = (guildId >> 22) % SHARD_COUNT
+```
+
+`utils/sharding/visibility.js` implements it, audits the whole fleet
+(`auditGuilds`) and explains one guild (`describeGuild`), returning a reason:
+
+| reason | meaning |
+|---|---|
+| `shard_unowned` | nobody holds the shard — failover did not run |
+| `owner_node_offline` | the owner's heartbeat expired |
+| `gateway_not_connected` | the owner has no session for that shard |
+| `shard_not_ready` | connected, but Discord never sent READY |
+
+An empty local guild cache proves nothing: a guild lives on one shard, and a
+node only sees the guilds of the shards it serves.
+
+## 5. Logs
+
+```
+[SHARD-FAILOVER] Node sn2 heartbeat expired (last seen 46s ago) — its shards become claimable when their lease lapses (60000ms).
+[SHARD-FAILOVER] Shard 4 reassignment: sn2 -> sn1 (owner_unhealthy)
+[SHARD-FAILOVER] Shard 4 ownership acquired, epoch=12
+[SHARD-FAILOVER] Shard 8 blocked: cpu_capacity (preferred=sn2 current=sn2) — keeping existing ownership; retrying next cycle.
+[SHARD-RECOVERY] Handover requested: shard 4 sn1 -> sn2
+[SHARD-RECOVERY] Handover accepted: shard 4 released by sn1 for preferred owner sn2
+[SHARD-RECOVERY] Shard 4 restored to preferred owner sn2
+```
+
+`[SHARD-FAILOVER]` is emitted once per outage per shard (not once per tick), and
+capacity blocks are de-duplicated to one line per shard per minute. When the
+preferred node is down, the first healthy node in plan order reports the block
+so it is never silent.
+
+## 6. Capacity
+
+A survivor takes a shard only while it is under `SHARD_MAX_PER_NODE`,
+`SHARD_MAX_CPU_PCT` and `SHARD_MAX_RAM_PCT`. When nothing can take a shard the
+planner keeps the last known owner and reports the shard as capacity-blocked;
+the next reconcile retries automatically. Nothing is silently skipped, and a
+survivor is never overloaded just to finish a failover.
+
+## 7. Legacy single-active failover
+
+`utils/nodeFailover.js` still provides heartbeats, the status row and the legacy
+lease used by `SHARD_MODE=static`. In active-active mode the lease is never
+acquired (`heldLease = !SHARDING_ENABLED && …`), the standby monitor and gateway
+watchdog are not started, and `startShardHeartbeatLoop` (no lease) is used. A
+legacy lease timeout therefore cannot step down a healthy active-active node.
+`tests/shardFailover.test.js` (scenario G) asserts those guards against
+`index.js`.
+
+## 8. Limitations
+
+- Runtime adoption depends on discord.js internals. If a future release changes
+  them, `diagnose()` reports it in `/stats` and the fleet falls back to
+  `renew_only` (a restart is then required to change a node's shard set).
+- `SHARD_MAX_PER_NODE` defaults to `SHARD_COUNT`, i.e. one survivor may serve
+  everything if its CPU/RAM allow it. Set a hard cap to force partial failover.
+- Handover requires the temporary owner to be alive to release. If it dies
+  mid-handover, its lease lapses and the preferred node claims normally.

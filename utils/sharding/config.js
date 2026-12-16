@@ -24,20 +24,24 @@ const DEFAULTS = Object.freeze({
     nodes: ['sn1', 'sn2', 'sn3'],
     strategy: 'balanced',
     reassignPolicy: 'balanced',
-    leaseMs: 90000,
-    heartbeatMs: 30000,
-    failureTimeoutMs: 0, // 0 = max(leaseMs, heartbeatMs * 3)
+    // Timing that makes an offline node's shards move within ~1 minute:
+    //   beat every 15s, declare the node dead after 3 missed beats (45s), and
+    //   let its lease lapse at 60s — the lease, not the timeout, is what makes
+    //   a shard claimable, so a live owner is never preempted.
+    leaseMs: 60000,
+    heartbeatMs: 15000,
+    failureTimeoutMs: 45000,
     recoveryStabilityMs: 60000,
-    recoveryBatch: 1,
+    recoveryBatch: 2,
     coordinatorUrl: null,
     coordinatorToken: null,
     coordinatorTimeoutMs: 4000,
     maxPerNode: 0,
     maxCpuPercent: 85,
     maxRamPercent: 85,
-    gatewayLostTimeoutMs: 120000,
+    gatewayLostTimeoutMs: 90000,
     shardAddDelayMs: 500,
-    reconcileIntervalMs: 0, // 0 = heartbeatMs
+    reconcileIntervalMs: 10000,
     failoverEnabled: true,
     // 'active-active' (alias 'dynamic') | 'static'
     mode: 'active-active',
@@ -94,11 +98,29 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
     const reassignPolicy = REASSIGN_POLICIES.includes(rawPolicy) ? rawPolicy : DEFAULTS.reassignPolicy;
     const leaseMs = Math.max(5000, toInt(env.SHARD_LEASE_MS, DEFAULTS.leaseMs));
     const heartbeatMs = Math.max(5000, toInt(env.SHARD_HEARTBEAT_INTERVAL_MS, DEFAULTS.heartbeatMs));
-    const failureTimeoutMs = Math.max(
-        heartbeatMs * 2,
-        toInt(env.SHARD_FAILURE_TIMEOUT_MS, DEFAULTS.failureTimeoutMs)
-            || Math.max(leaseMs, heartbeatMs * 3),
-    );
+    // A failure timeout shorter than two heartbeat intervals would mark healthy
+    // nodes dead on a single dropped beat, so it is raised to that floor. It is
+    // deliberately NOT raised to the lease: detection and reclaimability are
+    // different things (see timing.reclaimAfterMs).
+    const requestedFailureTimeoutMs = toInt(env.SHARD_FAILURE_TIMEOUT_MS, DEFAULTS.failureTimeoutMs)
+        || DEFAULTS.failureTimeoutMs;
+    const failureTimeoutMs = Math.max(heartbeatMs * 2, requestedFailureTimeoutMs);
+    const timingWarnings = [];
+    if (requestedFailureTimeoutMs < heartbeatMs * 2) {
+        timingWarnings.push(
+            `SHARD_FAILURE_TIMEOUT_MS=${requestedFailureTimeoutMs} is shorter than two heartbeats (${heartbeatMs * 2}ms) — using ${failureTimeoutMs}ms so one dropped beat cannot declare a healthy node dead.`,
+        );
+    }
+    if (leaseMs < heartbeatMs * 2) {
+        timingWarnings.push(
+            `SHARD_LEASE_MS=${leaseMs} is shorter than two heartbeats (${heartbeatMs * 2}ms) — a healthy owner could lose its lease between beats. Raise it to at least ${heartbeatMs * 2}ms.`,
+        );
+    }
+    if (failureTimeoutMs > leaseMs) {
+        timingWarnings.push(
+            `SHARD_FAILURE_TIMEOUT_MS=${failureTimeoutMs} is longer than SHARD_LEASE_MS=${leaseMs}: a shard only becomes claimable when its lease lapses, so reassignment waits ${failureTimeoutMs}ms.`,
+        );
+    }
     const recoveryStabilityMs = toInt(env.SHARD_RECOVERY_STABILITY_MS, DEFAULTS.recoveryStabilityMs);
     const recoveryBatch = Math.max(1, toInt(env.SHARD_RECOVERY_BATCH, DEFAULTS.recoveryBatch));
     const explicitMax = toInt(env.SHARD_MAX_PER_NODE, DEFAULTS.maxPerNode);
@@ -148,6 +170,27 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
             5000,
             toInt(env.SHARD_RECONCILE_INTERVAL_MS, DEFAULTS.reconcileIntervalMs) || heartbeatMs,
         ),
+        // Every timing value the fleet relies on, plus why a value was adjusted.
+        // `reclaimAfterMs` is when a dead node's shard actually becomes
+        // claimable: the lease must lapse first, even though the node is
+        // declared dead earlier.
+        timing: {
+            heartbeatMs,
+            failureTimeoutMs,
+            leaseMs,
+            reconcileIntervalMs: Math.max(
+                5000,
+                toInt(env.SHARD_RECONCILE_INTERVAL_MS, DEFAULTS.reconcileIntervalMs) || heartbeatMs,
+            ),
+            recoveryStabilityMs,
+            recoveryBatch,
+            gatewayLostTimeoutMs: Math.max(
+                30000,
+                toInt(env.SHARD_GATEWAY_LOST_TIMEOUT_MS || env.FAILOVER_GATEWAY_LOST_TIMEOUT_MS, DEFAULTS.gatewayLostTimeoutMs),
+            ),
+            reclaimAfterMs: Math.max(leaseMs, failureTimeoutMs),
+            warnings: timingWarnings,
+        },
         failoverEnabled,
         coordinatorUrl: env.SHARD_COORDINATOR_URL ? String(env.SHARD_COORDINATOR_URL).trim() : null,
         coordinatorToken: env.SHARD_COORDINATOR_TOKEN ? String(env.SHARD_COORDINATOR_TOKEN).trim() : null,
