@@ -129,6 +129,16 @@ const client = new Client({
 // report the real cluster role/shard without importing index.js.
 client.shardRuntime = shardRuntime;
 
+// ── Deployment receiver (opt-in) ──────────────────────────────────────────
+// Inert unless DEPLOYMENT_ENABLED is set on the host: no port is opened, no
+// state is written and the startup command is untouched. When it IS enabled,
+// the receiver accepts a signed, verified release from the production workflow
+// and restarts this app on the approved commit.
+const deployment = require('./utils/deployment');
+deployment.startDeployment({ client, shardRuntime }).catch((err) => {
+    console.error('[DEPLOY] receiver startup failed:', err.message);
+});
+
 // Initialize collections for commands
 client.commands = new Collection();
 
@@ -1081,6 +1091,12 @@ async function connectBot(leaseAlreadyAcquired = false) {
         await withTimeout(client.login(resolvedToken), FAILOVER_LOGIN_TIMEOUT_MS, 'Discord login');
         console.log('✅ Bot successfully logged in and is now online!');
         debug('Bot successfully logged in');
+
+        // Deployment health step: the restarted process reports the commit it
+        // is actually running, which is what marks a rollout stage DEPLOYED.
+        deployment.reportRunningRelease({ client }).catch((err) => {
+            console.warn('[DEPLOY] running-release report failed:', err.message);
+        });
 
         // This node now holds a live Discord gateway connection, which is itself
         // a ref'd handle keeping the process alive. Drop the standby keep-alive

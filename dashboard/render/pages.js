@@ -258,13 +258,30 @@ function statsPage({ user } = {}) {
       </div>
     </div>
 
+    <div class="stats-band deploy-band" id="deploy-band" hidden aria-live="polite">
+      <div class="stats-band-head">
+        <span class="stats-band-title">Deployment</span>
+        <span class="stats-band-sub" id="deploy-sub">Loading deployment state…</span>
+      </div>
+      <div class="deploy-summary" id="deploy-summary"></div>
+      <div class="fleet-nodes-wrap">
+        <table class="fleet-table">
+          <thead>
+            <tr><th>Node</th><th>Stage</th><th>Status</th><th>Running commit</th><th>Heartbeat</th></tr>
+          </thead>
+          <tbody id="deploy-nodes-body"></tbody>
+        </table>
+      </div>
+      <p class="deploy-note">Read-only. Deployments start from GitHub Actions → <strong>Deploy Production</strong>, after the <code>production</code> environment is approved.</p>
+    </div>
+
     <div id="stats-status" class="status-board" aria-busy="true">
       ${statsSkeletonHTML()}
     </div>`;
     // login: !user renders the no-nav shell for logged-out visitors (Stats is a
     // public status page, linked from the login screen). tab-status.js must load
     // BEFORE status.js — the board boots the tab indicator with its summary.
-    return render({ title: 'PrimeBot · Stats', body, active: 'stats', scripts: ['/js/tab-status.js', '/js/status.js', '/js/fleet.js'], user, login: !user });
+    return render({ title: 'PrimeBot · Stats', body, active: 'stats', scripts: ['/js/tab-status.js', '/js/status.js', '/js/fleet.js', '/js/deployment.js'], user, login: !user });
 }
 
 // ── Live (split into Polls and Giveaways) ────────────────────────────────────

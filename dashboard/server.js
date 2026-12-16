@@ -575,6 +575,22 @@ app.get('/api/stats/nodes', requireAuth, async (req, res) => {
     }
 });
 
+// Deployment Manager panel data. Owner-only and strictly READ-ONLY: the
+// dashboard must never start, approve or roll back a deployment — that path is
+// GitHub Actions + the `production` environment approval, and adding a button
+// here would bypass it.
+app.get('/api/deployment', requireAuth, async (req, res) => {
+    try {
+        const isOwner = await canBypassFeatureGates(req).catch(() => false);
+        if (!isOwner) return res.status(403).json({ error: 'Owner access required.' });
+        const overview = await require('./deploymentView').getDeploymentOverview();
+        return res.json(overview);
+    } catch (err) {
+        console.error('[API] /api/deployment error:', err.message);
+        return res.status(500).json({ error: 'Failed to load deployment state.' });
+    }
+});
+
 // In-memory database usage counters for this dashboard process. Read-only and
 // computed entirely from counters already in memory, so it never touches
 // Postgres. The dashboard is a separate process from the bot, so this reports
