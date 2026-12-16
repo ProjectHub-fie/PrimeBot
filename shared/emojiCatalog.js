@@ -2,19 +2,29 @@
  * Central emoji catalog — the single source of truth for PrimeBot's custom
  * emoji usage.
  *
- * The catalog is Linix's emoji mapping (Linix `index.js` `client.emoji`),
- * reproduced verbatim: same emoji names, same ids, same animated flags. No ids
- * are invented here. The three emoji guilds below are the servers PrimeBot is
- * already a member of; `utils/emojiManager.js` validates every id against the
- * live guild emoji collections before it is ever used, so an entry in this file
+ * The catalog is Linix's emoji mapping (Linix `index.js` `client.emoji`), with
+ * the same emoji names, the same artwork and the same animated flags. Every id
+ * below is an **application emoji id** — the emoji was uploaded to PrimeBot's
+ * own Discord application (Developer Portal → Emojis), copied from the three
+ * Linix emoji servers. Application emojis are owned by the bot, so they render
+ * in every guild without depending on membership, permissions or an `emoji
+ * list` channel.
+ *
+ * `utils/emojiManager.js` still validates every id against the live
+ * application emoji collection before it is ever used, so an entry in this file
  * is a *candidate*, never an assumption of access.
+ *
+ * `DEFAULT_EMOJI_GUILDS` is kept as an optional legacy discovery source: the
+ * guilds are only merged when `EMOJI_GUILD_IDS` is set, and application emojis
+ * always win a name conflict. No ids are invented here.
  *
  * Nothing in this module contains a credential.
  */
 
-// Priority order is significant: when two guilds expose the same emoji name the
-// FIRST guild in this list wins. Override with EMOJI_GUILD_IDS (comma
-// separated) without touching code.
+// Optional legacy discovery source. Application emojis are the primary source
+// (see above); these guilds are merged in only when EMOJI_GUILD_IDS is set, and
+// they never outrank an application emoji of the same name. Within this list
+// the FIRST guild wins a duplicate name.
 const DEFAULT_EMOJI_GUILDS = Object.freeze([
     '1190256755096158208',
     '1127600524586401792',
@@ -33,109 +43,109 @@ const EMOJI_LIST_CHANNEL_NAMES = Object.freeze([
 ]);
 
 /**
- * Linix's emoji map, verbatim.
- * `name` is the Discord emoji name; `id` the snowflake; `animated` the
- * `<a:…>` marker. Keys are Linix's semantic keys.
+ * Linix's emoji map.
+ * `name` is the Discord emoji name; `id` the **application emoji** snowflake;
+ * `animated` the `<a:…>` marker. Keys are Linix's semantic keys.
  */
 const LINIX_EMOJI_CATALOG = Object.freeze({
-    music         : { name: 'music', id: '1127607386799083592', animated: false },
-    playing       : { name: 'Playing', id: '1188088755819663400', animated: true },
-    volumehigh    : { name: 'volumehigh', id: '1188203004646666320', animated: false },
-    play          : { name: 'play', id: '1188349488184701018', animated: false },
-    stop          : { name: 'resume', id: '1188183870298918932', animated: false },
-    skip          : { name: 'forward', id: '1188182458903036034', animated: false },
-    resume        : { name: 'resume', id: '1188183870298918932', animated: false },
-    join          : { name: 'join', id: '1188193835889729546', animated: false },
-    leave         : { name: 'leave', id: '1188193876817752164', animated: false },
-    autoplay      : { name: 'autoplay', id: '1188188713428209777', animated: false },
-    mute          : { name: 'mute', id: '1188202691302785174', animated: false },
-    volumemiddle  : { name: 'volumemiddle', id: '1188203002285268992', animated: false },
-    volumelow     : { name: 'volumelow', id: '1188202998611071056', animated: false },
-    shuffle       : { name: 'shuffle', id: '1188182084473335859', animated: false },
-    rewind        : { name: 'rewind', id: '1188182454507425952', animated: false },
-    queue         : { name: 'queue', id: '1188184969793781850', animated: false },
-    playlist      : { name: 'playlist', id: '1188185181237039114', animated: false },
-    pause         : { name: 'pause', id: '1188185761955188737', animated: false },
-    loop          : { name: 'loop', id: '1188182962412462190', animated: false },
-    forward       : { name: 'forward', id: '1188182458903036034', animated: false },
-    filter        : { name: 'filter', id: '1188187546321158184', animated: false },
-    addsong       : { name: 'autoplay', id: '1188188713428209777', animated: false },
-    replay        : { name: 'loop', id: '1188182962412462190', animated: false },
-    extra         : { name: 'extra', id: '1389892183401824287', animated: false },
-    role          : { name: 'roles', id: '1389892180402765844', animated: false },
-    delete        : { name: 'del', id: '1188108090499923999', animated: false },
-    left          : { name: 'left', id: '1127618224595406929', animated: false },
-    right         : { name: 'right', id: '1127618208510255165', animated: false },
-    tick          : { name: 'yes', id: '1127619660519575612', animated: false },
-    cross         : { name: 'no', id: '1127619635316015184', animated: false },
-    dot           : { name: 'dot', id: '1201841280577970176', animated: false },
-    warn          : { name: 'warn', id: '1127619432865337344', animated: false },
-    search        : { name: 'search', id: '1188194606823788644', animated: false },
-    jump          : { name: 'join', id: '1188198497120423957', animated: false },
-    loading       : { name: 'loading', id: '1193991974718537840', animated: true },
-    config        : { name: 'config', id: '1127607954561056768', animated: false },
-    information   : { name: 'info', id: '1188195669660422226', animated: false },
-    home          : { name: 'home', id: '1127607405061079061', animated: false },
-    ignore        : { name: 'ignore', id: '1224281352988397630', animated: false },
-    profile       : { name: 'profile', id: '1224281268934414427', animated: false },
-    premium       : { name: 'premium', id: '1225681906851512380', animated: false },
-    dnd           : { name: 'dnd', id: '1230951770973278229', animated: false },
-    offline       : { name: 'offline', id: '1230951861603795019', animated: false },
-    online        : { name: 'online', id: '1230951647962726612', animated: false },
-    idle          : { name: 'idle', id: '1230952869679599687', animated: false },
-    voice         : { name: 'voice', id: '1231172368404054117', animated: false },
-    fun           : { name: 'fun', id: '1231172370929156106', animated: false },
-    moderation    : { name: 'mod', id: '1231172366244253716', animated: false },
-    pfp           : { name: 'pfp', id: '1231174798642643008', animated: false },
-    autoresponder : { name: 'autoresponder', id: '1312668357199401003', animated: false },
-    insta         : { name: 'Insta', id: '1196715538773180478', animated: false },
-    snap          : { name: 'Snap', id: '1196715534587281438', animated: false },
-    discord       : { name: 'discord', id: '1318846313579941888', animated: false },
-    welc          : { name: 'welc', id: '1188198497120423957', animated: false },
-    utility       : { name: 'utility', id: '1232983033871728651', animated: false },
-    antinuke      : { name: 'anti', id: '1389892187805974558', animated: false },
-    ozuma         : { name: 'Ozuma', id: '1169971284332003440', animated: false },
-    owner         : { name: 'Owners', id: '1199282508269879346', animated: false },
-    dev           : { name: 'OxP', id: '1199284739899670548', animated: false },
-    admin         : { name: 'Arrkiii', id: '1199284047113883670', animated: false },
-    staff         : { name: 'Staffs', id: '1199284056853069885', animated: false },
-    partner       : { name: 'Partners', id: '1199282537357381762', animated: false },
-    supporter     : { name: 'supporter', id: '1222100920175951882', animated: false },
-    sponsor       : { name: 'sponsor', id: '1222100909769883698', animated: false },
-    os            : { name: 'ownerspecial', id: '1222100912043069492', animated: false },
-    vip           : { name: 'Vips', id: '1199282523331625020', animated: false },
-    friend        : { name: 'Homies', id: '1199282532852699198', animated: false },
-    bug           : { name: 'Mods', id: '1199282520114593884', animated: false },
-    ownerspecial  : { name: 'ownerspecial', id: '1222100912043069492', animated: false },
-    specialone    : { name: 'special', id: '1199284052046389329', animated: false },
-    loveone       : { name: 'love', id: '1222100917206388766', animated: false },
-    arrkiii       : { name: 'arrkiii', id: '1187678838759628800', animated: false },
-    a             : { name: 'A_simper', id: '1211571868956622878', animated: false },
-    b             : { name: 'B_simper', id: '1211571967015129118', animated: false },
-    c             : { name: 'C_simper', id: '1211571972014874644', animated: false },
-    d             : { name: 'D_simper', id: '1211571975726698497', animated: false },
-    e             : { name: 'E_simper', id: '1211571981959561227', animated: false },
-    f             : { name: 'F_simper', id: '1211571986820767784', animated: false },
-    g             : { name: 'G_simper', id: '1211571992847978537', animated: false },
-    h             : { name: 'H_simper', id: '1211571998443053106', animated: false },
-    i             : { name: 'I_simper', id: '1211572004642361414', animated: false },
-    j             : { name: 'J_simper', id: '1211572010308730951', animated: false },
-    k             : { name: 'K_simper', id: '1211572015912194089', animated: false },
-    l             : { name: 'L_simper', id: '1211572021385887775', animated: false },
-    m             : { name: 'M_simper', id: '1211572027190677524', animated: false },
-    n             : { name: 'N_simper', id: '1211572030533664828', animated: false },
-    o             : { name: 'O_simper', id: '1211572035751510066', animated: false },
-    p             : { name: 'P_simper', id: '1211572041820405802', animated: false },
-    q             : { name: 'Q_simper', id: '1211572047155568650', animated: false },
-    r             : { name: 'R_simper', id: '1211572054520889364', animated: false },
-    s             : { name: 'S_simper', id: '1211572059793006613', animated: false },
-    t             : { name: 'T_simper', id: '1211572065614700585', animated: false },
-    u             : { name: 'U_simper', id: '1211572071130468353', animated: false },
-    v             : { name: 'V_simper', id: '1211572076486459473', animated: false },
-    w             : { name: 'W_simper', id: '1211572081737605182', animated: false },
-    x             : { name: 'X_simper', id: '1211572085651148801', animated: false },
-    y             : { name: 'Y_simper', id: '1211572090310889504', animated: false },
-    z             : { name: 'Z_simper', id: '1211572095696502794', animated: false },
+    music         : { name: 'music', id: '1582449760437145681', animated: false },
+    playing       : { name: 'Playing', id: '1582449782809694308', animated: true },
+    volumehigh    : { name: 'volumehigh', id: '1582449839445385297', animated: false },
+    play          : { name: 'play', id: '1582449779080831047', animated: false },
+    stop          : { name: 'resume', id: '1582449804322144431', animated: false },
+    skip          : { name: 'forward', id: '1582449713117011968', animated: false },
+    resume        : { name: 'resume', id: '1582449804322144431', animated: false },
+    join          : { name: 'join', id: '1582449740228988999', animated: false },
+    leave         : { name: 'leave', id: '1582449743383101661', animated: false },
+    autoplay      : { name: 'autoplay', id: '1582449678232985811', animated: false },
+    mute          : { name: 'mute', id: '1582449763520086087', animated: false },
+    volumemiddle  : { name: 'volumemiddle', id: '1582449846516715626', animated: false },
+    volumelow     : { name: 'volumelow', id: '1582449842741837974', animated: false },
+    shuffle       : { name: 'shuffle', id: '1582449816632295445', animated: false },
+    rewind        : { name: 'rewind', id: '1582449807543369850', animated: false },
+    queue         : { name: 'queue', id: '1582449798022439032', animated: false },
+    playlist      : { name: 'playlist', id: '1582449785992913029', animated: false },
+    pause         : { name: 'pause', id: '1582449772902490294', animated: false },
+    loop          : { name: 'loop', id: '1582449757199147038', animated: false },
+    forward       : { name: 'forward', id: '1582449713117011968', animated: false },
+    filter        : { name: 'filter', id: '1582449709551984771', animated: false },
+    addsong       : { name: 'autoplay', id: '1582449678232985811', animated: false },
+    replay        : { name: 'loop', id: '1582449757199147038', animated: false },
+    extra         : { name: 'extra', id: '1582450058576527550', animated: false },
+    role          : { name: 'roles', id: '1582450114075689113', animated: false },
+    delete        : { name: 'del', id: '1582449686357475368', animated: false },
+    left          : { name: 'left', id: '1582449746772234241', animated: false },
+    right         : { name: 'right', id: '1582449810571526205', animated: false },
+    tick          : { name: 'yes', id: '1582449856105152695', animated: false },
+    cross         : { name: 'no', id: '1582449766661627955', animated: false },
+    dot           : { name: 'dot', id: '1582449696964874331', animated: false },
+    warn          : { name: 'warn', id: '1582449849813438586', animated: false },
+    search        : { name: 'search', id: '1582449813574656101', animated: false },
+    jump          : { name: 'join', id: '1582449852875415652', animated: false },
+    loading       : { name: 'loading', id: '1582449753940299927', animated: true },
+    config        : { name: 'config', id: '1582449681353543741', animated: false },
+    information   : { name: 'info', id: '1582449723200118954', animated: false },
+    home          : { name: 'home', id: '1582449719320510664', animated: false },
+    ignore        : { name: 'ignore', id: '1582449891580448863', animated: false },
+    profile       : { name: 'profile', id: '1582449792523440310', animated: false },
+    premium       : { name: 'premium', id: '1582450108006408344', animated: false },
+    dnd           : { name: 'dnd', id: '1582450055456100352', animated: false },
+    offline       : { name: 'offline', id: '1582450095373426718', animated: false },
+    online        : { name: 'online', id: '1582450098586263797', animated: false },
+    idle          : { name: 'idle', id: '1582450081481752677', animated: false },
+    voice         : { name: 'voice', id: '1582450135651324137', animated: false },
+    fun           : { name: 'fun', id: '1582450061726449714', animated: false },
+    moderation    : { name: 'mod', id: '1582450087957757982', animated: false },
+    pfp           : { name: 'pfp', id: '1582450104969723995', animated: false },
+    autoresponder : { name: 'autoresponder', id: '1582450925820186714', animated: false },
+    insta         : { name: 'Insta', id: '1582449726467612722', animated: false },
+    snap          : { name: 'Snap', id: '1582449819731886142', animated: false },
+    discord       : { name: 'discord', id: '1582450929259778053', animated: false },
+    welc          : { name: 'welc', id: '1582449852875415652', animated: false },
+    utility       : { name: 'utility', id: '1582450125647782020', animated: false },
+    antinuke      : { name: 'anti', id: '1582450042294374542', animated: false },
+    ozuma         : { name: 'Ozuma', id: '1582450932753375524', animated: false },
+    owner         : { name: 'Owners', id: '1582449904561823775', animated: false },
+    dev           : { name: 'OxP', id: '1582449910844760105', animated: false },
+    admin         : { name: 'Arrkiii', id: '1582449865990996059', animated: false },
+    staff         : { name: 'Staffs', id: '1582449923637645486', animated: false },
+    partner       : { name: 'Partners', id: '1582449913839751188', animated: false },
+    supporter     : { name: 'supporter', id: '1582449927370444991', animated: false },
+    sponsor       : { name: 'sponsor', id: '1582449920583934156', animated: false },
+    os            : { name: 'ownerspecial', id: '1582449907745427507', animated: false },
+    vip           : { name: 'Vips', id: '1582450026678980729', animated: false },
+    friend        : { name: 'Homies', id: '1582449888661217481', animated: false },
+    bug           : { name: 'Mods', id: '1582449900380229865', animated: false },
+    ownerspecial  : { name: 'ownerspecial', id: '1582449907745427507', animated: false },
+    specialone    : { name: 'special', id: '1582449916884680746', animated: false },
+    loveone       : { name: 'love', id: '1582449897351811324', animated: false },
+    arrkiii       : { name: 'arrkiii', id: '1582449671953981652', animated: false },
+    a             : { name: 'A_simper', id: '1582450938990432426', animated: false },
+    b             : { name: 'B_simper', id: '1582450945013453014', animated: false },
+    c             : { name: 'C_simper', id: '1582450948549120184', animated: false },
+    d             : { name: 'D_simper', id: '1582450951590256662', animated: false },
+    e             : { name: 'E_simper', id: '1582450955344027648', animated: false },
+    f             : { name: 'F_simper', id: '1582450958728695818', animated: false },
+    g             : { name: 'G_simper', id: '1582450962398974072', animated: false },
+    h             : { name: 'H_simper', id: '1582450965817327807', animated: false },
+    i             : { name: 'I_simper', id: '1582450969277366454', animated: false },
+    j             : { name: 'J_simper', id: '1582450972851052654', animated: false },
+    k             : { name: 'K_simper', id: '1582450976281985095', animated: false },
+    l             : { name: 'L_simper', id: '1582450981440987286', animated: false },
+    m             : { name: 'M_simper', id: '1582450984741900439', animated: false },
+    n             : { name: 'N_simper', id: '1582450988198133922', animated: false },
+    o             : { name: 'O_simper', id: '1582450991607976096', animated: false },
+    p             : { name: 'P_simper', id: '1582450994866946300', animated: false },
+    q             : { name: 'Q_simper', id: '1582450998155415713', animated: false },
+    r             : { name: 'R_simper', id: '1582451001443623113', animated: false },
+    s             : { name: 'S_simper', id: '1582451004824363018', animated: false },
+    t             : { name: 'T_simper', id: '1582451008548638800', animated: false },
+    u             : { name: 'U_simper', id: '1582451012306862223', animated: false },
+    v             : { name: 'V_simper', id: '1582451015842799639', animated: false },
+    w             : { name: 'W_simper', id: '1582451019483189248', animated: false },
+    x             : { name: 'X_simper', id: '1582451024235339946', animated: false },
+    y             : { name: 'Y_simper', id: '1582451027578462308', animated: false },
+    z             : { name: 'Z_simper', id: '1582451032082882631', animated: false },
 });
 
 /**

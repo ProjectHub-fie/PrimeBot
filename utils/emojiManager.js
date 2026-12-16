@@ -2,12 +2,15 @@
  * Central custom-emoji manager.
  *
  * Responsibilities
- *  - Discover the emoji guilds PrimeBot is already a member of (three by
- *    default, see `shared/emojiCatalog.js`).
- *  - Read each guild's `emoji list` channel (read-only) to learn names, ids,
- *    animated flags and category headings.
- *  - Validate every candidate against the live `guild.emojis` collection —
- *    being a member of the guild is NOT proof an emoji is usable.
+ *  - Load the application emoji collection (`client.application.emojis`) —
+ *    emojis uploaded to PrimeBot's own application in the Developer Portal.
+ *    These are the primary source and always outrank guild-discovered ones.
+ *  - Optionally discover legacy emoji guilds (`EMOJI_GUILD_IDS`, see
+ *    `shared/emojiCatalog.js`) and read their `emoji list` channel (read-only)
+ *    to learn names, ids, animated flags and category headings.
+ *  - Validate every candidate against the live collection it came from —
+ *    `shared/emojiCatalog.js` ids are application emoji ids, so a catalog entry
+ *    only survives if the application actually owns it.
  *  - Cache the resolved map in memory (no per-message API calls), refresh on
  *    Discord emoji events and on a long TTL.
  *  - Expose semantic access: `emoji('success')`, `emoji('music')`, …
@@ -139,6 +142,7 @@ class EmojiManager {
         this.bySemantic = new Map();  // semantic key -> entry
         this.byId = new Map();        // emoji id -> entry
         this.guilds = new Map();      // guildId -> report row
+        this.application = { ok: false, count: 0, error: null };  // application emoji load
         this.conflicts = [];
         this.unavailable = [];
         this._liveById = new Map();
@@ -271,14 +275,15 @@ class EmojiManager {
             for (const c of row.candidates) candidates.push(c);
         }
 
-        // Discord application emojis (uploaded to the bot itself, e.g. the
-        // Code Compile `prc`/`crc`/`clc` status marks). They are owned by the
-        // application, so their ids are discovered — never hardcoded.
-        await this._loadApplicationEmojis(candidates);
+        // Application emojis: uploaded to PrimeBot's own application, so they
+        // are the primary source and win every name conflict. Ids are
+        // discovered from the live collection — never assumed.
+        this.application = await this._loadApplicationEmojis(candidates);
 
-        // Catalog entries are candidates too, but only survive if their id was
-        // actually present in a live guild collection. Resolve the source guild
-        // up front so priority sorting sees the real guild.
+        // Catalog entries are candidates too, but only survive if their id is
+        // actually present in a live collection — the application collection for
+        // every entry in `shared/emojiCatalog.js`. Resolve the source up front so
+        // priority sorting sees it.
         for (const [key, entry] of Object.entries(LINIX_EMOJI_CATALOG)) {
             const live = this._liveById.get(entry.id);
             candidates.push({
@@ -298,7 +303,8 @@ class EmojiManager {
 
         console.log(
             `[EMOJI] Catalog ready: ${this.bySemantic.size} semantic emoji(s) from ` +
-            `${this.guildIds.length} configured guild(s) ` +
+            `${this.application && this.application.count ? `${this.application.count} application emoji(s)` : 'no application emojis'}` +
+            `${this.guildIds.length ? ` + ${this.guildIds.length} legacy guild(s)` : ''} ` +
             `(${this.unavailable.length} unavailable, ${this.conflicts.length} duplicate name(s)).`
         );
         return this.report();
@@ -404,19 +410,26 @@ class EmojiManager {
      */
     async _loadApplicationEmojis(candidates) {
         const application = this.client && this.client.application;
-        if (!application || !application.emojis) return;
+        if (!application || !application.emojis) {
+            return { ok: false, count: 0, error: 'application_unavailable' };
+        }
 
+        let error = null;
         let collection = application.emojis.cache;
         try {
             if (typeof application.emojis.fetch === 'function') {
                 collection = await application.emojis.fetch();
             }
         } catch (err) {
-            console.warn('[EMOJI] Application emoji fetch failed:', sanitizeError(err));
+            error = sanitizeError(err);
+            console.warn('[EMOJI] Application emoji fetch failed:', error);
             collection = application.emojis.cache || collection;
         }
-        if (!collection || typeof collection.values !== 'function') return;
+        if (!collection || typeof collection.values !== 'function') {
+            return { ok: false, count: 0, error: error || 'application_collection_unavailable' };
+        }
 
+        let count = 0;
         for (const emoji of collection.values()) {
             if (!emoji || !emoji.id) continue;
             this._liveById.set(emoji.id, {
@@ -434,7 +447,10 @@ class EmojiManager {
                 sourceGuildId: null,
                 source: 'application',
             });
+            count += 1;
         }
+
+        return { ok: count > 0, count, error };
     }
 
     /** One REST GET through the client's REST layer (shard-independent). */
@@ -714,10 +730,17 @@ class EmojiManager {
         this.byId.clear();
 
         const sortRank = (c) => {
-            const p = c.sourceGuildId != null && this.priority.has(c.sourceGuildId)
-                ? this.priority.get(c.sourceGuildId)
-                : Number.MAX_SAFE_INTEGER;
-            const sourceRank = c.source === 'channel' ? 0 : 1;
+            // Application emojis are owned by the bot and are the primary
+            // source, so they sort ahead of every guild-discovered candidate.
+            // Within one source an explicit catalog key beats a name derived
+            // from the emoji itself (`owner` must stay `Owners`, not `Owner`).
+            const isApplication = c.source === 'application' || c.sourceGuildId === 'application';
+            const p = isApplication
+                ? -1
+                : (c.sourceGuildId != null && this.priority.has(c.sourceGuildId)
+                    ? this.priority.get(c.sourceGuildId)
+                    : Number.MAX_SAFE_INTEGER);
+            const sourceRank = c.source === 'catalog' ? 0 : c.source === 'channel' ? 1 : 2;
             return [p, sourceRank, c.name || '', c.id || ''];
         };
         const sorted = [...candidates].sort((a, b) => {
@@ -1008,6 +1031,7 @@ class EmojiManager {
     report() {
         const uniqueCatalogIds = new Set(Object.values(LINIX_EMOJI_CATALOG).map(e => e.id));
         return {
+            application: { ...this.application },
             configuredGuildIds: [...this.guildIds],
             guilds: [...this.guilds.values()],
             catalogEntries: Object.keys(LINIX_EMOJI_CATALOG).length,
@@ -1050,8 +1074,13 @@ class EmojiManager {
             `${g.channelFound ? `, emoji list ${g.channelId} (${g.discoveredCount} parsed)` : ''}` +
             `${g.error ? `, error=${g.error}` : ''}`
         ).join('\n');
+        const app = r.application || {};
+        const perApplication =
+            `  • application: ${app.count ? `${app.count} emoji` : 'unavailable'}` +
+            `${app.error ? `, error=${app.error}` : ''}`;
         return [
-            `[EMOJI] guilds=${r.configuredGuildIds.length} catalog=${r.catalogEntries}/${r.catalogUniqueIds} resolved=${r.resolved} (${r.animated} animated, ${r.static} static)`,
+            `[EMOJI] application=${app.count || 0} legacyGuilds=${r.configuredGuildIds.length} catalog=${r.catalogEntries}/${r.catalogUniqueIds} resolved=${r.resolved} (${r.animated} animated, ${r.static} static)`,
+            perApplication,
             perGuild,
             r.conflicts.length ? `[EMOJI] duplicate names: ${r.conflicts.map(c => c.name).join(', ')}` : '',
             r.unavailable.length ? `[EMOJI] unavailable entries: ${r.unavailable.length}` : '',

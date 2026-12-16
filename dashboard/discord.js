@@ -362,6 +362,35 @@ async function getGuildEmojis(guildId) {
     return fetchJson(`${API_BASE}/guilds/${guildId}/emojis`, { headers: botHeaders() });
 }
 
+// ── Application emojis (owned by the bot, uploaded in the Developer Portal) ──
+
+const APPLICATION_ID_TTL_MS = 10 * 60_000;
+let _applicationIdCache = { value: null, expiresAt: 0 };
+
+/** Resolve the application id (== the bot user id), cached. */
+async function getApplicationId() {
+    const configured = String(process.env.DISCORD_APPLICATION_ID || '').trim();
+    if (configured) return configured;
+    if (_applicationIdCache.value && Date.now() < _applicationIdCache.expiresAt) {
+        return _applicationIdCache.value;
+    }
+    const self = await getBotSelf();
+    const id = self && self.id ? String(self.id) : null;
+    if (id) _applicationIdCache = { value: id, expiresAt: Date.now() + APPLICATION_ID_TTL_MS };
+    return id;
+}
+
+/** List the bot application's own emojis via REST. */
+async function getApplicationEmojis() {
+    const applicationId = await getApplicationId();
+    if (!applicationId) throw new Error('application_id_unavailable');
+    const res = await fetchJson(`${API_BASE}/applications/${applicationId}/emojis`, {
+        headers: botHeaders(),
+    });
+    if (Array.isArray(res)) return res;
+    return res && Array.isArray(res.items) ? res.items : [];
+}
+
 /** Get one custom emoji from a guild via REST. */
 async function getGuildEmoji(guildId, emojiId) {
     return fetchJson(`${API_BASE}/guilds/${guildId}/emojis/${emojiId}`, { headers: botHeaders() });
@@ -546,6 +575,8 @@ module.exports = {
     getGuildRoles,
     getGuildEmojis,
     getGuildEmoji,
+    getApplicationEmojis,
+    getApplicationId,
     canManageGuild,
     computeBotPermissions,
     getGuildRaw,

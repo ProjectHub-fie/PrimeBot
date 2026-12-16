@@ -379,7 +379,7 @@ test('help menu has a Utility category with the right emoji', () => {
 test('the utility emoji is the real configured custom emoji', () => {
     assert.equal(HELP_CATEGORY_EMOJI.utility, 'utility');
     const emoji = LINIX_EMOJI_CATALOG.utility;
-    assert.equal(emoji.id, '1232983033871728651');
+    assert.equal(emoji.id, '1582450125647782020');
     assert.equal(emoji.name, 'utility');
     assert.equal(emoji.animated, false);
     assert.equal(prefixHelp.categoryIcon('utility'), '🔧');
