@@ -38,6 +38,36 @@ by the existing sharding coordinator.
 
 ## 2. Release lifecycle
 
+A release only becomes deployable when the fleet's registry knows about it, so
+the pipeline has four steps and each one is enforced in code:
+
+```
+push to main
+  └─ Release Prepare ......... test, tag, register the release (READY)
+       └─ Deploy Production ... human runs it
+            └─ production review approves the run
+                 └─ receiver reads that approval back from GitHub
+                      └─ SN1 → SN2 → SN3
+```
+
+| Step | Who writes it | Where |
+| --- | --- | --- |
+| Prepare + register | `release-prepare.yml` → `POST /deploy/prepare` | `bot_deployment_release` (`status=READY`, exact SHA, run id, manifest) |
+| Approve | `deploy-production.yml` → `POST /deploy/approve` | `bot_deployment_state` (`approved_by`, `approved_at`) |
+| Roll out | `deploy-rollout.js` → `POST /deploy` | per-node rows + lock |
+
+Registration is verified, not trusted: before a release is stored as `READY` the
+receiver confirms with GitHub that `release-<id>` points at the requested commit
+**and** that the preparing run concluded `success` for that commit. Approval is
+verified the same way: the receiver reads the `production` environment review of
+the deployment run and records the account GitHub saw approve. A signed request
+alone can neither bless untested code nor invent an approval.
+
+Both calls are idempotent — re-running Release Prepare updates the same row, and
+`READY` is sticky, so a later retry that fails cannot retract a release that
+already passed. A preparation that fails is recorded as `FAILED` and can never be
+promoted to `READY` by a later request.
+
 | Status | Meaning |
 | --- | --- |
 | `IDLE` | Nothing prepared yet. |
@@ -111,10 +141,38 @@ SHARD_NODES=sn1,sn2,sn3             # same on every host
 
 DEPLOYMENT_ENABLED=true
 DEPLOYMENT_WEBHOOK_SECRET=<same value as the GitHub secret>
+DEPLOYMENT_CONTROL_SECRET=<separate secret, used only to register releases>
 DEPLOYMENT_REPO_DIR=/home/container # the checkout the receiver updates
 DEPLOYMENT_RESTART_COMMAND=<command that restarts this app>
 DEPLOYMENT_GITHUB_TOKEN=<read-only token for release verification>
+DEPLOYMENT_VERIFY_APPROVAL=true     # read the `production` review back from GitHub
+DEPLOYMENT_DEPLOY_WORKFLOW=deploy-production.yml
 ```
+
+The verification token needs **`actions: read`** (workflow runs and their review
+history) and **`contents: read`** (release tags). Without it the receiver cannot
+confirm anything and refuses both registration and approval rather than trusting
+the request body.
+
+GitHub side, one repository variable and the existing secrets:
+
+```text
+vars.DEPLOY_CONTROL_URL           # e.g. http://78.154.103.13:13632  (any node's receiver)
+secrets.DEPLOYMENT_WEBHOOK_SECRET # deploy + approve (Deploy Production only)
+secrets.DEPLOYMENT_CONTROL_SECRET # register only (Release Prepare)
+secrets.NODE_SN1_DEPLOY_URL / NODE_SN2_DEPLOY_URL / NODE_SN3_DEPLOY_URL
+```
+
+The two secrets are deliberately different capabilities. `DEPLOYMENT_CONTROL_SECRET`
+can only register a release, and registration is verified against GitHub, so the
+workflow that runs on every push to main cannot ask a node to deploy. If
+`DEPLOYMENT_CONTROL_SECRET` is unset the receiver falls back to the webhook
+secret, which keeps a single-secret setup working — at the cost of Release
+Prepare holding the deploy credential.
+
+`DEPLOY_CONTROL_URL` may be left unset: the workflows then fall back to
+`NODE_SN1_DEPLOY_URL`. Setting it explicitly lets you point registration and
+approval at a node other than SN1.
 
 Without `DEPLOYMENT_ENABLED=true` the receiver never starts, no port is opened
 and nothing about the bot changes. `DEPLOYMENT_NODE_ID` defaults to `NODE_ROLE`.
@@ -285,6 +343,9 @@ workflow, and every behaviour on a host without `DEPLOYMENT_ENABLED`.
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `release_tag_unavailable:404` | Preparation did not push the tag | Re-run Release Prepare; check `contents: write`. |
+| `release_not_prepared` | The release was never registered — Release Prepare predates registration, or the registration step failed | Re-run Release Prepare for that commit; check `DEPLOY_CONTROL_URL` and the webhook secret. |
+| `approval_required` | No verified approval recorded for this release | Run **Deploy Production** and have the `production` environment approved; the workflow records it. |
+| `approval_not_verified` | GitHub has no approval for that deployment run, or the token lacks `actions: read` | Approve the `production` environment for THIS run; check `DEPLOYMENT_GITHUB_TOKEN`. |
 | `release_not_verified` | Prepare run not successful, or run/SHA mismatch | Deploy the release id from the successful run's summary. |
 | `deployment_lock_held` | Another rollout is running or a stale lock exists | Wait for expiry (`DEPLOYMENT_LOCK_TTL_MS`), then re-run. |
 | `dirty_checkout` | Local edits on the host | Commit/stash them, or set `DEPLOYMENT_ALLOW_DIRTY=true` deliberately. |

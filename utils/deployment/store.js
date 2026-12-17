@@ -136,8 +136,13 @@ async function registerRelease({
             commit_sha = EXCLUDED.commit_sha,
             workflow_run_id = COALESCE(EXCLUDED.workflow_run_id, bot_deployment_release.workflow_run_id),
             workflow_url = COALESCE(EXCLUDED.workflow_url, bot_deployment_release.workflow_url),
-            status = EXCLUDED.status,
-            tests_passed = EXCLUDED.tests_passed,
+            -- READY is sticky: a duplicate preparation, or a retry that fails
+            -- after a successful preparation, must not retract a release that
+            -- already passed. FAILED -> READY still upgrades on a retry.
+            status = CASE WHEN bot_deployment_release.status = 'READY'
+                          THEN 'READY' ELSE EXCLUDED.status END,
+            tests_passed = CASE WHEN bot_deployment_release.status = 'READY'
+                                THEN bot_deployment_release.tests_passed ELSE EXCLUDED.tests_passed END,
             manifest = COALESCE(EXCLUDED.manifest, bot_deployment_release.manifest)
         RETURNING *
     `, [releaseId, commitSha, workflowRunId, workflowUrl, preparedBy, status, testsPassed,

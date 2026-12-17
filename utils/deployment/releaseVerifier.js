@@ -89,6 +89,62 @@ async function verifyReleaseRun({
     return { ok: true, run: pick(run) };
 }
 
+/**
+ * The environment approval must be a real GitHub approval of THIS run.
+ *
+ * A signed request proves the caller holds the shared secret; it does not prove
+ * a human approved anything. The approval is read back from GitHub for the
+ * deployment run itself, so a request cannot manufacture an approval by
+ * claiming one, and the recorded actor is the account GitHub saw approve.
+ */
+async function verifyDeployApproval({
+    repo, token, deployRunId, commitSha, workflowFile = 'deploy-production.yml', api = githubJson,
+}) {
+    const sha = normalizeSha(commitSha);
+    if (!token) return { ok: false, reason: 'github_token_unconfigured' };
+    if (!repo || !repo.includes('/')) return { ok: false, reason: 'github_repo_unconfigured' };
+    const runId = Number(deployRunId);
+    if (!Number.isFinite(runId) || runId <= 0) return { ok: false, reason: 'deploy_run_id_missing' };
+    if (!sha) return { ok: false, reason: 'invalid_commit_sha' };
+
+    const res = await api(`/repos/${repo}/actions/runs/${runId}`, token);
+    if (!res.ok || !res.body) return { ok: false, reason: `deploy_run_unavailable:${res.status}` };
+    const run = res.body;
+    if (normalizeSha(run.head_sha) !== sha) return { ok: false, reason: 'deploy_run_sha_mismatch', run: pick(run) };
+    if (run.event && run.event !== 'workflow_dispatch') {
+        return { ok: false, reason: `deploy_run_wrong_event:${run.event}`, run: pick(run) };
+    }
+    if (workflowFile && run.path && !String(run.path).endsWith(workflowFile)) {
+        return { ok: false, reason: 'deploy_run_wrong_workflow', run: pick(run) };
+    }
+    if (run.repository && run.repository.full_name
+        && String(run.repository.full_name).toLowerCase() !== String(repo).toLowerCase()) {
+        return { ok: false, reason: 'deploy_run_wrong_repository', run: pick(run) };
+    }
+
+    const approvals = await api(`/repos/${repo}/actions/runs/${runId}/approvals`, token);
+    if (!approvals.ok || !Array.isArray(approvals.body)) {
+        return { ok: false, reason: `deploy_approvals_unavailable:${approvals.status}` };
+    }
+    const approved = approvals.body.filter(
+        entry => String(entry.state || '').toLowerCase() === 'approved' && entry.user && entry.user.login);
+    if (!approved.length) return { ok: false, reason: 'deploy_approval_missing' };
+
+    // The last approval is the one that released the gate.
+    const latest = approved[approved.length - 1];
+    return {
+        ok: true,
+        approver: String(latest.user.login),
+        approvedAt: latest.submitted_at || null,
+        approvals: approved.map(entry => ({
+            approver: String(entry.user.login),
+            state: entry.state,
+            submittedAt: entry.submitted_at || null,
+        })),
+        run: pick(run),
+    };
+}
+
 /** Both checks, tag first (it fails fastest). */
 async function verifyRelease({ repo, token, releaseId, commitSha, workflowRunId, workflowFile, api }) {
     const tag = await verifyReleaseTag({ repo, token, releaseId, commitSha, api });
@@ -110,4 +166,7 @@ function pick(run) {
     };
 }
 
-module.exports = { verifyRelease, verifyReleaseTag, verifyReleaseRun, githubJson, pick, tagName };
+module.exports = {
+    verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval,
+    githubJson, pick, tagName,
+};

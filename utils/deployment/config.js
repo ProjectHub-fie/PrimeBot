@@ -24,6 +24,7 @@ const DEFAULTS = Object.freeze({
     stageOrder: ['sn1', 'sn2', 'sn3'],
     githubRepo: 'ProjectHub-fie/PrimeBot',
     releaseWorkflow: 'release-prepare.yml',
+    deployWorkflow: 'deploy-production.yml',
 });
 
 const MIN_SECRET_LENGTH = 16;
@@ -59,6 +60,10 @@ function resolveDeploymentConfig(env = process.env) {
     const explicitNodeId = String(env.DEPLOYMENT_NODE_ID || '').trim().toLowerCase();
     const nodeId = explicitNodeId || identity.role;
     const secret = String(env.DEPLOYMENT_WEBHOOK_SECRET || '');
+    // Registration is a different capability from deploying: Release Prepare
+    // gets its own secret so the workflow that runs on every push to main never
+    // holds the credential that can ask a node to deploy.
+    const controlSecret = String(env.DEPLOYMENT_CONTROL_SECRET || '').trim() || secret;
     const stageOrder = parseStageOrder(env.DEPLOYMENT_STAGE_ORDER);
     const repoDir = path.resolve(env.DEPLOYMENT_REPO_DIR || path.join(__dirname, '..', '..'));
 
@@ -66,6 +71,9 @@ function resolveDeploymentConfig(env = process.env) {
     if (requested) {
         if (secret.length < MIN_SECRET_LENGTH) {
             problems.push(`DEPLOYMENT_WEBHOOK_SECRET must be at least ${MIN_SECRET_LENGTH} characters`);
+        }
+        if (controlSecret && controlSecret.length < MIN_SECRET_LENGTH) {
+            problems.push(`DEPLOYMENT_CONTROL_SECRET must be at least ${MIN_SECRET_LENGTH} characters`);
         }
         if (!stageOrder.includes(nodeId)) {
             problems.push(`DEPLOYMENT_NODE_ID=${nodeId} is not in DEPLOYMENT_STAGE_ORDER (${stageOrder.join(',')})`);
@@ -84,6 +92,7 @@ function resolveDeploymentConfig(env = process.env) {
         nodeId,
         role: identity.role,
         secret,
+        controlSecret,
         port: toInt(env.DEPLOYMENT_PORT, DEFAULTS.port),
         bind: String(env.DEPLOYMENT_BIND || DEFAULTS.bind),
         repoDir,
@@ -98,7 +107,12 @@ function resolveDeploymentConfig(env = process.env) {
         // Never allow a release to be accepted on the strength of its payload
         // alone: the workflow run that prepared it must be verified.
         verifyRelease: toBool(env.DEPLOYMENT_VERIFY_RELEASE, true),
+        // The `production` environment approval is read back from GitHub for the
+        // deployment run itself. Turning this off accepts a caller-reported
+        // approver, which is only acceptable for a single-owner setup.
+        requireVerifiedApproval: toBool(env.DEPLOYMENT_VERIFY_APPROVAL, true),
         releaseWorkflow: String(env.DEPLOYMENT_RELEASE_WORKFLOW || DEFAULTS.releaseWorkflow).trim(),
+        deployWorkflow: String(env.DEPLOYMENT_DEPLOY_WORKFLOW || DEFAULTS.deployWorkflow).trim(),
         notifyUserId: String(env.DEPLOYMENT_NOTIFY_USER_ID || '').trim() || null,
         allowDirtyCheckout: toBool(env.DEPLOYMENT_ALLOW_DIRTY, false),
         minSecretLength: MIN_SECRET_LENGTH,

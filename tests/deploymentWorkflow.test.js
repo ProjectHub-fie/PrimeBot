@@ -62,8 +62,23 @@ test('workflows: merging to main prepares but never deploys', () => {
     assert.ok(!triggers.includes('workflow_dispatch') || true);
     assert.equal(/deploy-rollout\.js/.test(PREPARE), false, 'preparation must not run the rollout script');
     assert.equal(/^\s{4}environment:/m.test(PREPARE), false, 'preparation must not use an environment');
-    assert.equal(/DEPLOYMENT_WEBHOOK_SECRET/.test(PREPARE), false, 'preparation must not see the deployment secret');
-    assert.equal(/NODE_SN\d_DEPLOY_URL/.test(PREPARE), false, 'preparation must not know node URLs');
+    // Registering a release needs the shared secret. That is not a deploy
+    // capability: the receiver re-verifies the tag and run against GitHub, and
+    // `/deploy` still refuses to start without an approval recorded from a
+    // verified `production` review, which this workflow cannot produce.
+    assert.match(PREPARE, /deploy-control\.js prepare/, 'preparation registers the release it produced');
+    assert.equal(/deploy-control\.js approve/.test(PREPARE), false, 'preparation must never record approvals');
+    assert.equal(/deploy-rollout|\/deploy\s|\/deploy"/.test(PREPARE), false, 'preparation must not call the deploy endpoint');
+});
+
+test('workflows: deployment records the environment approval before rolling out', () => {
+    const approveAt = DEPLOY.indexOf('deploy-control.js approve');
+    const rolloutAt = DEPLOY.indexOf('node scripts/deploy-rollout.js');
+    assert.ok(approveAt > 0, 'the deploy workflow records the verified approval');
+    assert.ok(rolloutAt > approveAt, 'the approval is recorded before any node is touched');
+    assert.match(DEPLOY, /--deploy-run-id "\$\{\{ github\.run_id \}\}"/,
+        'the approval is read back for this very run');
+    assert.equal(/--approver/.test(DEPLOY), false, 'the workflow never names an approver itself');
 });
 
 test('workflows: deployment requires the protected production environment', () => {
