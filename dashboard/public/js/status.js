@@ -447,6 +447,85 @@
         }
     }
 
+    // ── 30-day node chart (SN1 · SN2 · SN3) ────────────────────────────────────
+    //
+    // One bulk request for all three nodes, cached for a minute: the board
+    // repaints every 45s, and re-querying daily buckets on each repaint would
+    // add nothing (the underlying data changes once a day).
+    const NODE_HISTORY_TTL_MS = 60000;
+    let nodeHistory = null; // { at, data }
+    let nodeChartTimer = null;
+
+    async function loadNodeHistory() {
+        if (nodeHistory && Date.now() - nodeHistory.at < NODE_HISTORY_TTL_MS) return nodeHistory.data;
+        const data = await fetchStatus('/api/status/history/nodes?days=30');
+        nodeHistory = { at: Date.now(), data };
+        return data;
+    }
+
+    /** Node label + tier come from the board summary the page already has. */
+    function nodeChartInput(data, components) {
+        const nodes = [];
+        for (const meta of (window.PrimeBotNodeChart ? window.PrimeBotNodeChart.NODES : [])) {
+            const fromApi = data.nodes && data.nodes[meta.key];
+            if (!fromApi) continue;
+            const comp = components[meta.key];
+            nodes.push({
+                key: meta.key,
+                label: (comp && comp.label) || fromApi.label || meta.label,
+                tier: (comp && comp.node && comp.node.tier) || meta.tier,
+                series: fromApi.series || [],
+            });
+        }
+        return nodes;
+    }
+
+    function paintNodeChart(host, nodes, incidentsByDay) {
+        const chart = window.PrimeBotNodeChart;
+        if (!chart) return;
+        const width = host.clientWidth || (window.innerWidth || 0);
+        const model = chart.buildModel({
+            nodes,
+            width,
+            stateOf: barState,
+            tooltipFor: (day, label) => barTitle(day, label, (incidentsByDay[day.day] || []).length),
+        });
+        host.innerHTML = chart.renderHTML(model);
+    }
+
+    // Last painted input, so a resize can re-lay-out without refetching.
+    let lastNodeChart = null;
+    let resizeBound = false;
+
+    function repaintNodeChart() {
+        const host = $('#node-chart');
+        if (!host || !lastNodeChart) return;
+        paintNodeChart(host, lastNodeChart.nodes, lastNodeChart.incidentsByDay);
+    }
+
+    function bindNodeChartResize() {
+        if (resizeBound) return;
+        resizeBound = true;
+        window.addEventListener('resize', () => {
+            if (nodeChartTimer) clearTimeout(nodeChartTimer);
+            nodeChartTimer = setTimeout(repaintNodeChart, 150);
+        });
+    }
+
+    async function renderNodeChart(components, incidentsByDay) {
+        const host = $('#node-chart');
+        if (!host || !window.PrimeBotNodeChart) return;
+        try {
+            const data = await loadNodeHistory();
+            const nodes = nodeChartInput(data, components || {});
+            lastNodeChart = { nodes, incidentsByDay: incidentsByDay || {} };
+            repaintNodeChart();
+            bindNodeChartResize();
+        } catch (_) {
+            host.innerHTML = '<div class="status-error">Could not load the 30-day history.</div>';
+        }
+    }
+
     function closeDetail() {
         const modal = $('#status-detail-modal');
         if (modal) modal.classList.add('hidden');
@@ -455,8 +534,23 @@
     function bindMouseStrips() {
         const tooltip = $('#status-tooltip');
         if (!tooltip) return;
+        const TIP_SELECTOR = '.uptime-bar[data-tip], .nc-bar[data-tip]';
+        // Touch clients have no hover: a tap pins the tooltip, and a tap outside
+        // the chart dismisses it.
+        document.addEventListener('click', (e) => {
+            const bar = e.target.closest ? e.target.closest(TIP_SELECTOR) : null;
+            if (!bar) {
+                if (!e.target.closest || !e.target.closest('.nc-chart')) tooltip.classList.add('hidden');
+                return;
+            }
+            const rect = bar.getBoundingClientRect();
+            tooltip.innerHTML = (bar.dataset.tip || '').replace(/\n/g, '<br>');
+            tooltip.classList.remove('hidden');
+            tooltip.style.left = `${Math.min(rect.left, window.innerWidth - 300)}px`;
+            tooltip.style.top = `${Math.max(8, rect.top - 8)}px`;
+        });
         document.addEventListener('mousemove', (e) => {
-            const bar = e.target.closest ? e.target.closest('.uptime-bar[data-tip]') : null;
+            const bar = e.target.closest ? e.target.closest(TIP_SELECTOR) : null;
             if (bar) {
                 tooltip.innerHTML = bar.dataset.tip.replace(/\n/g, '<br>');
                 tooltip.classList.remove('hidden');
@@ -613,11 +707,18 @@
         ${incidentsHTML(summary.activeIncidents, summary.resolvedIncidents)}
         `;
 
+        // 30-day node chart (own request, cached for a minute).
+        renderNodeChart(comps, byComponentDay);
+
         // Detail links.
         $$('.status-card', $('#status-result')).forEach(card => {
             card.addEventListener('click', () => openDetail(card.dataset.component, card.querySelector('.status-card-name').textContent));
         });
     }
+
+    // The chart reuses this board's day classifier and tooltip builder rather
+    // than defining its own; exposing them keeps that single definition testable.
+    window.__primebotStatus = { barState, barTitle };
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);

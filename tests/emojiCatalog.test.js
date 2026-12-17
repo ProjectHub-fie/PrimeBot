@@ -367,11 +367,15 @@ test('help menu renders category emojis in headings, fields and select options',
     assert.ok(menu.data.description.includes(`<:home:${LINIX_EMOJI_CATALOG.home.id}> –> General`));
 
     const select = categorySelectRow().toJSON().components[0].options;
-    assert.equal(select.length, ALL_CATEGORY_KEYS.length);
+    // The search entry shares this select and comes first; the categories follow
+    // it in their usual order.
+    const categories = select.filter(o => o.value !== 'search');
+    assert.equal(categories.length, ALL_CATEGORY_KEYS.length);
+    assert.equal(select.length, ALL_CATEGORY_KEYS.length + 1);
     // Categories without a validated custom emoji fall back to Unicode (Shop).
     assert.ok(select.every(o => o.emoji && (o.emoji.id || o.emoji.name)));
-    assert.equal(select[0].label, '–> General');
-    const shopOption = select.find(o => o.label.endsWith('Shop'));
+    assert.equal(categories[0].label, '–> General');
+    const shopOption = categories.find(o => o.label.endsWith('Shop'));
     assert.equal(shopOption.emoji.name, '🛒');
 
     const general = categoryEmbed('general', '$');

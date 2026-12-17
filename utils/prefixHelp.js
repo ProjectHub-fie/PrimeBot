@@ -6,8 +6,12 @@ const {
     ContainerBuilder,
     SeparatorBuilder,
     TextDisplayBuilder,
+    ModalBuilder,
+    TextInputBuilder,
+    TextInputStyle,
     MessageFlags,
 } = require('discord.js');
+const helpSearch = require('./helpSearch');
 const config = require('../config');
 const { ALL: GAME_ALL, GROUPS_BY_KEY: GAME_GROUPS_BY_KEY, GROUPS: GAME_GROUP_ORDER, GIVEAWAY } = require('./games/constants');
 const economyCatalog = require('../shared/economyCatalog');
@@ -802,23 +806,344 @@ function mainMenuEmbed(prefix, client, options = {}) {
     return linixEmbed().d(mainMenuText({ prefix, client, ...options }));
 }
 
+// ── Command search ──────────────────────────────────────────────────────────
+//
+// Search reads the same CATALOG the menu renders, so there is exactly one
+// command list in the codebase. Everything that decides whether a command may
+// be *shown* (permission, beta program, hidden) is evaluated per interaction —
+// no state is shared between users, so two people searching at once cannot
+// affect each other's menu.
+
+const SEARCH_OPTION_VALUE = 'search';
+const HELP_SEARCH_BUTTON_ID = 'help_search';
+const HELP_SEARCH_MODAL_PREFIX = 'help_search';
+const HELP_SEARCH_INPUT_ID = 'help_search_query';
+const HELP_RESULT_SELECT_ID = 'help_result';
+const HELP_SCOPE_PREFIX = 'help_scope';
+const SEARCH_QUERY_MAX = 40;
+const SEARCH_SCOPE_ALL = 'all';
+
+/** Permission wording from the docs catalog → the Discord flag that gates it. */
+const PERMISSION_FLAGS = {
+    administrator: 'Administrator',
+    'manage server': 'ManageGuild',
+    'manage guild': 'ManageGuild',
+    'manage roles': 'ManageRoles',
+    'manage channels': 'ManageChannels',
+    'manage messages': 'ManageMessages',
+    'manage expressions': 'ManageGuildExpressions',
+    'manage nicknames': 'ManageNicknames',
+    'manage webhooks': 'ManageWebhooks',
+    'moderate members': 'ModerateMembers',
+    'ban members': 'BanMembers',
+    'kick members': 'KickMembers',
+};
+
+const OWNER_ONLY_PERMISSIONS = new Set(['bot developer', 'server owner']);
+
+let _searchIndex = null;
+let _docsMeta = null;
+
+/** The catalog, indexed once per process. */
+function helpSearchIndex() {
+    if (!_searchIndex) {
+        _searchIndex = helpSearch.buildIndex(CATALOG, CATEGORY_ORDER, { isBeta: entryIsBeta });
+    }
+    return _searchIndex;
+}
+
+/**
+ * Curated per-command metadata that already exists for the dashboard /docs page
+ * (permission, note) plus the list of commands that page deliberately hides.
+ * Loading it is best-effort: a failure only costs the permission filter, never
+ * the search itself.
+ */
+function docsMetadata() {
+    if (_docsMeta) return _docsMeta;
+    const map = new Map();
+    let hidden = new Set();
+    try {
+        const docs = require('../dashboard/commandDocs');
+        hidden = docs.EXCLUDE instanceof Set ? docs.EXCLUDE : new Set();
+        for (const cmd of docs.buildCommandDocs().commands) map.set(cmd.name, cmd);
+    } catch (_) { /* docs unavailable — search still works, unfiltered */ }
+    _docsMeta = { map, hidden };
+    return _docsMeta;
+}
+
+function commandMetadata(primary) {
+    return docsMetadata().map.get(primary) || null;
+}
+
+function isOwnerOnly(meta) {
+    if (!meta) return false;
+    const permission = String(meta.permission || '').toLowerCase();
+    if (OWNER_ONLY_PERMISSIONS.has(permission)) return true;
+    return /owner-only/.test(String(meta.note || '').toLowerCase());
+}
+
+function permissionFlag(permission) {
+    return PERMISSION_FLAGS[String(permission || '').toLowerCase()] || null;
+}
+
+/**
+ * Does this member hold the permission a command needs?
+ * Unknown permissions are treated as "allowed" — hiding a command on a guess is
+ * worse than showing it with its requirement spelled out on the detail page.
+ */
+function hasPermission(memberPermissions, flag) {
+    if (!flag) return true;
+    if (!memberPermissions || typeof memberPermissions.has !== 'function') return true;
+    if (memberPermissions.has('Administrator')) return true;
+    return memberPermissions.has(flag);
+}
+
+/**
+ * Availability context for one user in one guild.
+ * `betaManager.canAccess` is cached per guild with a short TTL, so this costs no
+ * query on the common path.
+ */
+async function searchContext({ guildId = null, memberPermissions = null, userId = null } = {}) {
+    const ownerIds = Array.isArray(config.developerIds) ? config.developerIds : [];
+    let betaAccess = false;
+    if (guildId) {
+        try { betaAccess = await require('./betaManager').canAccess(guildId); } catch (_) { betaAccess = false; }
+    }
+    return {
+        isOwner: Boolean(userId) && ownerIds.includes(String(userId)),
+        betaAccess,
+        memberPermissions,
+    };
+}
+
+/** Hidden commands, owner-only commands, beta commands and permissions. */
+function canSeeCommand(entry, ctx = {}) {
+    if (!entry || entry.hidden) return false;
+    if (docsMetadata().hidden.has(entry.primary)) return false;
+    const meta = commandMetadata(entry.primary);
+    if (isOwnerOnly(meta) && !ctx.isOwner) return false;
+    if (entry.beta && !ctx.betaAccess) return false;
+    return hasPermission(ctx.memberPermissions, permissionFlag(meta && meta.permission));
+}
+
+/**
+ * Run a search. `category` scopes it to one category; omit it to search the
+ * whole catalog.
+ */
+async function searchHelp(query, { category = null, prefix = '/', ...context } = {}) {
+    const ctx = await searchContext(context);
+    const result = helpSearch.searchCommands(helpSearchIndex(), query, {
+        category,
+        limit: 25,
+        canSee: entry => canSeeCommand(entry, ctx),
+    });
+    return { ...result, scope: category || SEARCH_SCOPE_ALL, prefix };
+}
+
+function findSearchEntry(id) {
+    return helpSearchIndex().find(entry => entry.id === id) || null;
+}
+
+function searchScopeLabel(scope) {
+    if (!scope || scope === SEARCH_SCOPE_ALL) return 'all categories';
+    return CATALOG[scope] ? `${CATALOG[scope].label} only` : 'all categories';
+}
+
+/**
+ * Modal that collects the query. Scope and the prefix the menu was opened with
+ * both travel in the customId, so a submission needs no server-side state and
+ * two users searching at once cannot see each other's scope.
+ */
+function searchModal({ category = null, prefix = '/' } = {}) {
+    const scope = category && CATALOG[category] ? category : SEARCH_SCOPE_ALL;
+    const encodedPrefix = encodeQuery(prefix || '/');
+    return new ModalBuilder()
+        .setCustomId(`${HELP_SEARCH_MODAL_PREFIX}:${scope}:${encodedPrefix}`)
+        .setTitle('Search commands')
+        .addComponents(new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+                .setCustomId(HELP_SEARCH_INPUT_ID)
+                .setLabel(`Name or alias — ${searchScopeLabel(scope)}`.slice(0, 45))
+                .setPlaceholder('e.g. ban, rank, ai memory')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true)
+                .setMaxLength(SEARCH_QUERY_MAX)
+        ));
+}
+
+/** The scope a modal customId carries, falling back to a whole-catalog search. */
+function searchScopeFromId(customId) {
+    const scope = String(customId || '').split(':')[1] || SEARCH_SCOPE_ALL;
+    return scope !== SEARCH_SCOPE_ALL && !CATALOG[scope] ? SEARCH_SCOPE_ALL : scope;
+}
+
+/** { scope, prefix } from a `help_search:<scope>:<encodedPrefix>` customId. */
+function parseSearchModalId(customId) {
+    const parts = String(customId || '').split(':');
+    const scope = parts[1] && parts[1] !== SEARCH_SCOPE_ALL && CATALOG[parts[1]] ? parts[1] : SEARCH_SCOPE_ALL;
+    const prefix = parts[2] ? decodeQuery(parts[2]) : '/';
+    return { scope, prefix: prefix || '/' };
+}
+
+/** Base64url so a query can round-trip through a button customId. */
+function encodeQuery(query) {
+    return Buffer.from(String(query || ''), 'utf8').toString('base64url');
+}
+
+function decodeQuery(encoded) {
+    try {
+        return Buffer.from(String(encoded || ''), 'base64url').toString('utf8');
+    } catch (_) {
+        return '';
+    }
+}
+
+/**
+ * Button row under the results: switch scope, run a new search, go back.
+ * The query and prefix ride in the customIds (base64url) so a button press needs
+ * no stored state — one user's search can never leak into another's menu.
+ */
+function searchScopeRow({ query, scope = SEARCH_SCOPE_ALL, category = null, prefix = '/' } = {}) {
+    const encodedQuery = encodeQuery(query);
+    const encodedPrefix = encodeQuery(prefix);
+    const row = new ActionRowBuilder();
+    const target = scope === SEARCH_SCOPE_ALL ? category : null;
+    if (target) {
+        row.addComponents(new ButtonBuilder()
+            .setCustomId(`${HELP_SCOPE_PREFIX}:${target}:${encodedQuery}:${encodedPrefix}`)
+            .setLabel(`Search in ${CATALOG[target] ? CATALOG[target].label : target}`.slice(0, 80))
+            .setStyle(ButtonStyle.Secondary)
+            .setEmoji(categoryIcon(target)));
+    } else if (scope !== SEARCH_SCOPE_ALL) {
+        row.addComponents(new ButtonBuilder()
+            .setCustomId(`${HELP_SCOPE_PREFIX}:${SEARCH_SCOPE_ALL}:${encodedQuery}:${encodedPrefix}`)
+            .setLabel('Search all categories')
+            .setStyle(ButtonStyle.Secondary)
+            .setEmoji(categoryIcon('search', '🔍')));
+    }
+    row.addComponents(
+        new ButtonBuilder()
+            .setCustomId(`${HELP_SEARCH_BUTTON_ID}:${scope}:${encodedPrefix}`)
+            .setLabel('New search')
+            .setStyle(ButtonStyle.Primary)
+            .setEmoji(categoryIcon('search', '🔍')),
+        new ButtonBuilder()
+            .setCustomId('help_back')
+            .setLabel('Categories')
+            .setStyle(ButtonStyle.Secondary)
+            .setEmoji(categoryIcon('home', '🏠')),
+    );
+    return row;
+}
+
+/** The result list itself (25 options is Discord's select limit). */
+function searchResultSelectRow(result) {
+    const matches = result && Array.isArray(result.matches) ? result.matches : [];
+    if (!matches.length) return null;
+    return new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+            .setCustomId(HELP_RESULT_SELECT_ID)
+            .setPlaceholder('Open a command')
+            .addOptions(matches.slice(0, 25).map(entry => ({
+                label: `${entry.primary}`.slice(0, 100),
+                description: (entry.desc || `${entry.categoryLabel} command`).slice(0, 100),
+                value: entry.id.slice(0, 100),
+                emoji: categoryIcon(entry.category) || undefined,
+            })))
+    );
+}
+
+/** Results page: a readable list, then the select that opens a command. */
+function searchResultsText(result, prefix = '/') {
+    const matches = (result && result.matches) || [];
+    const scope = searchScopeLabel(result && result.scope);
+    if (result && result.emptyQuery) {
+        return `${categoryIcon('search', '🔍')} Type a command name or alias to search ${scope}.`;
+    }
+    if (!matches.length) {
+        return `${categoryIcon('cross', '❌')} No commands match \`${result.query}\` in ${scope}.\n`
+            + 'Try a shorter name, a different alias, or search all categories.';
+    }
+    const shown = matches.slice(0, 10);
+    const lines = shown.map(entry => {
+        const usage = helpSearch.usageFor(entry, prefix);
+        const beta = entry.beta ? ` ${BETA_TAG}` : '';
+        return `• \`${usage}\`${beta} — ${entry.desc || entry.categoryLabel}`;
+    });
+    const header = `**${result.total}** ${result.total === 1 ? 'match' : 'matches'} for \`${result.query}\` in ${scope}`;
+    const more = result.total > shown.length
+        ? `\n…and ${result.total - shown.length} more — use the menu below.`
+        : '';
+    return `${header}\n\n${lines.join('\n')}${more}`;
+}
+
+function buildSearchResultsPayload(result, { prefix = '/', category = null } = {}) {
+    const scope = result && result.scope ? result.scope : SEARCH_SCOPE_ALL;
+    return buildHelpPayload({
+        title: `${categoryIcon('search', '🔍')} ${CATEGORY_SEPARATOR} Search`,
+        text: searchResultsText(result, prefix),
+        rows: [
+            searchResultSelectRow(result),
+            searchScopeRow({ query: result && result.query, scope, category, prefix }),
+        ],
+    });
+}
+
+/** Detailed help for one command — everything the catalog and docs know. */
+function commandDetailText(entry, prefix = '/') {
+    if (!entry) return 'That command is no longer in the catalog.';
+    const meta = commandMetadata(entry.primary);
+    const lines = [entry.desc || `${entry.categoryLabel} command`, ''];
+    lines.push(`**Usage**: \`${helpSearch.usageFor(entry, prefix)}\``);
+    const aliases = helpSearch.aliasesFor(entry, prefix);
+    if (aliases) lines.push(`**Aliases**: ${aliases}`);
+    lines.push(`**Category**: ${entry.categoryLabel}`);
+    if (meta && meta.permission) lines.push(`**Permission**: ${meta.permission}`);
+    if (entry.beta) lines.push(`${BETA_TAG} Beta feature — the server must be in the beta program.`);
+    if (meta && meta.note) lines.push('', `*${meta.note}*`);
+    return lines.join('\n');
+}
+
+function commandDetailTitle(entry) {
+    if (!entry) return `${categoryIcon('cross', '❌')} ${CATEGORY_SEPARATOR} Unknown command`;
+    return `${categoryIcon(entry.category)} ${CATEGORY_SEPARATOR} ${entry.primary}`;
+}
+
+function buildCommandDetailPayload(entry, { prefix = '/', scope = SEARCH_SCOPE_ALL } = {}) {
+    return buildHelpPayload({
+        title: commandDetailTitle(entry),
+        text: commandDetailText(entry, prefix),
+        rows: [searchScopeRow({ query: '', scope, category: null, prefix })],
+    });
+}
+
 function categorySelectRow(currentCategory = null, customId = 'help_select') {
     return new ActionRowBuilder()
         .addComponents(
             new StringSelectMenuBuilder()
                 .setCustomId(customId)
                 .setPlaceholder('Select a command category')
-                .addOptions(ALL_CATEGORY_KEYS.map(k => {
-                    const cat = CATALOG[k];
-                    return {
-                        // The select renders its emoji before the label, so the
-                        // visible text is "<emoji> –> Category".
-                        label: `${CATEGORY_SEPARATOR} ${cat.label}`,
-                        value: k,
-                        emoji: categoryIcon(k) || undefined,
-                        default: k === currentCategory,
-                    };
-                }))
+                .addOptions([
+                    // Search lives in the same select as the categories so it is
+                    // always one click away, with no extra navigation. It is an
+                    // option (not a category) and never renders as selected.
+                    {
+                        label: 'Search commands',
+                        value: SEARCH_OPTION_VALUE,
+                        emoji: categoryIcon('search', '🔍') || undefined,
+                    },
+                    ...ALL_CATEGORY_KEYS.map(k => {
+                        const cat = CATALOG[k];
+                        return {
+                            // The select renders its emoji before the label, so the
+                            // visible text is "<emoji> –> Category".
+                            label: `${CATEGORY_SEPARATOR} ${cat.label}`,
+                            value: k,
+                            emoji: categoryIcon(k) || undefined,
+                            default: k === currentCategory,
+                        };
+                    }),
+                ])
         );
 }
 
@@ -995,6 +1320,31 @@ module.exports = {
     homeButtonRow,
     helpActionRow,
     navigationButtonsRow,
+    // Command search (see the "Command search" section above).
+    SEARCH_OPTION_VALUE,
+    SEARCH_SCOPE_ALL,
+    HELP_SEARCH_BUTTON_ID,
+    HELP_SEARCH_MODAL_PREFIX,
+    HELP_SEARCH_INPUT_ID,
+    HELP_RESULT_SELECT_ID,
+    HELP_SCOPE_PREFIX,
+    helpSearchIndex,
+    searchHelp,
+    searchContext,
+    canSeeCommand,
+    searchModal,
+    searchScopeFromId,
+    parseSearchModalId,
+    searchScopeRow,
+    searchResultSelectRow,
+    searchResultsText,
+    buildSearchResultsPayload,
+    findSearchEntry,
+    commandDetailText,
+    commandDetailTitle,
+    buildCommandDetailPayload,
+    encodeQuery,
+    decodeQuery,
     showPrefixCategoryHelp,
     showPrefixCategoryMenuHelp,
     getCategoryUsageLevel,

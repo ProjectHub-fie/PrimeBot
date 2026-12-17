@@ -152,6 +152,85 @@ async function showSashHelp(interaction, page) {
     scheduleComponentExpiry(interaction.message);
 }
 
+// ── Help command search ─────────────────────────────────────────────────────
+//
+// The search UI keeps no state of its own: the query, the scope and the prefix
+// travel in the component customIds (base64url). Two users searching at the same
+// time therefore cannot see each other's query or results, and an interaction
+// that expires never leaves a half-updated shared menu behind.
+
+/** Availability inputs taken from the interaction that triggered the search. */
+function helpSearchContext(interaction) {
+    return {
+        guildId: interaction.guildId || null,
+        userId: interaction.user && interaction.user.id ? interaction.user.id : null,
+        memberPermissions: interaction.memberPermissions || null,
+    };
+}
+
+/** The category the message is currently showing, if any. */
+function currentHelpCategory(interaction) {
+    const options = interaction.component && Array.isArray(interaction.component.options)
+        ? interaction.component.options
+        : [];
+    const selected = options.find(option => option.default === true);
+    return selected && selected.value ? selected.value : null;
+}
+
+/** Open the query modal. Must be the first response to the interaction. */
+async function openHelpSearch(interaction, { category = null, prefix = '/' } = {}) {
+    const { searchModal } = require('../utils/prefixHelp');
+    await interaction.showModal(searchModal({ category, prefix }));
+}
+
+async function buildHelpSearchResults(interaction, { query, scope, prefix }) {
+    const { searchHelp, buildSearchResultsPayload } = require('../utils/prefixHelp');
+    const category = scope && scope !== 'all' ? scope : null;
+    const result = await searchHelp(query, {
+        category,
+        prefix,
+        ...helpSearchContext(interaction),
+    });
+    return buildSearchResultsPayload(result, { prefix, category });
+}
+
+/** Modal submit: render the matches into the message the modal was opened from. */
+async function submitHelpSearch(interaction) {
+    const { HELP_SEARCH_INPUT_ID, parseSearchModalId } = require('../utils/prefixHelp');
+    const { scope, prefix } = parseSearchModalId(interaction.customId);
+    const query = interaction.fields.getTextInputValue(HELP_SEARCH_INPUT_ID);
+    await interaction.deferUpdate();
+    const payload = await buildHelpSearchResults(interaction, { query, scope, prefix });
+    const target = interaction.message;
+    if (target) {
+        await target.edit(payload);
+        scheduleComponentExpiry(target);
+    } else {
+        await interaction.editReply(payload);
+    }
+}
+
+/** `help_scope:<scope>:<encodedQuery>:<encodedPrefix>` — re-run in the other scope. */
+async function switchHelpSearchScope(interaction) {
+    const { decodeQuery } = require('../utils/prefixHelp');
+    const [, scope, encodedQuery, encodedPrefix] = String(interaction.customId).split(':');
+    const payload = await buildHelpSearchResults(interaction, {
+        query: decodeQuery(encodedQuery),
+        scope: scope || 'all',
+        prefix: decodeQuery(encodedPrefix) || '/',
+    });
+    await interaction.update(payload);
+    scheduleComponentExpiry(interaction.message);
+}
+
+/** `help_result` select: open the detailed help for the chosen command. */
+async function showHelpCommandDetail(interaction) {
+    const { buildCommandDetailPayload, findSearchEntry } = require('../utils/prefixHelp');
+    const entry = findSearchEntry(interaction.values && interaction.values[0]);
+    await interaction.update(buildCommandDetailPayload(entry, { prefix: '/' }));
+    scheduleComponentExpiry(interaction.message);
+}
+
 async function showCategoryHelpUpdate(interaction, category) {
     const {
         buildHelpPayload,
@@ -705,6 +784,16 @@ module.exports = {
                             content: 'This giveaway has already ended.',
                             ephemeral: true
                         });
+                    } else if (interaction.customId.startsWith('help_scope:')) {
+                        await safeExecute(switchHelpSearchScope, [interaction], null, 'Help search scope switch');
+                    } else if (interaction.customId.startsWith('help_search')) {
+                        // "New search" — reopen the modal in the scope the button carries.
+                        const { parseSearchModalId } = require('../utils/prefixHelp');
+                        const { scope, prefix } = parseSearchModalId(interaction.customId);
+                        await openHelpSearch(interaction, {
+                            category: scope === 'all' ? null : scope,
+                            prefix,
+                        });
                     } else if (interaction.customId.startsWith('help_')) {
                         // Handle help category buttons
                         const category = interaction.customId.replace('help_', '');
@@ -954,7 +1043,9 @@ module.exports = {
             // Handle modal submissions
             if (interaction.isModalSubmit()) {
                 // Route to appropriate handler based on customId
-                if (interaction.customId === 'add_question_modal') {
+                if (interaction.customId.startsWith('help_search')) {
+                    await safeExecute(submitHelpSearch, [interaction], null, 'Help command search');
+                } else if (interaction.customId === 'add_question_modal') {
                     await safeExecute(
                         client.truthDareManager.handleModalSubmission.bind(client.truthDareManager),
                         [interaction],
@@ -1039,6 +1130,14 @@ module.exports = {
                     }
                     if (interaction.customId === 'category_select_prefix') {
                         const selectedCategory = interaction.values[0];
+                        if (selectedCategory === require('../utils/prefixHelp').SEARCH_OPTION_VALUE) {
+                            const prefix = (interaction.client.serverSettingsManager?.getGuildPrefix?.(interaction.guild?.id)) || '$';
+                            await openHelpSearch(interaction, {
+                                category: currentHelpCategory(interaction),
+                                prefix,
+                            });
+                            return;
+                        }
                         console.log(`[CATEGORIES] User selected category: ${selectedCategory}`);
 
                         // Prefix-command dropdown → render the prefix category help
@@ -1049,8 +1148,22 @@ module.exports = {
                         await showPrefixCategoryMenuHelp(interaction, selectedCategory, prefix);
                         return;
                     }
+                    if (interaction.customId === 'help_result') {
+                        await safeExecute(showHelpCommandDetail, [interaction], null, 'Help command detail');
+                        return;
+                    }
                     if (interaction.customId === 'help_select') {
                         const selectedCategory = interaction.values[0];
+                        if (selectedCategory === require('../utils/prefixHelp').SEARCH_OPTION_VALUE) {
+                            // Search started from the menu keeps the page the user
+                            // is on as its scope, so "search here" needs no extra
+                            // navigation.
+                            await openHelpSearch(interaction, {
+                                category: currentHelpCategory(interaction),
+                                prefix: '/',
+                            });
+                            return;
+                        }
                         const {
                             buildHelpPayload,
                             categoryTitle,

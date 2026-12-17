@@ -275,13 +275,23 @@ function statsPage({ user } = {}) {
       <p class="deploy-note">Read-only. Deployments start from GitHub Actions → <strong>Deploy Production</strong>, after the <code>production</code> environment is approved.</p>
     </div>
 
+    <div class="stats-band node-chart-band" id="node-chart-band" aria-live="polite">
+      <div class="stats-band-head">
+        <span class="stats-band-title">30-day uptime</span>
+        <span class="stats-band-sub" id="node-chart-sub">SN1 · SN2 · SN3 — one row per node</span>
+      </div>
+      <div class="node-chart" id="node-chart">
+        <div class="nc-empty">Loading 30-day history…</div>
+      </div>
+    </div>
+
     <div id="stats-status" class="status-board" aria-busy="true">
       ${statsSkeletonHTML()}
     </div>`;
     // login: !user renders the no-nav shell for logged-out visitors (Stats is a
     // public status page, linked from the login screen). tab-status.js must load
     // BEFORE status.js — the board boots the tab indicator with its summary.
-    return render({ title: 'PrimeBot · Stats', body, active: 'stats', scripts: ['/js/tab-status.js', '/js/status.js', '/js/fleet.js', '/js/deployment.js'], user, login: !user });
+    return render({ title: 'PrimeBot · Stats', body, active: 'stats', scripts: ['/js/tab-status.js', '/js/nodeChart.js', '/js/status.js', '/js/fleet.js', '/js/deployment.js'], user, login: !user });
 }
 
 // ── Live (split into Polls and Giveaways) ────────────────────────────────────

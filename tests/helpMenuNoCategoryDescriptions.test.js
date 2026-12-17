@@ -93,12 +93,17 @@ test('the Anti-Nuke category lists antinuke for the slash help surface', () => {
 
 test('the category select has labels and emoji but no descriptions', () => {
     const options = categorySelectRow().toJSON().components[0].options;
-    assert.equal(options.length, ALL_CATEGORY_KEYS.length);
-    for (const option of options) {
+    // Every category, plus the search entry that shares the same select.
+    assert.equal(options.length, ALL_CATEGORY_KEYS.length + 1);
+    const search = options.filter(option => option.value === 'search');
+    assert.equal(search.length, 1, 'exactly one search entry');
+    assert.equal(search[0].label, 'Search commands');
+    for (const option of options.filter(o => o.value !== 'search')) {
         assert.match(option.label, /^–> /);
         assert.ok(option.emoji);
         assert.equal(option.description, undefined);
     }
+    for (const option of options) assert.equal(option.description, undefined);
 });
 
 test('the home button is emoji-only and lives in the same component row set', () => {

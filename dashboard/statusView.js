@@ -294,4 +294,39 @@ async function getComponentDetail(component, { days = 30, heartbeatLimit = 200 }
     };
 }
 
-module.exports = { getStatusSummary, getComponentDetail, computeUptime30, latestObservation, computeFleetState, summarize };
+const SHARD_NODE_KEYS = ['sn1', 'sn2', 'sn3'];
+
+/**
+ * Daily series for the three shard nodes in one pass.
+ *
+ * The 30-day chart needs all three nodes at once; reusing getComponentDetail
+ * would also fetch pulse timelines, restarts and incidents for each node, which
+ * the chart never reads. This runs one component lookup plus one daily-series
+ * query per node and reuses the same aggregation and uptime maths.
+ */
+async function getNodeSeries({ days = 30 } = {}) {
+    const comps = await monitorDb.listComponents();
+    const nodes = {};
+    for (const key of SHARD_NODE_KEYS) {
+        const comp = comps.find(c => c.key === key);
+        if (!comp) continue;
+        const series = await monitorDb.getDailySeries(key, days);
+        nodes[key] = {
+            key,
+            label: comp.label,
+            series,
+            uptime30: computeUptime30(series),
+        };
+    }
+    return { days, nodes };
+}
+
+module.exports = {
+    getStatusSummary,
+    getComponentDetail,
+    getNodeSeries,
+    computeUptime30,
+    latestObservation,
+    computeFleetState,
+    summarize,
+};

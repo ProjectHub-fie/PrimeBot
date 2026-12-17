@@ -624,6 +624,29 @@ test('public /api/status/detailed + /api/status/history return sanitized data (n
     assert.ok(!('restarts' in hb), 'restart history omitted for anon');
 });
 
+test('public /api/status/history/nodes feeds the 30-day chart in one request', async () => {
+    const r = await httpReq('/api/status/history/nodes?days=30');
+    assert.equal(r.status, 200, 'the node chart history must be public');
+    const body = JSON.parse(r.body);
+    assert.equal(body.days, 30);
+    assert.equal(typeof body.nodes, 'object');
+    // Only chart data — no heartbeat timeline, restarts or node identifiers.
+    for (const secret of ['token', 'secret', 'password', 'DATABASE_URL', 'postgres://', 'pulseTimeline', 'restarts']) {
+        assert.ok(!r.body.toLowerCase().includes(secret.toLowerCase()), `should not leak: ${secret}`);
+    }
+    for (const node of Object.values(body.nodes)) {
+        assert.ok(Array.isArray(node.series), 'each node ships its daily series');
+        assert.ok('label' in node && 'uptime30' in node);
+        assert.deepEqual(Object.keys(node).sort(), ['key', 'label', 'series', 'uptime30']);
+    }
+
+    // Only the documented windows are accepted; anything else falls back to 30.
+    const wide = await httpReq('/api/status/history/nodes?days=365');
+    assert.equal(JSON.parse(wide.body).days, 30);
+    const week = await httpReq('/api/status/history/nodes?days=7');
+    assert.equal(JSON.parse(week.body).days, 7);
+});
+
 test('input validation on admin endpoints', async () => {
     const r = await httpReq('/api/status/incidents', { method: 'POST' });
     assert.equal(r.status, 401, 'unauthenticated attempt is rejected before validation');
