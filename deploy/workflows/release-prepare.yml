@@ -90,19 +90,24 @@ jobs:
           git push origin "refs/tags/${{ steps.manifest.outputs.tag }}" --force
 
       - name: Register the release with the fleet
-        # Registration is what makes a release deployable: the receiver looks it
-        # up before a node is touched. The receiver verifies this tag and this
-        # run against GitHub first, so this step cannot bless untested code, and
-        # re-running it is idempotent.
+        # Registration makes a release deployable: the receiver looks it up
+        # before a node is touched, and re-verifies this tag and this run
+        # against GitHub, so this step cannot bless untested code.
+        #
+        # It is not a precondition for preparing. `DEPLOY_CONTROL_URL` is a
+        # repository variable holding the receiver's address; the node URLs are
+        # `production` environment secrets and are NOT visible here, so this
+        # workflow never references them. With the variable unset the release
+        # still finishes, and Deploy Production — which does see the production
+        # secrets — registers the release before asking for approval.
         env:
           DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
-          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL || secrets.NODE_SN1_DEPLOY_URL }}
+          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL }}
           RELEASE_ID: ${{ steps.manifest.outputs.release_id }}
           COMMIT_SHA: ${{ steps.manifest.outputs.commit_sha }}
         run: |
           set -euo pipefail
-          [ -n "$DEPLOY_CONTROL_URL" ] || { echo "::error::set DEPLOY_CONTROL_URL (repo variable) or NODE_SN1_DEPLOY_URL (secret)"; exit 1; }
-          node scripts/deploy-control.js prepare \
+          node scripts/deploy-control.js prepare --optional \
             --url "$DEPLOY_CONTROL_URL" \
             --release-id "$RELEASE_ID" \
             --sha "$COMMIT_SHA" \
@@ -152,7 +157,7 @@ jobs:
         if: failure()
         env:
           DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
-          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL || secrets.NODE_SN1_DEPLOY_URL }}
+          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL }}
           RELEASE_ID: ${{ steps.manifest.outputs.release_id }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
@@ -167,7 +172,7 @@ jobs:
             exit 0
           fi
           FAILED_ID="${RELEASE_ID:-$(printf '%s' "$COMMIT_SHA" | cut -c1-12)-r${{ github.run_number }}}"
-          node scripts/deploy-control.js prepare --status failed \
+          node scripts/deploy-control.js prepare --optional --status failed \
             --url "$DEPLOY_CONTROL_URL" \
             --release-id "$FAILED_ID" \
             --sha "$COMMIT_SHA" \

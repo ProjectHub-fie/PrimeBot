@@ -52,6 +52,15 @@ function controlUrl(raw) {
     return url;
 }
 
+/**
+ * A warning that renders as an Actions annotation on a runner and as plain text
+ * anywhere else. Registration is skippable; approval and deployment are not.
+ */
+function warn(message) {
+    const prefix = process.env.GITHUB_ACTIONS === 'true' ? '::warning::' : 'warning: ';
+    console.error(`${prefix}${message}`);
+}
+
 async function post(path, payload, secret) {
     const body = JSON.stringify(payload);
     const { headers } = signRequest({ secret, body });
@@ -82,13 +91,24 @@ async function main() {
     const controlSecret = String(process.env.DEPLOYMENT_CONTROL_SECRET || '') || deploySecret;
     const secret = command === 'prepare' ? controlSecret : deploySecret;
     const secretName = command === 'prepare' ? 'DEPLOYMENT_CONTROL_SECRET' : 'DEPLOYMENT_WEBHOOK_SECRET';
-    if (secret.length < 16) fail(`${secretName} is missing or shorter than 16 characters`);
+    const secretReady = secret.length >= 16;
 
-    const base = controlUrl(args.url || process.env.DEPLOY_CONTROL_URL);
     const releaseId = requireArg(args, 'release-id');
     const sha = requireArg(args, 'sha').toLowerCase();
 
     if (command === 'prepare') {
+        // `--optional` is for Release Prepare: it must finish even when the
+        // control URL is not configured, because the deployment workflow
+        // registers the release later with the production secrets in scope.
+        const optional = args.optional === true || String(process.env.DEPLOY_CONTROL_OPTIONAL || '') === 'true';
+        const rawUrl = String(args.url || process.env.DEPLOY_CONTROL_URL || '').trim();
+        const missing = !rawUrl ? 'DEPLOY_CONTROL_URL' : (!secretReady ? secretName : null);
+        if (missing) {
+            if (!optional) fail(`${missing} is missing — pass --url and a secret of at least 16 characters`);
+            warn(`${missing} is not set — release not registered here; Deploy Production will register it`);
+            return;
+        }
+        const base = controlUrl(rawUrl);
         const failed = String(args.status || '').toLowerCase() === 'failed';
         let manifest = null;
         if (args.manifest && args.manifest !== true) {
@@ -114,6 +134,8 @@ async function main() {
     }
 
     if (command === 'approve') {
+        if (!secretReady) fail(`${secretName} is missing or shorter than 16 characters`);
+        const base = controlUrl(args.url || process.env.DEPLOY_CONTROL_URL);
         const payload = {
             releaseId,
             commitSha: sha,

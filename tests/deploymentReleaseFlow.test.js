@@ -486,3 +486,53 @@ test('the CLI never prints the secret', async () => {
         assert.equal(out.stderr.includes(SECRET), false, 'the secret must not reach the log');
     } finally { await h.close(); }
 });
+
+test('the CLI skips registration when no control URL is configured', async () => {
+    // Release Prepare has no `production` environment, so the node URL secrets
+    // resolve to ''. Preparation must still finish.
+    const out = await run(process.execPath, [CONTROL, 'prepare', '--optional',
+        '--release-id', RELEASE, '--sha', SHA], {
+        env: { PATH: process.env.PATH },
+    }).then(r => ({ code: 0, ...r }), err => ({ code: err.code, stdout: err.stdout, stderr: err.stderr }));
+
+    assert.equal(out.code, 0, 'a missing control URL must not fail the release');
+    assert.match(out.stderr, /DEPLOY_CONTROL_URL is not set/);
+    assert.match(out.stderr, /Deploy Production will register it/);
+});
+
+test('the CLI still refuses to register without a URL unless asked to be optional', async () => {
+    const out = await run(process.execPath, [CONTROL, 'prepare',
+        '--release-id', RELEASE, '--sha', SHA], {
+        env: { PATH: process.env.PATH, DEPLOYMENT_CONTROL_SECRET: SECRET },
+    }).then(r => ({ code: 0, ...r }), err => ({ code: err.code, stdout: err.stdout, stderr: err.stderr }));
+
+    assert.notEqual(out.code, 0);
+    assert.match(out.stderr, /DEPLOY_CONTROL_URL is missing/);
+});
+
+test('the approval path is never optional', async () => {
+    const out = await run(process.execPath, [CONTROL, 'approve',
+        '--release-id', RELEASE, '--sha', SHA, '--deploy-run-id', '9001'], {
+        env: { PATH: process.env.PATH, DEPLOYMENT_WEBHOOK_SECRET: SECRET },
+    }).then(r => ({ code: 0, ...r }), err => ({ code: err.code, stdout: err.stdout, stderr: err.stderr }));
+
+    assert.notEqual(out.code, 0);
+    assert.match(out.stderr, /DEPLOY_CONTROL_URL\) is required/);
+});
+
+test('a release registered by the deployment workflow becomes deployable', async () => {
+    const h = await harness();
+    try {
+        // Nothing was registered during preparation.
+        assert.equal(await h.store.getRelease(RELEASE), null);
+        await assert.rejects(
+            h.coordinator.beginRollout({ releaseId: RELEASE, commitSha: SHA, owner: 'workflow' }),
+            (err) => err.reason === 'release_not_prepared',
+        );
+
+        // Deploy Production registers (idempotently) before asking for approval.
+        assert.equal((await h.prepare({})).body.status, 'READY');
+        assert.equal((await h.approve({})).status, 200);
+        assert.equal((await h.deploy({})).status, 202);
+    } finally { await h.close(); }
+});

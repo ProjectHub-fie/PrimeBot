@@ -138,6 +138,30 @@ jobs:
           fi
           echo "::notice::release $RELEASE_ID ($COMMIT_SHA) is approved, tested and current"
 
+      - name: Ensure the release is registered
+        # Registration is idempotent and the receiver re-verifies the tag and
+        # the preparation run, so doing it here is safe — and it is the step
+        # that makes a release deployable when Release Prepare had no control
+        # URL configured. It must run before the approval, because an approval
+        # only applies to a registered release.
+        env:
+          DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
+          DEPLOYMENT_WEBHOOK_SECRET: ${{ secrets.DEPLOYMENT_WEBHOOK_SECRET }}
+          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL || secrets.NODE_SN1_DEPLOY_URL }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+          PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
+        run: |
+          set -euo pipefail
+          [ -n "$DEPLOY_CONTROL_URL" ] || { echo "::error::set DEPLOY_CONTROL_URL (repo variable) or NODE_SN1_DEPLOY_URL (production secret)"; exit 1; }
+          node scripts/deploy-control.js prepare \
+            --url "$DEPLOY_CONTROL_URL" \
+            --release-id "$RELEASE_ID" \
+            --sha "$COMMIT_SHA" \
+            --run-id "$PREPARE_RUN_ID" \
+            --prepared-by "${{ github.actor }}" \
+            --manifest "$RUNNER_TEMP/release/release-manifest.json"
+
       - name: Record the environment approval
         # The receiver reads this run's review history from GitHub and records
         # the account GitHub saw approve. Nothing here names an approver.

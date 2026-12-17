@@ -53,8 +53,21 @@ push to main
 | Step | Who writes it | Where |
 | --- | --- | --- |
 | Prepare + register | `release-prepare.yml` → `POST /deploy/prepare` | `bot_deployment_release` (`status=READY`, exact SHA, run id, manifest) |
+| Register (fallback) | `deploy-production.yml` → `POST /deploy/prepare` | same row, idempotent |
 | Approve | `deploy-production.yml` → `POST /deploy/approve` | `bot_deployment_state` (`approved_by`, `approved_at`) |
 | Roll out | `deploy-rollout.js` → `POST /deploy` | per-node rows + lock |
+
+Registration happens twice by design, and both calls are the same verified,
+idempotent operation. `release-prepare.yml` runs **without** a GitHub
+environment, so it can only see repository variables and secrets — the node URLs
+are `production` environment secrets and resolve to an empty string there. It
+therefore reads `vars.DEPLOY_CONTROL_URL` and treats registration as best effort:
+with the variable unset it warns and the release still finishes. `Deploy
+Production` runs inside the `production` environment, sees the URL secrets, and
+registers the release before it asks for approval. A missing variable can
+therefore delay registration but can never fail a release, and can never make an
+untested release deployable — the receiver verifies the tag and the preparation
+run on every registration regardless of which workflow calls it.
 
 Registration is verified, not trusted: before a release is stored as `READY` the
 receiver confirms with GitHub that `release-<id>` points at the requested commit
@@ -170,9 +183,12 @@ workflow that runs on every push to main cannot ask a node to deploy. If
 secret, which keeps a single-secret setup working — at the cost of Release
 Prepare holding the deploy credential.
 
-`DEPLOY_CONTROL_URL` may be left unset: the workflows then fall back to
-`NODE_SN1_DEPLOY_URL`. Setting it explicitly lets you point registration and
-approval at a node other than SN1.
+`DEPLOY_CONTROL_URL` is a repository **variable**, not a secret: it is the
+receiver's public address and it must be visible to Release Prepare, which has no
+environment. Setting it lets Release Prepare register a release immediately and
+point at a node other than SN1. Leaving it unset is supported — Release Prepare
+warns and skips registration, and Deploy Production registers the release from
+the `production` environment before the approval step.
 
 Without `DEPLOYMENT_ENABLED=true` the receiver never starts, no port is opened
 and nothing about the bot changes. `DEPLOYMENT_NODE_ID` defaults to `NODE_ROLE`.
@@ -343,7 +359,8 @@ workflow, and every behaviour on a host without `DEPLOYMENT_ENABLED`.
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `release_tag_unavailable:404` | Preparation did not push the tag | Re-run Release Prepare; check `contents: write`. |
-| `release_not_prepared` | The release was never registered — Release Prepare predates registration, or the registration step failed | Re-run Release Prepare for that commit; check `DEPLOY_CONTROL_URL` and the webhook secret. |
+| `release_not_prepared` | The release was never registered — Release Prepare predates registration, or both registration attempts failed | Re-run Release Prepare for that commit; check `DEPLOY_CONTROL_URL` and the control secret. |
+| `DEPLOY_CONTROL_URL is not set` (warning in Release Prepare) | The repository variable is not configured | Optional: set `vars.DEPLOY_CONTROL_URL`. Deploy Production registers the release anyway. |
 | `approval_required` | No verified approval recorded for this release | Run **Deploy Production** and have the `production` environment approved; the workflow records it. |
 | `approval_not_verified` | GitHub has no approval for that deployment run, or the token lacks `actions: read` | Approve the `production` environment for THIS run; check `DEPLOYMENT_GITHUB_TOKEN`. |
 | `release_not_verified` | Prepare run not successful, or run/SHA mismatch | Deploy the release id from the successful run's summary. |

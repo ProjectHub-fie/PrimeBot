@@ -71,6 +71,39 @@ test('workflows: merging to main prepares but never deploys', () => {
     assert.equal(/deploy-rollout|\/deploy\s|\/deploy"/.test(PREPARE), false, 'preparation must not call the deploy endpoint');
 });
 
+test('workflows: preparation needs no production deployment URL', () => {
+    // Regression: release-prepare.yml read `vars.DEPLOY_CONTROL_URL ||
+    // secrets.NODE_SN1_DEPLOY_URL`. The node URLs are `production` environment
+    // secrets, invisible in a workflow without that environment, so the release
+    // failed with "set DEPLOY_CONTROL_URL (repo variable) or
+    // NODE_SN1_DEPLOY_URL (secret)" on a step that only registers metadata.
+    assert.equal(/NODE_SN\d_DEPLOY_URL/.test(PREPARE), false,
+        'preparation must not reference the production environment node URLs');
+    assert.equal(/secrets\.NODE_SN/.test(PREPARE), false,
+        'preparation must not reference node secrets at all');
+    assert.match(PREPARE, /DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\}\}/,
+        'the control URL comes from an explicit repository variable');
+    assert.match(PREPARE, /deploy-control\.js prepare --optional/,
+        'a missing control URL must not fail the release');
+    assert.equal(/set DEPLOY_CONTROL_URL \(repo variable\) or/.test(PREPARE), false,
+        'the hard requirement is gone');
+});
+
+test('workflows: deployment keeps the URL requirement and registers before approving', () => {
+    assert.match(DEPLOY, /DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\|\|\s*secrets\.NODE_SN1_DEPLOY_URL\s*\}\}/,
+        'the deployment workflow may fall back to the production-scoped secret');
+    assert.match(DEPLOY, /\[ -n "\$DEPLOY_CONTROL_URL" \] \|\|/, 'deployment still fails loudly without a URL');
+    assert.equal(/deploy-control\.js prepare --optional/.test(DEPLOY), false,
+        'deployment registers strictly, never optionally');
+
+    const registerAt = DEPLOY.indexOf('deploy-control.js prepare');
+    const approveAt = DEPLOY.indexOf('deploy-control.js approve');
+    const rolloutAt = DEPLOY.indexOf('deploy-rollout.js');
+    assert.ok(registerAt > 0, 'deployment registers the release');
+    assert.ok(registerAt < approveAt, 'registration precedes the approval it enables');
+    assert.ok(approveAt < rolloutAt, 'the approval precedes any node');
+});
+
 test('workflows: deployment records the environment approval before rolling out', () => {
     const approveAt = DEPLOY.indexOf('deploy-control.js approve');
     const rolloutAt = DEPLOY.indexOf('node scripts/deploy-rollout.js');

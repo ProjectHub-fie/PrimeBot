@@ -83,6 +83,18 @@ function validateWorkflows() {
     if (/DEPLOYMENT_WEBHOOK_SECRET:\s*\$\{\{\s*inputs\./.test(deploy)) {
         problems.push('deploy-production.yml must read the secret from secrets, never from inputs');
     }
+    if (!/DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\|\|\s*secrets\.NODE_SN1_DEPLOY_URL\s*\}\}/.test(deploy)) {
+        problems.push('deploy-production.yml must resolve the control URL from the variable or the production secret');
+    }
+    if (/deploy-control\.js prepare --optional/.test(deploy)) {
+        problems.push('deploy-production.yml must register strictly, never optionally');
+    }
+    const registerAt = deploy.indexOf('deploy-control.js prepare');
+    const approveAt = deploy.indexOf('deploy-control.js approve');
+    const rolloutAt = deploy.indexOf('deploy-rollout.js');
+    if (!(registerAt > 0 && approveAt > registerAt && rolloutAt > approveAt)) {
+        problems.push('deploy-production.yml must register the release, then record the approval, then roll out');
+    }
 
     if (fs.existsSync(path.join(SOURCE_WORKFLOWS, 'deploy-production.yml'))
         && fs.existsSync(path.join(INSTALLED_WORKFLOWS, 'deploy-production.yml'))) {
@@ -106,6 +118,18 @@ function validateWorkflows() {
         }
         if (/DEPLOYMENT_WEBHOOK_SECRET/.test(prepare)) {
             problems.push('release-prepare.yml must not have access to the deployment secret');
+        }
+        // The node URLs are `production` environment secrets, so they resolve to
+        // an empty string in a workflow without that environment. Depending on
+        // one there makes every release fail on an unrelated configuration gap.
+        if (/NODE_SN\d_DEPLOY_URL/.test(prepare)) {
+            problems.push('release-prepare.yml must not reference the production node URLs (they are environment secrets)');
+        }
+        if (!/deploy-control\.js prepare --optional/.test(prepare)) {
+            problems.push('release-prepare.yml must register optionally, so a missing control URL cannot fail a release');
+        }
+        if (!/DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\}\}/.test(prepare)) {
+            problems.push('release-prepare.yml must read the control URL from the DEPLOY_CONTROL_URL repository variable');
         }
     }
     return problems;
