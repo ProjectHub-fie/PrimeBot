@@ -244,13 +244,25 @@ test('node names and tier labels are escaped, not injected', () => {
     assert.ok(!html.includes('data-tip="tip "quoted"'), 'quotes in tips must be escaped');
 });
 
-test('an empty history renders an explanation, not an empty chart', () => {
+test('missing history still explains itself instead of showing blank bars', () => {
     const chart = loadChart();
-    for (const nodes of [[], [{ key: 'sn1', label: 'SN1', series: [] }]]) {
-        const html = chart.renderHTML(chart.buildModel({ nodes, width: 900, stateOf, tooltipFor }));
-        assert.ok(html.includes('nc-empty'));
-        assert.ok(!html.includes('nc-chart'));
-    }
+    // No nodes at all: nothing to lay out, so say so.
+    const none = chart.renderHTML(chart.buildModel({ nodes: [], width: 900, stateOf, tooltipFor }));
+    assert.ok(none.includes('nc-empty'));
+    assert.ok(!none.includes('nc-chart'));
+    // A node with live stats but no history keeps its row (the stats matter) and
+    // labels the empty bar area, so the panel is never silently blank.
+    const live = chart.renderHTML(chart.buildModel({
+        nodes: [{
+            key: 'sn1', label: 'SN1', series: [],
+            status: { label: 'Online', cls: 'ok' }, uptime: '99.9%', chips: '<span class="status-foot-chip">Active</span>',
+        }],
+        width: 900, stateOf, tooltipFor,
+    }));
+    assert.ok(live.includes('nc-bars-empty'), 'the bar area says history is pending');
+    assert.ok(live.includes('Loading 30-day history'));
+    assert.ok(live.includes('99.9%'), 'the live uptime is still shown');
+    assert.ok(!live.includes('nc-axis'), 'no date axis without days');
     assert.equal(chart.buildModel().dayCount, 0);
     assert.doesNotThrow(() => chart.renderHTML(chart.buildModel()));
 });
@@ -365,10 +377,57 @@ test('getNodeSeries degrades to an empty map when components are missing', async
 
 // ── 6. Wiring: the chart is actually mounted and fed ────────────────────────
 
-test('the stats page loads the chart module and exposes its container', () => {
+test('the stats page loads the chart module and mounts it in the components card', () => {
     assert.ok(PAGES_SRC.includes('/js/nodeChart.js'), 'nodeChart.js must be loaded before status.js');
     assert.ok(PAGES_SRC.indexOf('/js/nodeChart.js') < PAGES_SRC.indexOf('/js/status.js'), 'chart module must load first');
-    assert.ok(PAGES_SRC.includes('id="node-chart"'));
+    // The nodes are no longer a separate band above the board; the board renders
+    // them where the node cards used to sit, at the end of the Components card.
+    assert.ok(!PAGES_SRC.includes('node-chart-band'), 'no standalone chart band');
+    assert.ok(STATUS_SRC.includes('id="node-chart"'), 'the board owns the container');
+    // Inside the board markup, the node panel follows the component grid.
+    const board = STATUS_SRC.slice(STATUS_SRC.indexOf('function render(summary)'));
+    const gridAt = board.indexOf('class="status-grid"');
+    const nodesAt = board.indexOf('nodesSectionHTML(summary, comps)');
+    assert.ok(gridAt > -1 && nodesAt > gridAt, 'the node panel follows the component grid');
+});
+
+test('nodes render once: not as cards and as rows', () => {
+    // The three nodes were the last three cards in the grid; keeping them there
+    // AND charting them below is what showed every node stat twice.
+    const columns = STATUS_SRC.match(/const COLUMNS = \[([^\]]*)\]/);
+    assert.ok(columns, 'COLUMNS not found');
+    for (const key of ['sn1', 'sn2', 'sn3']) {
+        assert.ok(!columns[1].includes(`'${key}'`), `${key} must not be a component card`);
+    }
+    for (const key of ['bot', 'website', 'api', 'db', 'gateway']) {
+        assert.ok(columns[1].includes(`'${key}'`), `${key} stays a component card`);
+    }
+    assert.ok(/const NODE_KEYS = \['sn1', 'sn2', 'sn3'\]/.test(STATUS_SRC), 'the node list is explicit');
+});
+
+test('the node row carries the stats the old node card used to show', () => {
+    const chart = loadChart();
+    const html = chart.renderHTML(chart.buildModel({
+        nodes: [{
+            key: 'sn1',
+            label: 'SN1',
+            tier: 'Primary',
+            status: { label: 'Online', cls: 'ok' },
+            uptime: '99.98%',
+            lastCheck: 'Last check 12s ago',
+            chips: '<span class="status-foot-chip node-role role-active">Active</span>'
+                + '<span class="status-foot-chip">14/14 shards</span>',
+            series: series30(),
+        }],
+        width: 900, stateOf, tooltipFor,
+    }));
+    assert.ok(html.includes('class="nc-node">SN1<'), 'node name');
+    assert.ok(html.includes('class="nc-tier">Primary<'), 'priority tier');
+    assert.ok(html.includes('dot-ok') && html.includes('pill-ok">Online<'), 'live status dot and pill');
+    assert.ok(html.includes('99.98%'), 'uptime');
+    assert.ok(html.includes('Last check 12s ago'), 'freshness');
+    assert.ok(html.includes('14/14 shards'), 'the chips survive');
+    assert.ok(html.includes('data-component="sn1"'), 'the row opens the same detail view the card did');
 });
 
 test('the status board feeds the chart from the bulk endpoint', () => {
