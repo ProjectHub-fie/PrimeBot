@@ -516,6 +516,9 @@ class MemoryShardStore {
         this.events = [];
     }
 
+    /** Nothing to migrate in memory, but the store contract stays uniform. */
+    async ensureTables() {}
+
     setNode(role, {
         nodeName = role,
         ageMs = 0,

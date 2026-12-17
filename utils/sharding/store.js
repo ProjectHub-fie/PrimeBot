@@ -105,6 +105,15 @@ function toNum(value) {
 }
 
 class PostgresShardStore {
+    /**
+     * Schema bootstrap on the instance, so callers have one contract. It is the
+     * same memoised module-level DDL every other method already awaits, so an
+     * extra call costs nothing after the first.
+     */
+    async ensureTables() {
+        return ensureTables();
+    }
+
     async listNodes() {
         await ensureTables();
         const { rows } = await seasonPool.query(`
