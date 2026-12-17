@@ -33,7 +33,12 @@ test('the top-level menu renders Core and Special sections with every category',
     for (const key of help.SPECIAL_CATEGORY_KEYS) assert.ok(menu.includes(help.CATALOG[key].label));
 
     const options = help.categorySelectRow().toJSON().components[0].options;
-    assert.deepEqual(options.map(o => o.value), help.ALL_CATEGORY_KEYS);
+    // The search entry rides in the same select; every category still follows,
+    // in order, so nothing was dropped to make room for it.
+    assert.deepEqual(
+        options.filter(o => o.value !== help.SEARCH_OPTION_VALUE).map(o => o.value),
+        help.ALL_CATEGORY_KEYS,
+    );
 });
 
 test('Core and Special pages list their member categories', () => {
@@ -55,6 +60,9 @@ test('the category select lists Core categories then Special categories', () => 
         [...help.CORE_CATEGORY_KEYS, ...help.SPECIAL_CATEGORY_KEYS],
     );
     const options = help.categorySelectRow('general').toJSON().components[0].options;
-    assert.deepEqual(options.map(o => o.value), help.ALL_CATEGORY_KEYS);
+    assert.deepEqual(
+        options.filter(o => o.value !== help.SEARCH_OPTION_VALUE).map(o => o.value),
+        help.ALL_CATEGORY_KEYS,
+    );
     assert.equal(options.find(o => o.value === 'general').default, true);
 });

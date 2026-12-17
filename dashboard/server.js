@@ -692,6 +692,22 @@ app.get('/api/status/history', async (req, res) => {
     }
 });
 
+// 30-day uptime for SN1/SN2/SN3 in one request — the chart needs all three, and
+// three separate history calls would triple the round-trips and the queries.
+// Public and deliberately narrow: label + daily series + the 30-day rollup, no
+// heartbeat timeline, restarts or node identifiers.
+app.get('/api/status/history/nodes', async (req, res) => {
+    try {
+        const days = [7, 30, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 30;
+        const data = await statusView.getNodeSeries({ days });
+        res.set('Cache-Control', 'no-store');
+        res.json(data);
+    } catch (err) {
+        console.error('[API] /api/status/history/nodes error:', err.message);
+        res.status(500).json({ error: 'Failed to load node history.' });
+    }
+});
+
 // Incident list (public, sanitized) + detail (auth).
 app.get('/api/status/incidents', async (req, res) => {
     try {
