@@ -3190,3 +3190,32 @@ guess an emoji id** and never substitute an unrelated Unicode emoji.
   audits (no `guild_id`, `FOR UPDATE`, unique idempotency key, migration parity).
 - `tests/economyPostgres.test.js` (13) — real PostgreSQL; skips unless
   `ECONOMY_TEST_DATABASE_URL` is set. Verified locally against Postgres 16.
+
+### Dashboard snowfall (`dashboard/public/js/snowfall.js`)
+
+- **The canvas lives in the shell, not in a page.** `dashboard/render/layout.js`
+  emits `<canvas id="snow-layer" class="snow-layer" aria-hidden="true">` as the
+  first child of `<body>` plus one `versionedAsset('/js/snowfall.js')` script
+  tag, so every page (including `/login`) gets it without per-page wiring.
+- **Stacking is load-bearing.** The canvas is `z-index: 1`, so it snows over
+  cards and text but under every piece of chrome (topbar 50, menus 60, toasts
+  100+, modals 1200+). `body` is a stacking context (`position: relative;
+  z-index: 0`) so `body::before`'s atmospheric gradient paints above body's own
+  opaque background instead of being buried by it.
+- Density is area-based with hard floors and ceilings (`MIN_FLAKES` 16 /
+  `MAX_FLAKES` 110); motion is per-second (`vy`, not per-frame) so 30 fps and
+  144 fps fall at the same speed, and frame deltas are clamped (`MAX_DT_MS`) so a
+  tab that slept for ten minutes cannot teleport the field.
+- The loop never runs under `prefers-reduced-motion` (checked at start, and on
+  change), stops on `visibilitychange` when hidden, and tears down on `pagehide`.
+  The backing store is capped at 1.5x DPR. ~110 flakes cost ~0.1 ms/frame; the
+  whole layer is one 11 KB script and a canvas, so it must never be blamed for a
+  slow page — measure before optimising.
+- Flakes respawn above the fold and wrap horizontally, so the field never thins
+  out or piles up at an edge. Crystals (three spokes) are only ever drawn for the
+  nearest flakes; everything else is a dot.
+- `tests/snowfall.test.js` drives the real module in a vm with a recording 2d
+  context and a fake window: density bounds, time-based motion, respawn/wrap,
+  DPR cap, hidden-tab and reduced-motion behaviour, and the layout guardrails
+  (`pointer-events: none`, `z-index: 1` under the chrome, no `document.body`
+  writes).

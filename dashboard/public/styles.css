@@ -96,6 +96,15 @@ body::before {
     radial-gradient(680px 420px at -5% 4%, rgba(62, 207, 142, 0.05), transparent 55%);
 }
 
+/* Body is the stacking context for the fixed background layers (the atmospheric
+   gradient above and the snowfall canvas below, both z-index:-1). Without it,
+   body's own opaque background paints over its negative-z-index children and
+   neither layer is visible. Content still paints above both. */
+body {
+  position: relative;
+  z-index: 0;
+}
+
 h1, h2, h3, h4, h5 {
   font-family: var(--font-display);
   font-weight: 600;
@@ -5120,4 +5129,26 @@ select:focus {
 .infra-event-reason {
   opacity: 0.65;
   font-size: 0.78rem;
+}
+
+/* ── Snowfall (dashboard/public/js/snowfall.js) ───────────────────────────── */
+/* Fixed and full-viewport, painted over the page content so flakes fall across
+   the whole dashboard rather than only the margins. z-index 1 puts it above
+   cards and text but below every piece of chrome (topbar 50, menus 60, toasts
+   100+, modals 1200+), so nothing interactive is ever covered. Decorative only
+   — pointer-events off and aria-hidden in the markup. */
+.snow-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* The script already declines to start under reduced motion; hiding the layer
+   also covers the case where the preference flips while a page is open. */
+@media (prefers-reduced-motion: reduce) {
+  .snow-layer { display: none; }
 }

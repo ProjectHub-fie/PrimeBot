@@ -270,6 +270,7 @@ function render(opts) {
   <link rel="stylesheet" href="${esc(versionedAsset('/styles.css'))}" />
 </head>
 <body>
+  <canvas id="snow-layer" class="snow-layer" aria-hidden="true"></canvas>
   ${navHTML({ active, user, login, hideBack })}
   <main id="app" class="container${containerClass ? ` ${containerClass}` : ''}">
     ${body}
@@ -282,6 +283,7 @@ function render(opts) {
   <button id="back-to-top" class="back-to-top" type="button" aria-label="Back to top" title="Back to top">${svgIcon('arrowUp')}</button>
   <script src="${esc(versionedAsset('/js/icons.js'))}"></script>
   <script src="${esc(versionedAsset('/js/common.js'))}"></script>
+  <script src="${esc(versionedAsset('/js/snowfall.js'))}"></script>
   <script>
     // Floating "back to top" control — appears after scrolling down and
     // smooth-scrolls back to the top when clicked. Runs on every page.
