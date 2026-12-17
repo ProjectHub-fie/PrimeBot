@@ -70,12 +70,13 @@ function readBody(req, limit = MAX_BODY_BYTES) {
  * @param {object} [params.logger]
  */
 function createDeploymentReceiver({
-    config, coordinator, store, gitOps, verifyRelease, restart, preflightShards,
+    config, coordinator, store, gitOps, verifyRelease, verifyApproval, restart, preflightShards,
     logger = console, buildInfo = getBuildInfo,
 }) {
     if (!config || !coordinator || !store) throw new Error('receiver requires config, coordinator and store');
     const git = gitOps || require('./git');
     const verifier = verifyRelease || require('./releaseVerifier').verifyRelease;
+    const approvalVerifier = verifyApproval || require('./releaseVerifier').verifyDeployApproval;
     const nodeId = config.nodeId;
 
     const log = (level, message, extra) => {
@@ -84,9 +85,9 @@ function createDeploymentReceiver({
         (logger[level] || logger.log)(`[DEPLOY] ${nodeId}: ${line}${payload ? ` ${payload}` : ''}`);
     };
 
-    function authenticate(req, body) {
+    function authenticate(req, body, secret = config.secret) {
         return verifyRequest({
-            secret: config.secret,
+            secret,
             timestamp: req.headers['x-primebot-timestamp'],
             nonce: req.headers['x-primebot-nonce'],
             signature: req.headers['x-primebot-signature'],
@@ -105,6 +106,168 @@ function createDeploymentReceiver({
         });
         child.unref();
         return child.pid;
+    }
+
+    /**
+     * Read the body and prove the caller holds the shared secret, consuming the
+     * nonce so a captured request cannot be replayed. Returns either a payload
+     * or the response that was already sent.
+     */
+    async function authorize(req, res, secret) {
+        let body;
+        try {
+            body = await readBody(req);
+        } catch (err) {
+            json(res, 413, { ok: false, error: err.reason || 'body_unreadable' });
+            return { ok: false };
+        }
+        const auth = authenticate(req, body, secret);
+        if (!auth.ok) {
+            log('warn', `rejected request: ${auth.reason}`);
+            json(res, 401, { ok: false, error: auth.reason });
+            return { ok: false };
+        }
+        const fresh = await store.consumeNonce(auth.nonce, nodeId);
+        if (!fresh) {
+            log('warn', 'rejected request: replayed nonce');
+            json(res, 409, { ok: false, error: 'replayed_request' });
+            return { ok: false };
+        }
+        try {
+            return { ok: true, body, payload: JSON.parse(body || '{}') };
+        } catch {
+            json(res, 400, { ok: false, error: 'invalid_json' });
+            return { ok: false };
+        }
+    }
+
+    /**
+     * Register the outcome of a Release Prepare run in the shared registry.
+     *
+     * A READY registration is accepted only after GitHub confirms the release
+     * tag points at this commit and that this very run concluded successfully
+     * for that commit — a caller with the secret still cannot declare a release
+     * ready that GitHub did not pass. A failed preparation is recorded as
+     * FAILED and can never be registered as READY.
+     */
+    async function handlePrepare(req, res) {
+        const auth = await authorize(req, res, config.controlSecret || config.secret);
+        if (!auth.ok) return undefined;
+        const { payload } = auth;
+
+        const releaseId = String(payload.releaseId || '').trim();
+        const commitSha = normalizeSha(payload.commitSha);
+        const testsPassed = payload.testsPassed !== false && payload.status !== 'FAILED';
+        if (!releaseId || !commitSha || commitSha.length !== 40) {
+            return json(res, 400, { ok: false, error: 'invalid_payload' });
+        }
+        const workflowRunId = payload.workflowRunId == null ? null : Number(payload.workflowRunId);
+        if (workflowRunId != null && (!Number.isFinite(workflowRunId) || workflowRunId <= 0)) {
+            return json(res, 400, { ok: false, error: 'invalid_workflow_run_id' });
+        }
+
+        if (testsPassed && config.verifyRelease) {
+            const verification = await verifier({
+                repo: config.githubRepo,
+                token: config.githubToken,
+                releaseId,
+                commitSha,
+                workflowRunId,
+                workflowFile: config.releaseWorkflow,
+            });
+            if (!verification.ok) {
+                log('warn', `refused to register ${releaseId}: ${verification.reason}`);
+                return json(res, 409, { ok: false, error: 'release_not_verified', reason: verification.reason });
+            }
+        }
+
+        let release;
+        try {
+            release = await coordinator.prepareRelease({
+                releaseId, commitSha,
+                workflowRunId,
+                workflowUrl: payload.workflowUrl || null,
+                preparedBy: payload.preparedBy || null,
+                testsPassed,
+                manifest: payload.manifest || null,
+            });
+        } catch (err) {
+            log('warn', `release registration failed: ${err.reason || err.message}`);
+            return json(res, err.status || 409, { ok: false, error: err.reason || 'release_not_registered' });
+        }
+
+        log('log', `registered ${releaseId} (${release.status}) for ${commitSha.slice(0, 12)}`);
+        return json(res, 200, {
+            ok: true, nodeId, releaseId, commitSha,
+            status: release.status,
+            testsPassed: release.testsPassed,
+            workflowRunId: release.workflowRunId,
+        });
+    }
+
+    /**
+     * Record the `production` environment approval. The approver is read back
+     * from GitHub for this exact deployment run: the request cannot name an
+     * approver, and cannot record an approval that GitHub never saw.
+     */
+    async function handleApprove(req, res) {
+        const auth = await authorize(req, res);
+        if (!auth.ok) return undefined;
+        const { payload } = auth;
+
+        const releaseId = String(payload.releaseId || '').trim();
+        const commitSha = normalizeSha(payload.commitSha);
+        if (!releaseId || !commitSha || commitSha.length !== 40) {
+            return json(res, 400, { ok: false, error: 'invalid_payload' });
+        }
+
+        const release = await store.getRelease(releaseId);
+        if (!release) {
+            log('warn', `approval refused for ${releaseId}: not prepared`);
+            return json(res, 404, { ok: false, error: 'release_not_prepared' });
+        }
+        if (normalizeSha(release.commitSha) !== commitSha) {
+            return json(res, 409, { ok: false, error: 'sha_mismatch', expected: release.commitSha });
+        }
+        if (release.status !== 'READY' || release.testsPassed === false) {
+            return json(res, 409, { ok: false, error: 'release_not_ready', status: release.status });
+        }
+
+        if (config.requireVerifiedApproval) {
+            const verification = await approvalVerifier({
+                repo: config.githubRepo,
+                token: config.githubToken,
+                deployRunId: payload.deployRunId,
+                commitSha,
+                workflowFile: config.deployWorkflow,
+            });
+            if (!verification.ok) {
+                log('warn', `refused to record approval for ${releaseId}: ${verification.reason}`);
+                return json(res, 409, { ok: false, error: 'approval_not_verified', reason: verification.reason });
+            }
+            const state = await coordinator.recordApproval({
+                releaseId, approver: verification.approver, source: 'github_environment',
+            });
+            log('log', `approval recorded for ${releaseId} by ${verification.approver}`);
+            return json(res, 200, {
+                ok: true, nodeId, releaseId, commitSha,
+                approver: verification.approver, approvedAt: state.approvedAt,
+                status: state.status, stage: state.stage,
+            });
+        }
+
+        // Explicitly opted out of verification: record the caller-reported
+        // actor, which is weaker and only acceptable for a single-owner setup.
+        const approver = String(payload.approver || '').trim() || null;
+        if (!approver) return json(res, 400, { ok: false, error: 'approver_required' });
+        const state = await coordinator.recordApproval({
+            releaseId, approver, source: 'unverified_self_reported',
+        });
+        return json(res, 200, {
+            ok: true, nodeId, releaseId, commitSha, approver,
+            approvedAt: state.approvedAt, status: state.status, stage: state.stage,
+            verified: false,
+        });
     }
 
     async function handleDeploy(req, res) {
@@ -286,6 +449,10 @@ function createDeploymentReceiver({
         const url = String(req.url || '/').split('?')[0];
         const handler = req.method === 'POST' && url === '/deploy'
             ? handleDeploy
+            : req.method === 'POST' && url === '/deploy/prepare'
+                ? handlePrepare
+                : req.method === 'POST' && url === '/deploy/approve'
+                    ? handleApprove
             : req.method === 'GET' && url === '/deploy/status'
                 ? handleStatus
                 : req.method === 'GET' && url === '/health'

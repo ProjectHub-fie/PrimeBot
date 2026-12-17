@@ -6,6 +6,10 @@
 # approve the `production` environment (Settings → Environments → production →
 # Required reviewers). The approved run then rolls SN1 → SN2 → SN3 and stops at
 # the first failure.
+#
+# The approval is not taken on trust: this workflow asks the fleet to record it,
+# and the receiver reads the approval back from GitHub for THIS run before the
+# rollout may start. A deployment request on its own can never manufacture one.
 name: Deploy Production
 
 on:
@@ -133,6 +137,23 @@ jobs:
             exit 1
           fi
           echo "::notice::release $RELEASE_ID ($COMMIT_SHA) is approved, tested and current"
+
+      - name: Record the environment approval
+        # The receiver reads this run's review history from GitHub and records
+        # the account GitHub saw approve. Nothing here names an approver.
+        env:
+          DEPLOYMENT_WEBHOOK_SECRET: ${{ secrets.DEPLOYMENT_WEBHOOK_SECRET }}
+          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL || secrets.NODE_SN1_DEPLOY_URL }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$DEPLOY_CONTROL_URL" ] || { echo "::error::set DEPLOY_CONTROL_URL (repo variable) or NODE_SN1_DEPLOY_URL (secret)"; exit 1; }
+          node scripts/deploy-control.js approve \
+            --url "$DEPLOY_CONTROL_URL" \
+            --release-id "$RELEASE_ID" \
+            --sha "$COMMIT_SHA" \
+            --deploy-run-id "${{ github.run_id }}"
 
       - name: Install dependencies
         run: |

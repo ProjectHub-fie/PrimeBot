@@ -86,11 +86,22 @@ class DeploymentCoordinator {
         if (!sha || sha.length !== 40) {
             throw new DeploymentError('invalid_commit_sha', 'commit sha must be a full 40-character SHA', 400);
         }
-        const status = testsPassed ? 'READY' : 'FAILED';
+        const requested = testsPassed ? 'READY' : 'FAILED';
         const release = await this.store.registerRelease({
-            releaseId, commitSha: sha, workflowRunId, workflowUrl, preparedBy, status, testsPassed, manifest,
+            releaseId, commitSha: sha, workflowRunId, workflowUrl, preparedBy,
+            status: requested, testsPassed, manifest,
         });
+        // The store keeps READY sticky, so a retry that fails after a
+        // successful preparation cannot retract a release that already passed.
+        const status = release && release.status ? release.status : requested;
         const current = await this.store.getState();
+        if (requested === 'FAILED' && status === 'READY') {
+            await this.store.audit({
+                releaseId, commitSha: sha, event: 'release_prepare_failed_ignored',
+                actor: preparedBy, detail: { workflowRunId, testsPassed },
+            });
+            return release;
+        }
         // A failed preparation must never leave a previous approval pointing at
         // this release, and must never disturb a rollout that is in flight.
         if (!ACTIVE_STATUSES.has(current.status)) {
@@ -113,8 +124,12 @@ class DeploymentCoordinator {
         return release;
     }
 
-    /** Record the owner approval that the GitHub environment gate produced. */
-    async recordApproval({ releaseId, approver }) {
+    /**
+     * Record the owner approval that the GitHub environment gate produced.
+     * `source` is audit context only: the caller must already have verified the
+     * approval against GitHub, this method cannot manufacture one.
+     */
+    async recordApproval({ releaseId, approver, source = 'github_environment' }) {
         const release = await this.store.getRelease(releaseId);
         if (!release) throw new DeploymentError('release_not_prepared', 'release is not prepared');
         if (release.status !== 'READY' || release.testsPassed === false) {
@@ -141,6 +156,7 @@ class DeploymentCoordinator {
         });
         await this.store.audit({
             releaseId, commitSha: release.commitSha, event: 'release_approved', actor: approver,
+            detail: { source },
         });
         return next;
     }

@@ -2,9 +2,15 @@
 #
 # This workflow only PREPARES a release: it installs, runs the full suite,
 # writes a release manifest (release id + exact SHA + run id + preparation
-# time), tags the commit `release-<id>` and uploads the manifest. It never
-# touches a node and holds no deployment secret, so a merge to main can never
-# deploy by itself.
+# time), tags the commit `release-<id>`, uploads the manifest and registers the
+# release in the fleet's deployment registry. It never touches a node, so a
+# merge to main can never deploy by itself.
+#
+# It does hold the deployment secret, because registering a release has to be
+# authenticated. That does not grant a deployment: the receiver re-verifies the
+# tag and this run against GitHub before accepting READY, and `/deploy` still
+# refuses to start without an approval recorded from a verified `production`
+# environment review.
 #
 # Deployment is a separate, manual workflow (deploy-production.yml) that runs
 # against the tag produced here.
@@ -83,6 +89,28 @@ jobs:
           git tag -f "${{ steps.manifest.outputs.tag }}" "${{ steps.manifest.outputs.commit_sha }}"
           git push origin "refs/tags/${{ steps.manifest.outputs.tag }}" --force
 
+      - name: Register the release with the fleet
+        # Registration is what makes a release deployable: the receiver looks it
+        # up before a node is touched. The receiver verifies this tag and this
+        # run against GitHub first, so this step cannot bless untested code, and
+        # re-running it is idempotent.
+        env:
+          DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
+          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL || secrets.NODE_SN1_DEPLOY_URL }}
+          RELEASE_ID: ${{ steps.manifest.outputs.release_id }}
+          COMMIT_SHA: ${{ steps.manifest.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          [ -n "$DEPLOY_CONTROL_URL" ] || { echo "::error::set DEPLOY_CONTROL_URL (repo variable) or NODE_SN1_DEPLOY_URL (secret)"; exit 1; }
+          node scripts/deploy-control.js prepare \
+            --url "$DEPLOY_CONTROL_URL" \
+            --release-id "$RELEASE_ID" \
+            --sha "$COMMIT_SHA" \
+            --run-id "${{ github.run_id }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --prepared-by "${{ github.actor }}" \
+            --manifest "$RUNNER_TEMP/release/release-manifest.json"
+
       - name: Upload the release manifest
         uses: actions/upload-artifact@v4
         with:
@@ -122,8 +150,26 @@ jobs:
 
       - name: Record a failed preparation
         if: failure()
+        env:
+          DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
+          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL || secrets.NODE_SN1_DEPLOY_URL }}
+          RELEASE_ID: ${{ steps.manifest.outputs.release_id }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           # No tag is pushed and no deployable manifest is uploaded for a failed
           # preparation, so the release cannot be approved by accident.
           echo "> :x: preparation FAILED — this commit is not deployable" >> "$GITHUB_STEP_SUMMARY"
           echo "::error::release preparation failed; no release tag was created"
+          # Best effort: make the failure visible in the registry too. The
+          # receiver records FAILED and refuses to promote it to READY.
+          if [ -z "${DEPLOY_CONTROL_URL:-}" ] || [ -z "${DEPLOYMENT_CONTROL_SECRET:-}" ]; then
+            echo "::warning::registry not configured; the failure is only visible in this run"
+            exit 0
+          fi
+          FAILED_ID="${RELEASE_ID:-$(printf '%s' "$COMMIT_SHA" | cut -c1-12)-r${{ github.run_number }}}"
+          node scripts/deploy-control.js prepare --status failed \
+            --url "$DEPLOY_CONTROL_URL" \
+            --release-id "$FAILED_ID" \
+            --sha "$COMMIT_SHA" \
+            --run-id "${{ github.run_id }}" \
+            --prepared-by "${{ github.actor }}" || true
