@@ -4410,7 +4410,22 @@ select:focus {
    dates and values never compete for the same space. Every bar and every tick
    lives in a 30-column grid, which keeps a bar exactly under its date at any
    width — no canvas scaling, no overlap, no horizontal overflow. */
-.node-chart-band { margin-top: 18px; }
+/* Shard nodes live at the end of the Components card, where the node cards
+   used to be: live stats and the 30-day bars are one row per node, so nothing
+   about a node is shown twice. */
+.status-nodes {
+  margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--border-soft);
+  min-width: 0;
+}
+.status-nodes-head {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  gap: 4px 16px; margin-bottom: 14px;
+}
+.status-nodes-title {
+  font-size: 0.82rem; font-weight: 650; letter-spacing: 0.04em; text-transform: uppercase;
+  color: var(--text-dim);
+}
+.status-nodes-sub { font-size: 0.74rem; color: var(--text-dim); opacity: 0.75; }
 .node-chart { min-width: 0; overflow: hidden; }
 .nc-chart { margin: 0; min-width: 0; }
 .nc-head {
@@ -4434,7 +4449,25 @@ select:focus {
 .nc-plot { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 8px; min-width: 0; }
 .nc-rows { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .nc-row { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.nc-row-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.nc-row-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0;
+  width: 100%; margin: 0; padding: 0; background: none; border: 0; text-align: left;
+  color: inherit; font: inherit; cursor: pointer;
+}
+.nc-row-head:hover .nc-node { color: var(--accent-hover, var(--accent)); }
+.nc-row-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+.nc-last { font-size: 0.7rem; color: var(--text-dim); opacity: 0.8; white-space: nowrap; }
+.nc-uptime {
+  margin-left: auto; display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap;
+}
+.nc-uptime strong {
+  font-family: 'Sora', sans-serif; font-size: 0.95rem; font-weight: 650; color: var(--text);
+}
+.nc-uptime em {
+  font-style: normal; font-size: 0.68rem; color: var(--text-dim); text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.nc-chips { display: flex; flex-wrap: wrap; gap: 5px 6px; min-width: 0; }
 .nc-node {
   font-family: 'Sora', sans-serif; font-size: 0.82rem; font-weight: 700; letter-spacing: 0.02em;
   color: var(--text);
@@ -4446,6 +4479,11 @@ select:focus {
 .nc-bars {
   display: grid; align-items: end; gap: 1px; height: 46px; min-width: 0;
   border-bottom: 1px solid var(--border-soft);
+}
+.nc-bars-empty {
+  display: flex; align-items: center; justify-content: center;
+  border: 1px dashed var(--border); border-radius: var(--radius-sm, 8px);
+  color: var(--text-dim); font-size: 0.74rem;
 }
 .nc-cell { display: flex; align-items: flex-end; height: 100%; min-width: 0; }
 .nc-bar {
@@ -4472,6 +4510,10 @@ select:focus {
   .nc-legend { gap: 4px 10px; }
   .nc-legend-item { font-size: 0.7rem; }
 }
+
+/* Skeleton placeholders for the shard-node rows (status board boot). */
+.sk-nodes { display: grid; gap: 10px; margin-top: 20px; }
+.sk-node { height: 74px; border-radius: var(--radius-sm, 8px); }
 
 .status-tooltip {
   position: fixed; z-index: 1600; pointer-events: none; max-width: 300px;

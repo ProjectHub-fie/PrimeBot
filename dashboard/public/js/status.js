@@ -124,51 +124,67 @@
         return { label: 'Online', cls: n.isActive ? 'ok' : 'standby' };
     }
 
+    // Independent node chips: role (active/standby), gateway, shards, ownership,
+    // load and heartbeat. Shared by the node rows and the detail view so the
+    // wording only exists once.
+    function nodeChipsHTML(n) {
+        if (!n) return '';
+        const isStandby = !n.isActive;
+        const roleChip = n.isActive ? 'Active' : 'Standby';
+        const gwChip = n.gateway && n.gateway.ready ? 'Gateway ready'
+            : (n.gateway && n.gateway.connected ? 'Gateway connecting'
+                : (isStandby ? 'Gateway idle (standby)' : 'No gateway'));
+        const ids = Array.isArray(n.shardIds) ? n.shardIds : [];
+        const shardChip = n.shards && n.shards.assigned > 0
+            ? `${n.shards.ready}/${n.shards.assigned} shards${ids.length ? ` · ${ids.join(', ')}` : ''}`
+            : 'No shards assigned';
+        // Preferred vs temporary ownership: the current owner can differ from the
+        // plan while a failed node's shards are covered.
+        const preferred = Array.isArray(n.preferredShards) ? n.preferredShards : [];
+        const tempCount = Number(n.transferredShards) || 0;
+        const ownershipChip = `Current ${ids.length ? ids.join(', ') : '—'} · Preferred ${preferred.length ? preferred.join(', ') : '—'}`
+            + (tempCount ? ` · ${tempCount} temporary` : '')
+            + (n.generation != null ? ` · gen ${n.generation}` : '');
+        // Health and ROLE are separate chips; a healthy cluster that owns shards
+        // is always Active, never Standby.
+        const guildChip = n.guildCount != null ? `${n.guildCount} servers` : '';
+        const ramChip = n.ramMB != null ? `${n.ramMB} MB` : '';
+        const cpuChip = n.cpuPercent != null ? `${Math.round(Number(n.cpuPercent))}% CPU` : '';
+        const hbChip = n.lastHeartbeatAgeMs != null
+            ? `Heartbeat ${Math.max(0, Math.round(n.lastHeartbeatAgeMs / 1000))}s ago`
+            : '';
+        return `<span class="status-foot-chip node-role ${n.isActive ? 'role-active' : 'role-standby'}">${roleChip}</span>`
+            + `<span class="status-foot-chip">${gwChip}</span>`
+            + `<span class="status-foot-chip">${shardChip}</span>`
+            + `<span class="status-foot-chip node-ownership">${ownershipChip}</span>`
+            + (guildChip ? `<span class="status-foot-chip">${guildChip}</span>` : '')
+            + (ramChip ? `<span class="status-foot-chip">${ramChip}</span>` : '')
+            + (cpuChip ? `<span class="status-foot-chip">${cpuChip}</span>` : '')
+            + (hbChip ? `<span class="status-foot-chip">${hbChip}</span>` : '');
+    }
+
+    /** Live stats for one node, in the shape the chart rows render. */
+    function liveNode(c) {
+        const n = c.node || {};
+        return {
+            key: c.key,
+            label: c.label || String(c.key || '').toUpperCase(),
+            tier: n.tier || '',
+            status: nodeMeta(c.node, c.status),
+            chips: nodeChipsHTML(c.node),
+            uptime: c.uptime30 ? fmtPct(c.uptime30.pct) : '',
+            lastCheck: `Last check ${lastCheckLabel(c.lastObservedAt)}`,
+            series: [],
+        };
+    }
+
     function componentCard(c, incByDay) {
         const label = c.label || c.key;
         const isNode = c.key === 'sn1' || c.key === 'sn2' || c.key === 'sn3';
         const meta = isNode ? nodeMeta(c.node, c.status) : (STATUS_META[c.status] || STATUS_META.unknown);
         const stri = c.series ? barStrip(c.series, label, incByDay) : '';
         // Independent node chips: role (active/standby), gateway, shards.
-        let nodeChips = '';
-        if (isNode && c.node) {
-            const n = c.node;
-            const isStandby = !n.isActive;
-            const roleChip = n.isActive ? 'Active' : 'Standby';
-            const gwChip = n.gateway && n.gateway.ready ? 'Gateway ready'
-                : (n.gateway && n.gateway.connected ? 'Gateway connecting'
-                    : (isStandby ? 'Gateway idle (standby)' : 'No gateway'));
-            const ids = Array.isArray(n.shardIds) ? n.shardIds : [];
-            const shardChip = n.shards && n.shards.assigned > 0
-                ? `${n.shards.ready}/${n.shards.assigned} shards${ids.length ? ` · ${ids.join(', ')}` : ''}`
-                : 'No shards assigned';
-            // Preferred vs temporary ownership: the current owner can differ
-            // from the plan while a failed node's shards are covered.
-            const preferred = Array.isArray(n.preferredShards) ? n.preferredShards : [];
-            const tempCount = Number(n.transferredShards) || 0;
-            const ownershipChip = `Current ${ids.length ? ids.join(', ') : '—'} · Preferred ${preferred.length ? preferred.join(', ') : '—'}`
-                + (tempCount ? ` · ${tempCount} temporary` : '')
-                + (n.generation != null ? ` · gen ${n.generation}` : '');
-            // Health and ROLE are separate chips; a healthy cluster that owns
-            // shards is always Active, never Standby.
-            const guildChip = n.guildCount != null ? `${n.guildCount} servers` : '';
-            const ramChip = n.ramMB != null ? `${n.ramMB} MB` : '';
-            const cpuChip = n.cpuPercent != null ? `${Math.round(Number(n.cpuPercent))}% CPU` : '';
-            // Static priority tier (sn1 Primary > sn2 Secondary > sn3 Tertiary).
-            const tierChip = n.tier ? `<span class="status-foot-chip node-tier">${n.tier}</span>` : '';
-            const hbChip = n.lastHeartbeatAgeMs != null
-                ? `Heartbeat ${Math.max(0, Math.round(n.lastHeartbeatAgeMs / 1000))}s ago`
-                : '';
-            nodeChips = tierChip
-                + `<span class="status-foot-chip node-role ${n.isActive ? 'role-active' : 'role-standby'}">${roleChip}</span>`
-                + `<span class="status-foot-chip">${gwChip}</span>`
-                + `<span class="status-foot-chip">${shardChip}</span>`
-                + `<span class="status-foot-chip node-ownership">${ownershipChip}</span>`
-                + (guildChip ? `<span class="status-foot-chip">${guildChip}</span>` : '')
-                + (ramChip ? `<span class="status-foot-chip">${ramChip}</span>` : '')
-                + (cpuChip ? `<span class="status-foot-chip">${cpuChip}</span>` : '')
-                + (hbChip ? `<span class="status-foot-chip">${hbChip}</span>` : '');
-        }
+        const nodeChips = isNode && c.node ? nodeChipsHTML(c.node) : '';
         const uptimeCap = c.uptime30
             ? '30-day uptime'
             : 'no monitored history';
@@ -331,7 +347,10 @@
 
     // ── Detail view ────────────────────────────────────────────────────────────
 
-    const COLUMNS = ['bot', 'website', 'api', 'db', 'gateway', 'sn1', 'sn2', 'sn3'];
+    // Nodes are not cards: they render as rows in the shard-node panel (live
+    // stats + 30-day bars) so their numbers are not shown twice.
+    const COLUMNS = ['bot', 'website', 'api', 'db', 'gateway'];
+    const NODE_KEYS = ['sn1', 'sn2', 'sn3'];
 
     async function openDetail(component, label) {
         const modal = $('#status-detail-modal');
@@ -463,18 +482,19 @@
         return data;
     }
 
-    /** Node label + tier come from the board summary the page already has. */
+    /** Live stats come from the board summary; only the series comes from the API. */
     function nodeChartInput(data, components) {
         const nodes = [];
         for (const meta of (window.PrimeBotNodeChart ? window.PrimeBotNodeChart.NODES : [])) {
-            const fromApi = data.nodes && data.nodes[meta.key];
-            if (!fromApi) continue;
+            const fromApi = (data && data.nodes && data.nodes[meta.key]) || null;
             const comp = components[meta.key];
+            if (!fromApi && !comp) continue;
+            const live = comp ? liveNode(comp) : { key: meta.key, label: meta.label, tier: meta.tier };
             nodes.push({
-                key: meta.key,
-                label: (comp && comp.label) || fromApi.label || meta.label,
-                tier: (comp && comp.node && comp.node.tier) || meta.tier,
-                series: fromApi.series || [],
+                ...live,
+                label: live.label || (fromApi && fromApi.label) || meta.label,
+                tier: live.tier || meta.tier,
+                series: (fromApi && fromApi.series) || [],
             });
         }
         return nodes;
@@ -515,14 +535,20 @@
     async function renderNodeChart(components, incidentsByDay) {
         const host = $('#node-chart');
         if (!host || !window.PrimeBotNodeChart) return;
+        const comps = components || {};
+        const byDay = incidentsByDay || {};
         try {
             const data = await loadNodeHistory();
-            const nodes = nodeChartInput(data, components || {});
-            lastNodeChart = { nodes, incidentsByDay: incidentsByDay || {} };
+            lastNodeChart = { nodes: nodeChartInput(data, comps), incidentsByDay: byDay };
             repaintNodeChart();
             bindNodeChartResize();
         } catch (_) {
-            host.innerHTML = '<div class="status-error">Could not load the 30-day history.</div>';
+            // The live stats are already on screen; only the bars are missing, so
+            // say that instead of replacing the whole panel with an error.
+            lastNodeChart = { nodes: nodeChartInput(null, comps), incidentsByDay: byDay };
+            repaintNodeChart();
+            const note = host.querySelector('.nc-bars-empty span');
+            if (note) note.textContent = '30-day history is unavailable right now.';
         }
     }
 
@@ -605,7 +631,8 @@
     const SKELETON = `
       <div class="sk-banner sk-shimmer"></div>
       <div class="sk-infra">${'<div class="sk-stat sk-shimmer"></div>'.repeat(6)}</div>
-      <div class="sk-grid">${'<div class="sk-card sk-shimmer"></div>'.repeat(8)}</div>
+      <div class="sk-grid">${'<div class="sk-card sk-shimmer"></div>'.repeat(5)}</div>
+      <div class="sk-nodes">${'<div class="sk-node sk-shimmer"></div>'.repeat(3)}</div>
       <div class="sk-lines">${'<div class="sk-line sk-shimmer"></div>'.repeat(3)}</div>`;
 
     async function init() {
@@ -669,6 +696,20 @@
         result.innerHTML = '<div class="status-error">Monitoring data is unavailable right now. It will appear after the monitor starts collecting observations.</div>';
     }
 
+    /** Shard nodes in the new style: live stats + 30-day bars, one row each. */
+    function nodesSectionHTML(summary, comps) {
+        const present = NODE_KEYS.filter(key => comps[key]);
+        if (!present.length) return '';
+        return `
+          <div class="status-nodes">
+            <div class="status-nodes-head">
+              <span class="status-nodes-title">Shard nodes</span>
+              <span class="status-nodes-sub">SN1 · SN2 · SN3 — live stats and 30-day uptime</span>
+            </div>
+            <div class="node-chart" id="node-chart" aria-live="polite"></div>
+          </div>`;
+    }
+
     function render(summary) {
         const comps = {};
         for (const c of summary.components || []) comps[c.key] = c;
@@ -703,16 +744,32 @@
             <span class="status-update-hint">Updates every ${Math.round((summary.measurement && summary.measurement.intervalMs || 60000) / 1000)}s</span>
           </div>
           <div class="status-grid">${grid || '<div class="status-error">No components.</div>'}</div>
+          ${nodesSectionHTML(summary, comps)}
         </div>
         ${incidentsHTML(summary.activeIncidents, summary.resolvedIncidents)}
         `;
 
-        // 30-day node chart (own request, cached for a minute).
+        // Shard nodes: live stats paint straight away, the 30-day bars arrive from
+        // their own (minute-cached) request and repaint the same rows.
+        const nodesHost = $('#node-chart');
+        if (nodesHost && window.PrimeBotNodeChart) {
+            const liveNodes = nodeChartInput(null, comps);
+            if (liveNodes.length) {
+                lastNodeChart = { nodes: liveNodes, incidentsByDay: byComponentDay };
+                paintNodeChart(nodesHost, liveNodes, byComponentDay);
+            }
+        }
         renderNodeChart(comps, byComponentDay);
 
-        // Detail links.
+        // Detail links: component cards and node rows both open the history modal.
         $$('.status-card', $('#status-result')).forEach(card => {
             card.addEventListener('click', () => openDetail(card.dataset.component, card.querySelector('.status-card-name').textContent));
+        });
+        $$('.nc-row-head[data-component]', $('#status-result')).forEach(row => {
+            row.addEventListener('click', () => {
+                const name = row.querySelector('.nc-node');
+                openDetail(row.dataset.component, name ? name.textContent : row.dataset.component);
+            });
         });
     }
 
