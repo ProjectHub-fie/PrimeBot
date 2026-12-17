@@ -138,6 +138,23 @@ jobs:
           fi
           echo "::notice::release $RELEASE_ID ($COMMIT_SHA) is approved, tested and current"
 
+      - name: Check the hosts can be controlled
+        # A host that predates the control endpoints answers 404 not_found, so
+        # neither registration nor approval can reach it and the rollout would
+        # fail halfway through. Fail here instead — before anything is approved
+        # — naming the hosts that need updating. The probe is unsigned and
+        # writes nothing.
+        env:
+          NODE_SN1_DEPLOY_URL: ${{ secrets.NODE_SN1_DEPLOY_URL }}
+          NODE_SN2_DEPLOY_URL: ${{ secrets.NODE_SN2_DEPLOY_URL }}
+          NODE_SN3_DEPLOY_URL: ${{ secrets.NODE_SN3_DEPLOY_URL }}
+        run: |
+          set -euo pipefail
+          node scripts/deploy-control.js probe \
+            --url "$NODE_SN1_DEPLOY_URL" \
+            --url "$NODE_SN2_DEPLOY_URL" \
+            --url "$NODE_SN3_DEPLOY_URL"
+
       - name: Ensure the release is registered
         # Registration is idempotent and the receiver re-verifies the tag and
         # the preparation run, so doing it here is safe — and it is the step

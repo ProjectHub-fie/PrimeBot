@@ -536,3 +536,70 @@ test('a release registered by the deployment workflow becomes deployable', async
         assert.equal((await h.deploy({})).status, 202);
     } finally { await h.close(); }
 });
+
+// ── F. a host that predates the control endpoints ──────────────────────────
+
+const http = require('node:http');
+
+/** A receiver that only knows the routes the pre-#179 build had. */
+async function staleHost() {
+    const server = http.createServer((req, res) => {
+        const send = (status, body) => {
+            res.writeHead(status, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(body));
+        };
+        if (req.url === '/health') return send(200, { ok: true, commitSha: 'f'.repeat(40) });
+        return send(404, { ok: false, error: 'not_found' });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    return { server, url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise(r => server.close(r)) };
+}
+
+test('registration on a host without the endpoint names the real cause', async () => {
+    const stale = await staleHost();
+    try {
+        const out = await run(process.execPath, [CONTROL, 'prepare',
+            '--url', stale.url, '--release-id', RELEASE, '--sha', SHA, '--run-id', '4242'], {
+            env: { PATH: process.env.PATH, DEPLOYMENT_CONTROL_SECRET: SECRET },
+        }).then(r => ({ code: 0, ...r }), err => ({ code: err.code, stdout: err.stdout, stderr: err.stderr }));
+
+        assert.notEqual(out.code, 0);
+        assert.match(out.stderr, /registration rejected \(404\): not_found/);
+        assert.match(out.stderr, /running a build older than this workflow/);
+        assert.match(out.stderr, /git pull to main \+ restart/);
+    } finally { await stale.close(); }
+});
+
+test('the probe reports a host that predates the control endpoints', async () => {
+    const stale = await staleHost();
+    try {
+        const out = await run(process.execPath, [CONTROL, 'probe', '--url', stale.url], {
+            env: { PATH: process.env.PATH },
+        }).then(r => ({ code: 0, ...r }), err => ({ code: err.code, stdout: err.stdout, stderr: err.stderr }));
+
+        assert.notEqual(out.code, 0);
+        assert.match(out.stderr, /no control API/);
+        assert.match(out.stderr, /must be updated/);
+    } finally { await stale.close(); }
+});
+
+test('the probe passes against a receiver that has the control API', async () => {
+    const h = await harness();
+    try {
+        const out = await run(process.execPath, [CONTROL, 'probe', '--url', `http://127.0.0.1:${h.port}`], {
+            env: { PATH: process.env.PATH },
+        });
+        assert.match(out.stdout, /control API present/);
+    } finally { await h.close(); }
+});
+
+test('the probe writes nothing', async () => {
+    const h = await harness();
+    try {
+        await run(process.execPath, [CONTROL, 'probe', '--url', `http://127.0.0.1:${h.port}`], {
+            env: { PATH: process.env.PATH },
+        });
+        assert.equal(await h.store.getRelease(RELEASE), null, 'an unsigned probe must not register anything');
+        assert.equal((await h.store.getState()).status, 'IDLE');
+    } finally { await h.close(); }
+});

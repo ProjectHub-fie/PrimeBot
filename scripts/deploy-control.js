@@ -28,7 +28,7 @@ function parseArgs(argv) {
         const key = token.slice(2);
         const next = argv[i + 1];
         if (next == null || next.startsWith('--')) { args[key] = true; continue; }
-        args[key] = next;
+        args[key] = args[key] === undefined ? next : [].concat(args[key], next);
         i++;
     }
     return args;
@@ -61,9 +61,31 @@ function warn(message) {
     console.error(`${prefix}${message}`);
 }
 
+/**
+ * A 404 with `not_found` is the receiver's catch-all: it means the route does
+ * not exist on that host, which happens when the node still runs a build from
+ * before the control endpoints were added. It is never a missing release —
+ * that answers 404 `release_not_prepared`.
+ */
+function explainRejection(result) {
+    const error = result.body && result.body.error;
+    const reason = result.body && result.body.reason;
+    const detail = `${error || 'unknown_error'}${reason ? ` — ${reason}` : ''}`;
+    if (result.status === 404 && error === 'not_found') {
+        return `${detail}\n  The receiver has no such endpoint: the host is running a build older than this workflow.`
+            + `\n  Update each host once (git pull to main + restart), then re-run.`;
+    }
+    if (result.status === 404 && error === 'release_not_prepared') {
+        return `${detail}\n  The release was never registered on the fleet; run Release Prepare for this commit.`;
+    }
+    return detail;
+}
+
 async function post(path, payload, secret) {
     const body = JSON.stringify(payload);
-    const { headers } = signRequest({ secret, body });
+    // A null secret sends an unsigned request: used by `probe`, which only asks
+    // whether the route exists and must not consume a nonce or write anything.
+    const headers = secret ? signRequest({ secret, body }).headers : {};
     let res;
     try {
         res = await fetch(`${path}`, {
@@ -92,6 +114,41 @@ async function main() {
     const secret = command === 'prepare' ? controlSecret : deploySecret;
     const secretName = command === 'prepare' ? 'DEPLOYMENT_CONTROL_SECRET' : 'DEPLOYMENT_WEBHOOK_SECRET';
     const secretReady = secret.length >= 16;
+
+    if (command === 'probe') {
+        // Checks that a host exposes the control endpoints, before anything is
+        // approved. The probe is deliberately unsigned: an endpoint that exists
+        // answers 401 missing_auth_headers, one that does not answers 404
+        // not_found. Nothing is registered either way.
+        const urls = [].concat(args.url || process.env.DEPLOY_CONTROL_URL || []).filter(Boolean);
+        if (urls.length === 0) fail('--url (or DEPLOY_CONTROL_URL) is required');
+        const stale = [];
+        for (const raw of urls) {
+            const base = controlUrl(raw);
+            let result;
+            try {
+                result = await post(`${base}/deploy/prepare`, {}, null);
+            } catch (err) {
+                fail(`${base} is unreachable: ${err.message}`);
+            }
+            const error = result.body && result.body.error;
+            if (result.status === 401 && error === 'missing_auth_headers') {
+                console.log(`${base}: control API present`);
+                continue;
+            }
+            if (result.status === 404 && error === 'not_found') {
+                console.error(`${base}: no control API — the host runs a build older than /deploy/prepare`);
+                stale.push(base);
+                continue;
+            }
+            console.log(`${base}: control API present (answered ${result.status} ${error || ''})`.trim());
+        }
+        if (stale.length > 0) {
+            fail(`${stale.length} host(s) must be updated before a deployment can be controlled: ${stale.join(', ')}\n`
+                + '  Update each host once (git pull to main + restart), then re-run.');
+        }
+        return;
+    }
 
     const releaseId = requireArg(args, 'release-id');
     const sha = requireArg(args, 'sha').toLowerCase();
@@ -127,7 +184,7 @@ async function main() {
             manifest,
         };
         const result = await post(`${base}/deploy/prepare`, payload, secret);
-        if (!result.ok) fail(`registration rejected (${result.status}): ${result.body && result.body.error}${result.body && result.body.reason ? ` — ${result.body.reason}` : ''}`);
+        if (!result.ok) fail(`registration rejected (${result.status}): ${explainRejection(result)}`);
         console.log(`registered ${releaseId} as ${result.body.status} for ${sha}`);
         if (result.body.status !== 'READY' && !failed) fail(`release ${releaseId} is ${result.body.status}, not READY`);
         return;
@@ -143,13 +200,13 @@ async function main() {
         };
         const result = await post(`${base}/deploy/approve`, payload, secret);
         if (!result.ok) {
-            fail(`approval rejected (${result.status}): ${result.body && result.body.error}${result.body && result.body.reason ? ` — ${result.body.reason}` : ''}`);
+            fail(`approval rejected (${result.status}): ${explainRejection(result)}`);
         }
         console.log(`approval recorded for ${releaseId} by ${result.body.approver} (${sha})`);
         return;
     }
 
-    fail(`unknown command "${command || ''}" — use "prepare" or "approve"`);
+    fail(`unknown command "${command || ''}" — use "prepare", "approve" or "probe"`);
 }
 
 if (require.main === module) {

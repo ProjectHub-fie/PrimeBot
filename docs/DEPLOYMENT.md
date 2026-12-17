@@ -234,7 +234,26 @@ release, so the fleet is never left half-upgraded.
 
 ---
 
-## 5. Wispbyte: what is automatic and what is not
+## 5. Bootstrapping a fleet that predates the control endpoints
+
+`/deploy/prepare` and `/deploy/approve` live in the receiver, so a host must run
+a build that contains them before the control plane can drive it. A fleet on an
+older build answers `404 not_found` to both, and its coordinator has no endpoint
+that records an approval at all — such a fleet cannot be deployed through the
+workflow and must be updated once by hand:
+
+```bash
+cd /path/to/PrimeBot
+git fetch origin && git checkout main && git pull --ff-only
+# restart the process from the host panel
+curl -s http://127.0.0.1:13632/health   # commitSha must be the new main
+```
+
+`node scripts/deploy-control.js probe --url <node>` confirms it: it prints
+`control API present` once the host is current. It sends an unsigned request, so
+it registers nothing and consumes no nonce.
+
+## 6. Wispbyte: what is automatic and what is not
 
 The nodes are hosted on **Wispbyte**. Its public site blocks automated access
 (HTTP 403) and it publishes no documented REST API for "restart this server" or
@@ -263,7 +282,7 @@ changes.
 
 ---
 
-## 6. Recovery and rollback
+## 7. Recovery and rollback
 
 **A node failed mid-rollout**
 
@@ -300,7 +319,7 @@ taken over. The panel shows `Lock: <owner> · expired` when that is the case.
 
 ---
 
-## 7. Security model
+## 8. Security model
 
 - **Approval cannot be bypassed.** The deploy workflow has no `push`,
   `pull_request`, `workflow_run` or `schedule` trigger, and its only job is
@@ -323,7 +342,7 @@ taken over. The panel shows `Lock: <owner> · expired` when that is the case.
 
 ---
 
-## 8. Configuration report
+## 9. Configuration report
 
 **Reused as-is**
 
@@ -354,13 +373,14 @@ workflow, and every behaviour on a host without `DEPLOYMENT_ENABLED`.
 
 ---
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `release_tag_unavailable:404` | Preparation did not push the tag | Re-run Release Prepare; check `contents: write`. |
 | `release_not_prepared` | The release was never registered — Release Prepare predates registration, or both registration attempts failed | Re-run Release Prepare for that commit; check `DEPLOY_CONTROL_URL` and the control secret. |
 | `DEPLOY_CONTROL_URL is not set` (warning in Release Prepare) | The repository variable is not configured | Optional: set `vars.DEPLOY_CONTROL_URL`. Deploy Production registers the release anyway. |
+| `not_found` (404) from a control endpoint | The host runs a build from before `/deploy/prepare` and `/deploy/approve` existed, so its receiver has no such route | Update each host once — `git pull` to `main` and restart — then re-run. `node scripts/deploy-control.js probe --url <node>` reports this per host. |
 | `approval_required` | No verified approval recorded for this release | Run **Deploy Production** and have the `production` environment approved; the workflow records it. |
 | `approval_not_verified` | GitHub has no approval for that deployment run, or the token lacks `actions: read` | Approve the `production` environment for THIS run; check `DEPLOYMENT_GITHUB_TOKEN`. |
 | `release_not_verified` | Prepare run not successful, or run/SHA mismatch | Deploy the release id from the successful run's summary. |

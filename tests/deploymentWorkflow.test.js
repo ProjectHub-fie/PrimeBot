@@ -104,6 +104,21 @@ test('workflows: deployment keeps the URL requirement and registers before appro
     assert.ok(approveAt < rolloutAt, 'the approval precedes any node');
 });
 
+test('workflows: deployment checks the hosts can be controlled before approving', () => {
+    // A host running a build from before the control endpoints answers 404
+    // not_found, so the run must stop before an approval is recorded for a
+    // deployment that cannot happen.
+    const probeAt = DEPLOY.indexOf('deploy-control.js probe');
+    const registerAt = DEPLOY.indexOf('deploy-control.js prepare');
+    const approveAt = DEPLOY.indexOf('deploy-control.js approve');
+    assert.ok(probeAt > 0, 'the deployment workflow probes the hosts');
+    assert.ok(probeAt < registerAt, 'the probe runs before registration');
+    assert.ok(probeAt < approveAt, 'the probe runs before the approval is recorded');
+    assert.match(DEPLOY, /--url "\$NODE_SN1_DEPLOY_URL"/, 'the probe covers SN1');
+    assert.match(DEPLOY, /--url "\$NODE_SN2_DEPLOY_URL"/, 'the probe covers SN2');
+    assert.match(DEPLOY, /--url "\$NODE_SN3_DEPLOY_URL"/, 'the probe covers SN3');
+});
+
 test('workflows: deployment records the environment approval before rolling out', () => {
     const approveAt = DEPLOY.indexOf('deploy-control.js approve');
     const rolloutAt = DEPLOY.indexOf('node scripts/deploy-rollout.js');
