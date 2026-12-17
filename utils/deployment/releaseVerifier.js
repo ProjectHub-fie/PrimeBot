@@ -18,7 +18,19 @@ const { normalizeSha } = require('../../shared/buildInfo');
 
 const API = 'https://api.github.com';
 
-async function githubJson(path, token, { timeoutMs = 10_000 } = {}) {
+/**
+ * Diagnostics are advisory: they report whether a token is present, which
+ * check ran and what GitHub answered, and they never receive or emit the
+ * token. A throwing reporter must not be able to break verification.
+ */
+function note(diag, event) {
+    if (typeof diag !== 'function') return;
+    try {
+        diag(event);
+    } catch { /* diagnostics are never load-bearing */ }
+}
+
+async function githubJson(path, token, { timeoutMs = 10_000, diag = null, check = null } = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -30,9 +42,19 @@ async function githubJson(path, token, { timeoutMs = 10_000 } = {}) {
             },
             signal: controller.signal,
         });
-        if (!res.ok) return { ok: false, status: res.status, body: null };
+        if (!res.ok) {
+            note(diag, { check, ok: false, status: res.status, unauthorized: res.status === 401 });
+            return { ok: false, status: res.status, body: null };
+        }
+        note(diag, { check, ok: true, status: res.status });
         return { ok: true, status: res.status, body: await res.json() };
     } catch (err) {
+        note(diag, {
+            check,
+            ok: false,
+            status: 0,
+            error: err.name === 'AbortError' ? 'timeout' : 'network_error',
+        });
         return { ok: false, status: 0, body: null, error: err.name === 'AbortError' ? 'timeout' : err.message };
     } finally {
         clearTimeout(timer);
@@ -44,16 +66,20 @@ function tagName(releaseId) {
 }
 
 /** The release tag must exist and point at exactly `commitSha`. */
-async function verifyReleaseTag({ repo, token, releaseId, commitSha, api = githubJson }) {
+async function verifyReleaseTag({ repo, token, releaseId, commitSha, api = githubJson, diag = null }) {
     const sha = normalizeSha(commitSha);
-    if (!token) return { ok: false, reason: 'github_token_unconfigured' };
+    if (!token) {
+        note(diag, { check: 'release_tag', ok: false, reason: 'token_missing', tokenConfigured: false });
+        return { ok: false, reason: 'github_token_unconfigured' };
+    }
     if (!releaseId) return { ok: false, reason: 'release_id_missing' };
     if (!sha) return { ok: false, reason: 'invalid_commit_sha' };
-    const res = await api(`/repos/${repo}/git/ref/tags/${encodeURIComponent(tagName(releaseId))}`, token);
+    const call = (path, check) => api(path, token, { diag, check });
+    const res = await call(`/repos/${repo}/git/ref/tags/${encodeURIComponent(tagName(releaseId))}`, 'release_tag');
     if (!res.ok || !res.body) return { ok: false, reason: `release_tag_unavailable:${res.status}` };
     let object = res.body.object || {};
     if (object.type === 'tag' && object.url) {
-        const tagRes = await api(`/repos/${repo}/git/tags/${object.sha}`, token);
+        const tagRes = await call(`/repos/${repo}/git/tags/${object.sha}`, 'release_tag_object');
         if (!tagRes.ok || !tagRes.body) return { ok: false, reason: 'release_tag_unreadable' };
         object = tagRes.body.object || {};
     }
@@ -63,16 +89,19 @@ async function verifyReleaseTag({ repo, token, releaseId, commitSha, api = githu
 
 /** The preparation workflow run must be successful and belong to this commit. */
 async function verifyReleaseRun({
-    repo, token, workflowRunId, commitSha, workflowFile = 'release-prepare.yml', api = githubJson,
+    repo, token, workflowRunId, commitSha, workflowFile = 'release-prepare.yml', api = githubJson, diag = null,
 }) {
     const sha = normalizeSha(commitSha);
-    if (!token) return { ok: false, reason: 'github_token_unconfigured' };
+    if (!token) {
+        note(diag, { check: 'release_run', ok: false, reason: 'token_missing', tokenConfigured: false });
+        return { ok: false, reason: 'github_token_unconfigured' };
+    }
     if (!repo || !repo.includes('/')) return { ok: false, reason: 'github_repo_unconfigured' };
     const runId = Number(workflowRunId);
     if (!Number.isFinite(runId) || runId <= 0) return { ok: false, reason: 'workflow_run_id_missing' };
     if (!sha) return { ok: false, reason: 'invalid_commit_sha' };
 
-    const res = await api(`/repos/${repo}/actions/runs/${runId}`, token);
+    const res = await api(`/repos/${repo}/actions/runs/${runId}`, token, { diag, check: 'release_run' });
     if (!res.ok || !res.body) return { ok: false, reason: `workflow_run_unavailable:${res.status}` };
     const run = res.body;
     if (normalizeSha(run.head_sha) !== sha) return { ok: false, reason: 'workflow_run_sha_mismatch', run: pick(run) };
@@ -98,16 +127,19 @@ async function verifyReleaseRun({
  * claiming one, and the recorded actor is the account GitHub saw approve.
  */
 async function verifyDeployApproval({
-    repo, token, deployRunId, commitSha, workflowFile = 'deploy-production.yml', api = githubJson,
+    repo, token, deployRunId, commitSha, workflowFile = 'deploy-production.yml', api = githubJson, diag = null,
 }) {
     const sha = normalizeSha(commitSha);
-    if (!token) return { ok: false, reason: 'github_token_unconfigured' };
+    if (!token) {
+        note(diag, { check: 'deploy_approval', ok: false, reason: 'token_missing', tokenConfigured: false });
+        return { ok: false, reason: 'github_token_unconfigured' };
+    }
     if (!repo || !repo.includes('/')) return { ok: false, reason: 'github_repo_unconfigured' };
     const runId = Number(deployRunId);
     if (!Number.isFinite(runId) || runId <= 0) return { ok: false, reason: 'deploy_run_id_missing' };
     if (!sha) return { ok: false, reason: 'invalid_commit_sha' };
 
-    const res = await api(`/repos/${repo}/actions/runs/${runId}`, token);
+    const res = await api(`/repos/${repo}/actions/runs/${runId}`, token, { diag, check: 'deploy_run' });
     if (!res.ok || !res.body) return { ok: false, reason: `deploy_run_unavailable:${res.status}` };
     const run = res.body;
     if (normalizeSha(run.head_sha) !== sha) return { ok: false, reason: 'deploy_run_sha_mismatch', run: pick(run) };
@@ -122,7 +154,7 @@ async function verifyDeployApproval({
         return { ok: false, reason: 'deploy_run_wrong_repository', run: pick(run) };
     }
 
-    const approvals = await api(`/repos/${repo}/actions/runs/${runId}/approvals`, token);
+    const approvals = await api(`/repos/${repo}/actions/runs/${runId}/approvals`, token, { diag, check: 'deploy_approvals' });
     if (!approvals.ok || !Array.isArray(approvals.body)) {
         return { ok: false, reason: `deploy_approvals_unavailable:${approvals.status}` };
     }
@@ -146,10 +178,10 @@ async function verifyDeployApproval({
 }
 
 /** Both checks, tag first (it fails fastest). */
-async function verifyRelease({ repo, token, releaseId, commitSha, workflowRunId, workflowFile, api }) {
-    const tag = await verifyReleaseTag({ repo, token, releaseId, commitSha, api });
+async function verifyRelease({ repo, token, releaseId, commitSha, workflowRunId, workflowFile, api, diag }) {
+    const tag = await verifyReleaseTag({ repo, token, releaseId, commitSha, api, diag });
     if (!tag.ok) return tag;
-    const run = await verifyReleaseRun({ repo, token, workflowRunId, commitSha, workflowFile, api });
+    const run = await verifyReleaseRun({ repo, token, workflowRunId, commitSha, workflowFile, api, diag });
     if (!run.ok) return run;
     return { ok: true, tag: tag.tag, run: run.run };
 }

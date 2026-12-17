@@ -42,6 +42,31 @@ function toBool(value, fallback) {
     return fallback;
 }
 
+/**
+ * First value that is actually usable, trimmed.
+ *
+ * `a || b` is not enough: a variable saved as a single space or a newline is
+ * truthy, so the chain stops there, `trim()` turns it into '', and the fallback
+ * that IS configured never runs. That is how a host with `GITHUB_TOKEN` set
+ * still reported `github_token_unconfigured`.
+ */
+function firstNonBlank(...values) {
+    for (const value of values) {
+        if (value == null) continue;
+        const trimmed = String(value).trim();
+        if (trimmed) return trimmed;
+    }
+    return null;
+}
+
+/** Which variable supplied the GitHub token. Never the token itself. */
+function githubTokenSource(env) {
+    for (const name of ['DEPLOYMENT_GITHUB_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN']) {
+        if (firstNonBlank(env[name])) return name;
+    }
+    return null;
+}
+
 function parseStageOrder(raw) {
     const list = String(raw || '')
         .split(',')
@@ -63,7 +88,7 @@ function resolveDeploymentConfig(env = process.env) {
     // Registration is a different capability from deploying: Release Prepare
     // gets its own secret so the workflow that runs on every push to main never
     // holds the credential that can ask a node to deploy.
-    const controlSecret = String(env.DEPLOYMENT_CONTROL_SECRET || '').trim() || secret;
+    const controlSecret = firstNonBlank(env.DEPLOYMENT_CONTROL_SECRET) || secret;
     const stageOrder = parseStageOrder(env.DEPLOYMENT_STAGE_ORDER);
     const repoDir = path.resolve(env.DEPLOYMENT_REPO_DIR || path.join(__dirname, '..', '..'));
 
@@ -102,8 +127,10 @@ function resolveDeploymentConfig(env = process.env) {
         replayWindowMs: toInt(env.DEPLOYMENT_REPLAY_WINDOW_MS, DEFAULTS.replayWindowMs),
         lockTtlMs: toInt(env.DEPLOYMENT_LOCK_TTL_MS, DEFAULTS.lockTtlMs),
         stageOrder,
-        githubRepo: String(env.DEPLOYMENT_GITHUB_REPO || DEFAULTS.githubRepo).trim(),
-        githubToken: String(env.DEPLOYMENT_GITHUB_TOKEN || env.GITHUB_TOKEN || '').trim() || null,
+        githubRepo: firstNonBlank(env.DEPLOYMENT_GITHUB_REPO) || DEFAULTS.githubRepo,
+        // GH_TOKEN is the GitHub CLI's own variable; hosts often set only that.
+        githubToken: firstNonBlank(env.DEPLOYMENT_GITHUB_TOKEN, env.GITHUB_TOKEN, env.GH_TOKEN),
+        githubTokenSource: githubTokenSource(env),
         // Never allow a release to be accepted on the strength of its payload
         // alone: the workflow run that prepared it must be verified.
         verifyRelease: toBool(env.DEPLOYMENT_VERIFY_RELEASE, true),
@@ -111,8 +138,8 @@ function resolveDeploymentConfig(env = process.env) {
         // deployment run itself. Turning this off accepts a caller-reported
         // approver, which is only acceptable for a single-owner setup.
         requireVerifiedApproval: toBool(env.DEPLOYMENT_VERIFY_APPROVAL, true),
-        releaseWorkflow: String(env.DEPLOYMENT_RELEASE_WORKFLOW || DEFAULTS.releaseWorkflow).trim(),
-        deployWorkflow: String(env.DEPLOYMENT_DEPLOY_WORKFLOW || DEFAULTS.deployWorkflow).trim(),
+        releaseWorkflow: firstNonBlank(env.DEPLOYMENT_RELEASE_WORKFLOW) || DEFAULTS.releaseWorkflow,
+        deployWorkflow: firstNonBlank(env.DEPLOYMENT_DEPLOY_WORKFLOW) || DEFAULTS.deployWorkflow,
         notifyUserId: String(env.DEPLOYMENT_NOTIFY_USER_ID || '').trim() || null,
         allowDirtyCheckout: toBool(env.DEPLOYMENT_ALLOW_DIRTY, false),
         minSecretLength: MIN_SECRET_LENGTH,
@@ -120,4 +147,19 @@ function resolveDeploymentConfig(env = process.env) {
     };
 }
 
-module.exports = { resolveDeploymentConfig, DEFAULTS, MIN_SECRET_LENGTH, parseStageOrder };
+/**
+ * One-line, secret-free description of the GitHub verification setup, for
+ * startup logs. Names the variable that supplied the token (or says it is
+ * missing) — never a value, a prefix or a length.
+ */
+function describeGithubVerification(config) {
+    if (!config || !config.githubToken) {
+        return 'github verification: token MISSING (DEPLOYMENT_GITHUB_TOKEN, GITHUB_TOKEN, GH_TOKEN all blank)';
+    }
+    return `github verification: token configured via ${config.githubTokenSource || 'unknown variable'}`
+        + `, repo ${config.githubRepo}`;
+}
+
+module.exports = {
+    resolveDeploymentConfig, describeGithubVerification, DEFAULTS, MIN_SECRET_LENGTH, parseStageOrder,
+};
