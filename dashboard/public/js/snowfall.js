@@ -46,7 +46,8 @@
         const width = Math.max(1, Number(bounds && bounds.width) || 1);
         const height = Math.max(1, Number(bounds && bounds.height) || 1);
         const depth = rand();
-        const r = 0.7 + depth * 2.2;
+        // +3px on the previous 0.7–2.9px range: bigger flakes, same depth spread.
+        const r = 3.7 + depth * 2.2;
         return {
             depth,
             r,

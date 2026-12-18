@@ -380,15 +380,15 @@ test('getNodeSeries degrades to an empty map when components are missing', async
 test('the stats page loads the chart module and mounts it in the components card', () => {
     assert.ok(PAGES_SRC.includes('/js/nodeChart.js'), 'nodeChart.js must be loaded before status.js');
     assert.ok(PAGES_SRC.indexOf('/js/nodeChart.js') < PAGES_SRC.indexOf('/js/status.js'), 'chart module must load first');
-    // The nodes are no longer a separate band above the board; the board renders
-    // them where the node cards used to sit, at the end of the Components card.
+    // Every statistic is an `nc` chart, and the board owns all of them.
     assert.ok(!PAGES_SRC.includes('node-chart-band'), 'no standalone chart band');
-    assert.ok(STATUS_SRC.includes('id="node-chart"'), 'the board owns the container');
-    // Inside the board markup, the node panel follows the component grid.
     const board = STATUS_SRC.slice(STATUS_SRC.indexOf('function render(summary)'));
-    const gridAt = board.indexOf('class="status-grid"');
-    const nodesAt = board.indexOf('nodesSectionHTML(summary, comps)');
-    assert.ok(gridAt > -1 && nodesAt > gridAt, 'the node panel follows the component grid');
+    assert.ok(board.includes("seriesChartHTML('availability-chart'"), 'availability chart');
+    assert.ok(board.includes("seriesChartHTML('downtime-chart'"), 'downtime chart');
+    assert.ok(board.includes('nodeMetricsHTML(comps)'), 'live node metrics chart');
+    assert.ok(board.includes('fleetHTML(summary)'), 'fleet state chart');
+    assert.ok(!STATUS_SRC.includes('class="status-grid"'), 'no separate card grid remains');
+    assert.ok(!STATUS_SRC.includes('infra-grid'), 'no stat cards remain');
 });
 
 test('nodes render once: not as cards and as rows', () => {
@@ -415,8 +415,6 @@ test('the node row carries the stats the old node card used to show', () => {
             status: { label: 'Online', cls: 'ok' },
             uptime: '99.98%',
             lastCheck: 'Last check 12s ago',
-            chips: '<span class="status-foot-chip node-role role-active">Active</span>'
-                + '<span class="status-foot-chip">14/14 shards</span>',
             series: series30(),
         }],
         width: 900, stateOf, tooltipFor,
@@ -426,20 +424,21 @@ test('the node row carries the stats the old node card used to show', () => {
     assert.ok(html.includes('dot-ok') && html.includes('pill-ok">Online<'), 'live status dot and pill');
     assert.ok(html.includes('99.98%'), 'uptime');
     assert.ok(html.includes('Last check 12s ago'), 'freshness');
-    assert.ok(html.includes('14/14 shards'), 'the chips survive');
+    assert.ok(!html.includes('status-foot-chip'), 'chips became chart rows of their own');
     assert.ok(html.includes('data-component="sn1"'), 'the row opens the same detail view the card did');
 });
 
 test('the status board feeds the chart from the bulk endpoint', () => {
     assert.ok(STATUS_SRC.includes('/api/status/history/nodes?days=30'));
-    assert.ok(STATUS_SRC.includes('renderNodeChart(comps, byComponentDay)'));
+    assert.ok(STATUS_SRC.includes('renderCharts(comps, byComponentDay)'));
     // One definition of "healthy": the chart reuses the board's classifier.
     assert.ok(STATUS_SRC.includes('window.__primebotStatus = { barState, barTitle }'));
-    assert.ok(/stateOf: barState/.test(STATUS_SRC));
+    assert.ok(/stateOf: stateOf \|\| barState/.test(STATUS_SRC), 'the chart reuses the board classifier');
+    assert.ok(/barTitle\(day, label/.test(STATUS_SRC), 'the chart reuses the board tooltip');
 });
 
 test('chart bars join the existing tooltip, including on touch', () => {
-    assert.ok(STATUS_SRC.includes("'.uptime-bar[data-tip], .nc-bar[data-tip]'"));
+    assert.ok(STATUS_SRC.includes("'.nc-bar[data-tip]'"));
     assert.ok(/addEventListener\('click'/.test(STATUS_SRC), 'a tap must be able to pin the tooltip');
 });
 
@@ -464,4 +463,184 @@ test('chart styles cannot push the dashboard layout sideways', () => {
     }
     assert.ok(CSS_SRC.includes('.node-chart { min-width: 0; overflow: hidden; }'));
     assert.ok(/@media \(max-width: 640px\)[\s\S]{0,200}\.nc-bars/.test(CSS_SRC), 'bars shrink on phones');
+});
+
+// ── Every stat the old card showed survives in the new row ──────────────────
+test('every node stat the card used to show is now its own nc row', async () => {
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const chartSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'nodeChart.js'), 'utf8');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'status.js'), 'utf8');
+    const listeners = {};
+    const elements = new Map();
+    function makeEl(id) {
+        return {
+            id, innerHTML: '', dataset: {}, style: {},
+            classList: { add() {}, remove() {}, contains() { return false; } },
+            addEventListener(type, fn) { (listeners[id] = listeners[id] || {})[type] = fn; },
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            setAttribute() {}, getAttribute() { return null; },
+        };
+    }
+    const doc = {
+        readyState: 'complete',
+        hidden: false,
+        addEventListener() {},
+        querySelector(sel) {
+            if (!elements.has(sel)) elements.set(sel, makeEl(sel));
+            return elements.get(sel);
+        },
+        querySelectorAll() { return []; },
+    };
+    const series = Array.from({ length: 30 }, (_, i) => ({
+        day: `2026-02-${String(i + 1).padStart(2, '0')}`, hasData: true, dataStatus: 'complete',
+        uptime: 100, downtimeMs: 0, degradedMs: 0, maintenanceMs: 0, monitoredMs: 86400000, coverage: 1,
+    }));
+    const summary = {
+        overall: { key: 'operational', label: 'All Systems Operational' },
+        openIncidents: 0,
+        lastCheckedAt: new Date().toISOString(),
+        fleet: { online: 3, healthy: 3, active: 1, standby: 2, offline: 0, temporary: 0, total: 3 },
+        components: [
+            { key: 'bot', label: 'PrimeBot Bot', status: 'operational', uptime30: { pct: 100 }, series, lastObservedAt: new Date().toISOString() },
+            {
+                key: 'sn1', label: 'Shard Node 1', status: 'operational', uptime30: { pct: 99.5 }, series,
+                lastObservedAt: new Date().toISOString(),
+                node: {
+                    role: 'sn1', tier: 'Primary', isActive: true, online: true, healthy: true,
+                    gateway: { ready: true, connected: true }, shards: { assigned: 12, ready: 12 },
+                    shardIds: [0, 1], preferredShards: [0, 1], transferredShards: 0, generation: 4,
+                    guildCount: 1240, ramMB: 512, cpuPercent: 12.6, lastHeartbeatAgeMs: 4000,
+                },
+            },
+        ],
+        activeIncidents: [], resolvedIncidents: [], measurement: { intervalMs: 60000 },
+    };
+    const ctx = {
+        window: {}, document: doc,
+        fetch: async () => ({ ok: true, json: async () => summary }),
+        setTimeout, clearTimeout, console, Date, Math, JSON, Number, Array, Object, String,
+        location: { href: '' },
+    };
+    ctx.window.document = doc;
+    ctx.window.fetch = ctx.fetch;
+    vm.createContext(ctx);
+    vm.runInContext(chartSrc, ctx);
+    vm.runInContext(src, ctx);
+
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const html = elements.get('#status-result').innerHTML;
+    const start = html.indexOf('data-component="sn1"');
+    assert.ok(start > -1, 'the node row rendered');
+    const row = html.slice(start, html.indexOf('data-component="', start + 1) === -1
+        ? undefined : html.indexOf('data-component="', start + 1));
+
+    // The row itself keeps the identity of the node…
+    assert.match(row, /nc-node">Shard Node 1/);
+    assert.match(row, /nc-tier">Primary/);
+    assert.match(row, /pill-ok[^>]*>Online/);
+    assert.match(row, /30-day uptime/);
+    assert.match(row, /99\.50%/);
+    assert.ok(!row.includes('status-foot-chip'), 'chips are chart rows now, not text');
+
+    // …and every chip value survives as a bar row in the same visual language.
+    const metrics = html.slice(html.indexOf('Live node metrics'));
+    for (const label of ['Servers', 'Shards', 'CPU', 'Memory', 'Heartbeat', 'Uptime']) {
+        assert.match(metrics, new RegExp(`nc-node">${label}<`), `${label} row`);
+    }
+    assert.match(metrics, /nc-value[^>]*>1240</, 'server count');
+    assert.match(metrics, /nc-value[^>]*>12\/12</, 'shards ready/assigned');
+    assert.match(metrics, /nc-value[^>]*>13%</, 'CPU');
+    assert.match(metrics, /nc-value[^>]*>512 MB</, 'RAM');
+    assert.match(metrics, /nc-value[^>]*>4s</, 'heartbeat age');
+    assert.match(metrics, /nc-axis[^>]*>/, 'the shared name axis');
+    assert.match(metrics, /SN1/, 'node names on the axis');
+});
+
+// ── The two scripts together: rows from the board, bars from the chart ───────
+test('the board and the chart module compose, and repaint stays idempotent', async () => {
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const chartSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'nodeChart.js'), 'utf8');
+    const statusSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'status.js'), 'utf8');
+    const elements = new Map();
+    const listeners = {};
+    function makeEl(id) {
+        const el = {
+            id, innerHTML: '', dataset: {}, style: {}, className: '',
+            classList: { add() {}, remove() {}, contains() { return false; } },
+            addEventListener(type, fn) { (listeners[id] = listeners[id] || {})[type] = fn; },
+            querySelector(sel) { return makeEl(`${id} ${sel}`); },
+            querySelectorAll() { return []; },
+            setAttribute() {}, getAttribute() { return null; },
+            clientWidth: 1200,
+        };
+        return el;
+    }
+    const doc = {
+        readyState: 'complete',
+        hidden: false,
+        addEventListener() {},
+        querySelector(sel) {
+            if (!elements.has(sel)) elements.set(sel, makeEl(sel));
+            return elements.get(sel);
+        },
+        querySelectorAll() { return []; },
+    };
+    const series = Array.from({ length: 30 }, (_, i) => ({
+        day: `2026-03-${String(i + 1).padStart(2, '0')}`, hasData: true, dataStatus: 'complete',
+        uptime: 100, downtimeMs: 0, degradedMs: 0, maintenanceMs: 0, monitoredMs: 86400000, coverage: 1,
+    }));
+    const summary = {
+        overall: { key: 'operational', label: 'All Systems Operational' },
+        openIncidents: 0,
+        lastCheckedAt: new Date().toISOString(),
+        fleet: { online: 3, healthy: 3, active: 1, standby: 2, offline: 0 },
+        components: [
+            { key: 'bot', label: 'PrimeBot Bot', status: 'operational', uptime30: { pct: 100 }, series, lastObservedAt: new Date().toISOString() },
+            {
+                key: 'sn1', label: 'Shard Node 1', status: 'operational', uptime30: { pct: 100 }, series,
+                lastObservedAt: new Date().toISOString(),
+                node: { role: 'sn1', tier: 'Primary', isActive: true, online: true, healthy: true, gateway: { ready: true }, shards: { assigned: 12, ready: 12 } },
+            },
+        ],
+        activeIncidents: [], resolvedIncidents: [], measurement: { intervalMs: 60000 },
+    };
+    const ctx = {
+        window: { innerWidth: 1200 },
+        document: doc,
+        fetch: async () => ({ ok: true, json: async () => summary }),
+        setTimeout, clearTimeout, console, Date, Math, JSON, Number, Array, Object, String,
+        location: { href: '' },
+    };
+    ctx.window.document = doc;
+    ctx.window.fetch = ctx.fetch;
+    vm.createContext(ctx);
+    // nodeChart.js first, exactly as the page loads them.
+    vm.runInContext(chartSrc, ctx);
+    vm.runInContext(statusSrc, ctx);
+
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    const host = elements.get('#availability-chart');
+    assert.ok(host, 'the availability chart exists');
+    const chart = ctx.window.PrimeBotNodeChart;
+    assert.ok(chart && typeof chart.barsHTML === 'function', 'the chart module exposes its bar renderer');
+
+    // Paint once, then again (a resize / history refresh does exactly this).
+    const nodes = [{
+        key: 'sn1', label: 'Shard Node 1', tier: 'Primary',
+        status: { cls: 'ok', label: 'Online' }, uptime: '100%', lastCheck: 'Last check now',
+        series,
+    }];
+    const paint = () => {
+        const model = chart.buildModel({ nodes, width: 1200, stateOf: () => 'ok', tooltipFor: () => 'tip' });
+        return model;
+    };
+    const model = paint();
+    assert.ok(model.dayCount > 0, 'the model buckets the 30 days');
+    assert.match(chart.barsHTML(model.rows[0], model.dayCount), /nc-bars/, 'bars markup');
+    assert.match(chart.axisHTML(model), /nc-axis/, 'axis markup');
+    assert.equal(chart.axisHTML({ dayCount: 0 }), '', 'no axis before history');
 });

@@ -198,6 +198,11 @@ async function getStatusSummary() {
                     stableSinceAgeMs: node.stableSinceAgeMs == null ? null : node.stableSinceAgeMs,
                     guildCount: node.guildCount == null ? null : node.guildCount,
                     lastHeartbeatAgeMs: node.lastHeartbeatAgeMs == null ? null : node.lastHeartbeatAgeMs,
+                    // Resource stats the node row shows as chips. They were
+                    // computed by the status worker but never left the server,
+                    // so the RAM and CPU chips were always empty.
+                    ramMB: node.ramMB == null ? null : Number(node.ramMB),
+                    cpuPercent: node.cpuPercent == null ? null : Number(node.cpuPercent),
                 } : null,
             };
         }

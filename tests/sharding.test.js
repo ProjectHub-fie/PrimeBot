@@ -389,11 +389,12 @@ test('node role is derived from shard ownership, not from a single-active lease'
 
 test('the dashboard status page uses Cluster wording and never labels a serving node standby', () => {
     const page = fs.readFileSync(path.join(ROOT, 'dashboard/public/js/status.js'), 'utf8');
-    assert.match(page, /Clusters online/);
+    // The old "Clusters online" card is now a chart: one bar per cluster state.
+    assert.match(page, /label: 'Online'/);
     assert.doesNotMatch(page, /Nodes online/);
     assert.match(page, /Most reliable cluster/);
-    assert.match(page, /n\.isActive \? 'Active' : 'Standby'/);
-    assert.match(page, /n\.shardIds/, 'the card shows the owned shard ids');
+    assert.match(page, /label: 'Active'.*\n.*label: 'Standby'/, 'active and standby are separate bars');
+    assert.match(page, /\.shardIds/, 'the shard row tooltip still shows the owned shard ids');
 });
 
 test('the shared status module keeps Node.js out of its user-facing labels', () => {

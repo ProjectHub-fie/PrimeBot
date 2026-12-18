@@ -203,13 +203,13 @@ function docsPage({ clientId, user } = {}) {
 // cards, incident rows) so the page never flashes empty.
 function statsSkeletonHTML() {
     const stat = '<div class="sk-stat sk-shimmer"></div>';
-    const card = '<div class="sk-card sk-shimmer"></div>';
+    const row = '<div class="sk-row sk-shimmer"></div>';
     const line = '<div class="sk-line sk-shimmer"></div>';
     return `
     <div class="status-skeleton" role="status" aria-label="Loading infrastructure status">
       <div class="sk-banner sk-shimmer"></div>
       <div class="sk-infra">${stat.repeat(6)}</div>
-      <div class="sk-grid">${card.repeat(8)}</div>
+      <div class="sk-rows">${row.repeat(8)}</div>
       <div class="sk-lines">${line.repeat(3)}</div>
     </div>`;
 }

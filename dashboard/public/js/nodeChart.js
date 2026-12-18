@@ -1,4 +1,12 @@
-/* 30-day uptime chart for the three shard nodes (SN1 · SN2 · SN3).
+/* The `nc` chart: one visual language for every statistic on /stats.
+ *
+ * Two row kinds share one geometry, one typography and one axis:
+ *   • series rows — one bar per day over the 30-day window (availability,
+ *     downtime), with a shared date axis underneath;
+ *   • value rows — one bar per category (SN1 · SN2 · SN3, or the fleet states)
+ *     with the category names on the shared axis underneath.
+ *
+ * Originally written for the three shard nodes (SN1 · SN2 · SN3).
  *
  * One row per node, one shared date axis underneath: node names, dates and
  * values each own their space instead of competing for it, and the axis only
@@ -97,12 +105,24 @@
             + (outages ? `, ${outages} day${outages === 1 ? '' : 's'} with downtime` : '');
     }
 
-    /** Bar height: the day's uptime, with a sliver so an outage is still visible. */
-    function heightFor(day) {
+    /**
+     * Bar height as a percentage of the row's scale, with a visible sliver so a
+     * zero or missing value still shows a bar instead of vanishing.
+     */
+    function heightForValue(value, max) {
+        const n = Number(value);
+        if (!Number.isFinite(n) || n <= 0) return MIN_BAR_HEIGHT;
+        const top = Number(max);
+        if (!Number.isFinite(top) || top <= 0) return 100;
+        return Math.min(100, Math.max(MIN_BAR_HEIGHT, Math.round((n / top) * 1000) / 10));
+    }
+
+    /** Bar height for a day bucket, on the same scale as every other row. */
+    function heightFor(day, max) {
         if (!day || !day.hasData) return MIN_BAR_HEIGHT;
         const uptime = Number(day.uptime);
         if (!Number.isFinite(uptime)) return MIN_BAR_HEIGHT;
-        return Math.min(100, Math.max(MIN_BAR_HEIGHT, Math.round(uptime * 10) / 10));
+        return heightForValue(uptime, max == null ? 100 : max);
     }
 
     /**
@@ -114,10 +134,13 @@
      * @param {(day: object) => string} input.stateOf     existing day classifier
      * @param {(day: object, label: string) => string} input.tooltipFor  existing tooltip text
      */
-    function buildModel({ nodes = [], width = 0, stateOf, tooltipFor } = {}) {
+    function buildModel({ nodes = [], width = 0, stateOf, tooltipFor, dayValue, max = 100 } = {}) {
         const list = Array.isArray(nodes) ? nodes : [];
-        const dayCount = list.reduce((max, node) => Math.max(max, (node.series || []).length), 0);
+        const dayCount = list.reduce((most, node) => Math.max(most, (node.series || []).length), 0);
         const step = tickStep(width);
+        const scaleMax = Number.isFinite(Number(max)) && Number(max) > 0 ? Number(max) : 100;
+        // `dayValue` (not `valueOf`: that would shadow Object.prototype.valueOf).
+        const valueFrom = typeof dayValue === 'function' ? dayValue : (day => (day && day.uptime));
 
         const rows = list.map(node => {
             const meta = NODES.find(n => n.key === node.key) || {};
@@ -127,18 +150,17 @@
                 key: node.key,
                 label,
                 tier: node.tier || meta.tier || '',
-                // Live node stats come from the board (it owns the classifier and
-                // the chip wording); the chart only lays them out.
+                // Live stats come from the board (it owns the classifier and the
+                // wording); the chart only lays them out.
                 status: node.status && node.status.label ? node.status.label : '',
                 statusCls: node.status && node.status.cls ? node.status.cls : 'no-data',
-                chips: node.chips || '',
                 uptime: node.uptime || '',
                 lastCheck: node.lastCheck || '',
-                summary: rowSummary(series),
+                summary: node.summary || rowSummary(series),
                 bars: series.map(day => ({
                     day: day.day,
                     state: typeof stateOf === 'function' ? stateOf(day) : 'no-data',
-                    height: heightFor(day),
+                    height: day && day.hasData ? heightForValue(valueFrom(day), scaleMax) : MIN_BAR_HEIGHT,
                     tip: typeof tooltipFor === 'function' ? tooltipFor(day, label) : longDate(day.day),
                 })),
             };
@@ -164,6 +186,20 @@
             + '</div>';
     }
 
+    /** The bar grid for one row (or a labelled placeholder before history). */
+    function barsHTML(row, dayCount) {
+        if (!dayCount) {
+            return '<div class="nc-bars nc-bars-empty"><span>Loading 30-day history…</span></div>';
+        }
+        return `<div class="nc-bars" style="grid-template-columns:repeat(${Math.max(1, dayCount)},minmax(0,1fr))">`
+            + (row.bars || []).map(renderBar).join('') + '</div>';
+    }
+
+    /** The shared date axis, or nothing when no day has been bucketed yet. */
+    function axisHTML(model) {
+        return model && model.dayCount ? renderAxis(model) : '';
+    }
+
     function renderRow(row, dayCount) {
         const state = row.status
             ? `<span class="status-dot dot-${esc(row.statusCls)}" aria-hidden="true"></span>`
@@ -182,15 +218,119 @@
             + (row.lastCheck ? `<span class="nc-last">${esc(row.lastCheck)}</span>` : '')
             + uptime
             + '</button>';
-        const chips = row.chips ? `<div class="nc-chips">${row.chips}</div>` : '';
-        const bars = dayCount
-            ? `<div class="nc-bars" style="grid-template-columns:repeat(${Math.max(1, dayCount)},minmax(0,1fr))">`
-                + row.bars.map(renderBar).join('') + '</div>'
-            : '<div class="nc-bars nc-bars-empty"><span>Loading 30-day history…</span></div>';
+        const bars = barsHTML(row, dayCount);
         return `<div class="nc-row" data-node="${esc(row.key)}" role="group"`
             + ` aria-label="${esc(`${row.label}${row.tier ? `, ${row.tier}` : ''}${row.status ? `, ${row.status}` : ''}: ${row.summary}`)}">`
-            + head + chips + bars
+            + head + bars
             + '</div>';
+    }
+
+    // ── value rows: one bar per category (SN1 · SN2 · SN3, fleet states) ──────
+    //
+    // Same geometry as a series row — a row head, a bar strip in a CSS grid and
+    // one shared axis — but the columns are categories instead of days, so each
+    // bar carries a numeric readout under it and the names sit on the axis.
+
+    /** Bars never stretch into slabs: cap the plot to a sane column width. */
+    const VALUE_COLUMN_PX = 76;
+
+    /**
+     * @param {object} input
+     * @param {Array<{key: string, label: string, caption?: string, note?: string,
+     *   bars: Array<{label: string, value: number|null, display?: string, state?: string, tip?: string}>}>} input.rows
+     */
+    function buildValueModel({ rows = [], title = '', subtitle = '' } = {}) {
+        const list = Array.isArray(rows) ? rows : [];
+        const labels = list.length ? (list[0].bars || []).map(bar => bar.label) : [];
+        const columns = labels.length;
+        const built = list.map(row => {
+            const bars = (row.bars || []).map(bar => {
+                const value = Number(bar.value);
+                const finite = Number.isFinite(value) ? value : null;
+                return {
+                    label: bar.label,
+                    value: finite,
+                    display: bar.display != null ? String(bar.display) : (finite == null ? '—' : String(finite)),
+                    state: bar.state || (finite == null ? 'no-data' : 'ok'),
+                    tip: bar.tip || `${row.label} · ${bar.label}: ${bar.display != null ? bar.display : (finite == null ? 'no data' : finite)}`,
+                };
+            });
+            const known = bars.map(bar => bar.value).filter(value => value != null);
+            const max = known.length ? Math.max(...known) : 0;
+            for (const bar of bars) {
+                bar.height = heightForValue(bar.value, max);
+                // A genuine zero keeps the sliver but greys it, so 0 ≠ no data.
+                bar.zero = bar.value === 0;
+            }
+            return {
+                key: row.key || row.label,
+                label: row.label,
+                caption: row.caption || '',
+                note: row.note || '',
+                max,
+                bars,
+            };
+        });
+        return { columns, labels, rows: built, title, subtitle };
+    }
+
+    function valueBarsHTML(row, columns) {
+        const cells = row.bars.map(bar => '<div class="nc-cell" role="presentation">'
+            + `<div class="nc-bar bar-${esc(bar.state)}${bar.zero ? ' nc-bar-zero' : ''}"`
+            + ` style="height:${bar.height}%"`
+            + ` data-tip="${esc(bar.tip)}"`
+            + ' aria-hidden="true"></div>'
+            + '</div>').join('');
+        return `<div class="nc-bars nc-bars-value" style="grid-template-columns:repeat(${Math.max(1, columns)},minmax(0,1fr))">${cells}</div>`;
+    }
+
+    function valueLabelsHTML(row, columns) {
+        const cells = row.bars.map(bar => `<span class="nc-value" title="${esc(bar.tip)}">${esc(bar.display)}</span>`).join('');
+        return `<div class="nc-values" style="grid-template-columns:repeat(${Math.max(1, columns)},minmax(0,1fr))">${cells}</div>`;
+    }
+
+    /** Category names, pinned to their own column so nothing can overlap. */
+    function nameAxisHTML(model) {
+        const columns = Math.max(1, model.columns);
+        const ticks = (model.labels || []).map((label, index) => `<span class="nc-tick"`
+            + ` style="grid-column:${index + 1}"`
+            + ` title="${esc(label)}">${esc(label)}</span>`).join('');
+        return `<div class="nc-axis" style="grid-template-columns:repeat(${columns},minmax(0,1fr));max-width:${columns * VALUE_COLUMN_PX}px">${ticks}</div>`;
+    }
+
+    /** Full markup for a value chart: head, one row per metric, shared name axis. */
+    function renderValueHTML(model) {
+        const rows = (model && model.rows) || [];
+        if (!rows.length) return '<div class="nc-empty">No data yet.</div>';
+        const legend = STATE_LEGEND.map(([state, text]) => '<span class="nc-legend-item">'
+            + `<i class="nc-swatch bar-${esc(state)}"></i>${esc(text)}</span>`).join('');
+        // Only the bars and the axis are capped; the row head keeps the card's
+        // full width so its label and readout sit where every other row puts them.
+        const cap = Math.max(1, model.columns) * VALUE_COLUMN_PX;
+        const body = rows.map(row => {
+            const spoken = row.bars.map(bar => `${bar.label} ${bar.display}`).join(', ');
+            return `<div class="nc-row nc-row-value" role="group" aria-label="${esc(`${row.label}: ${spoken}`)}">`
+                + '<div class="nc-row-head nc-row-head-static">'
+                + `<span class="nc-node">${esc(row.label)}</span>`
+                + (row.caption ? `<span class="nc-last">${esc(row.caption)}</span>` : '')
+                + (row.note ? `<span class="nc-uptime"><strong>${esc(row.note)}</strong></span>` : '')
+                + '</div>'
+                + `<div class="nc-value-plot" style="max-width:${cap}px">`
+                + valueBarsHTML(row, model.columns)
+                + valueLabelsHTML(row, model.columns)
+                + '</div>'
+                + '</div>';
+        }).join('');
+        return `<figure class="nc-chart nc-chart-value">
+            <figcaption class="nc-head">
+              <span class="nc-title">${esc(model.title || '')}${model.subtitle ? ` <em>${esc(model.subtitle)}</em>` : ''}</span>
+              <span class="nc-legend">${legend}</span>
+            </figcaption>
+            <div class="nc-plot">
+              <div class="nc-rows">${body}</div>
+              ${nameAxisHTML(model)}
+            </div>
+          </figure>`;
     }
 
     function renderAxis(model) {
@@ -218,24 +358,32 @@
             + `<i class="nc-swatch bar-${esc(state)}"></i>${esc(text)}</span>`).join('');
         return `<figure class="nc-chart">
             <figcaption class="nc-head">
-              <span class="nc-title">Uptime by day <em>0–100% per bar</em></span>
+              <span class="nc-title">${esc((model && model.title) || 'Uptime by day')} <em>${esc((model && model.subtitle) || '0–100% per bar')}</em></span>
               <span class="nc-legend">${legend}</span>
             </figcaption>
             <div class="nc-plot">
               <div class="nc-rows">${rows.map(row => renderRow(row, model.dayCount)).join('')}</div>
-              ${model.dayCount ? renderAxis(model) : ''}
+              ${axisHTML(model)}
             </div>
           </figure>`;
     }
 
     window.PrimeBotNodeChart = {
         NODES,
+        barsHTML,
+        axisHTML,
         tickStep,
         tickIndices,
         shortDate,
         longDate,
         heightFor,
+        heightForValue,
         buildModel,
         renderHTML,
+        buildValueModel,
+        valueBarsHTML,
+        valueLabelsHTML,
+        nameAxisHTML,
+        renderValueHTML,
     };
 })();
