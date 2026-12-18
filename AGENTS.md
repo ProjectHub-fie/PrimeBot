@@ -45,6 +45,23 @@ guide: `docs/DEPLOYMENT.md`.
   `deploy-production.yml` must not come back: either one can register a release
   or start a rollout on its own, which is the duplication this consolidation
   removed. `scripts/validate-deployment-config.js` fails if they exist.
+- **`DEPLOY_CONTROL_URL` is a repository VARIABLE and is required.** RELEASE
+  runs outside the `production` environment, so the `NODE_SNx_DEPLOY_URL`
+  secrets are blank there; nothing can derive the receiver address. Set it to
+  one node's receiver or all three comma-separated (`deploy-control.js` tries
+  them in order — every node shares the same registry). RELEASE resolves and
+  validates it **before** tagging, so a missing/malformed value fails before it
+  creates a tag nobody can deploy. The error prints the exact
+  `gh variable set` command and the `POST /deploy/prepare` endpoint. RELEASE
+  still never holds `DEPLOYMENT_WEBHOOK_SECRET`, `approve`, or the rollout.
+- **The control API is the node receiver, not the dashboard.** `deploy/receiver.js`
+  (opt-in `DEPLOYMENT_ENABLED`) serves `POST /deploy/prepare` (control secret),
+  `GET /deploy/release` (control secret), `POST /deploy/approve` and `POST /deploy`
+  (webhook secret), backed by `bot_deployment_release` on the SEASON pool. The
+  dashboard's `/api/deployment` is read-only.
+- **DEPLOYMENT must not read RELEASE's `$RUNNER_TEMP`.** The idempotent
+  re-registration after approval omits `--manifest`: the manifest file lives on
+  the RELEASE runner, and the receiver preserves the stored manifest.
 - **One job, one approval.** The deploy workflow is deliberately a single job:
   GitHub evaluates environment protection per job, so a second job referencing
   `production` would prompt for approval twice.
@@ -2422,8 +2439,20 @@ single-active lease is bypassed entirely when sharding is on.
   duplicated). A node that owns no shards stands by (heartbeating, re-claiming
   every heartbeat) instead of crashing or exiting.
 - **Telemetry** rides the existing heartbeat row (`bot_node_status`):
-  `shard_ids`, `shard_ready`, `shard_total`, `started_at`, `cpu_pct`, `ram_mb`,
-  `ram_total_mb`, `pid`, `version`. `nodeFailover.setShardProvider()` feeds it.
+  `shard_ids`, `shard_ready`, `shard_ready_ids`, `shard_total`, `shard_timing`,
+  `started_at`, `cpu_pct`, `ram_mb`, `ram_total_mb`, `pid`, `version`.
+  `nodeFailover.setShardProvider()` feeds it.
+- **NULL telemetry is not an outage.** `dashboard/db.js` `toShardIdArray()`
+  preserves `null` ("never published") separately from `[]` ("published:
+  nothing ready"); collapsing them made every guild on a node deployed before
+  the telemetry columns look `shard_not_ready` — 0 online / all offline on
+  `/stats`. When per-shard readiness is missing, `guildStatus.js` falls back to
+  the node's own `guild_count`: if it cached every guild assigned to it
+  (`>= assigned`, `active != false`) the guilds are **online** with reason
+  `guild_cache_complete` / `confidence: inferred`; otherwise **unknown** — never
+  offline. An explicit `shard_ready_ids: []` still means a real outage.
+  `timingSource` is `nodes` when the fleet published runtime timing, `config`
+  when the dashboard fell back to its resolved configuration.
 - **Role is derived from shard ownership**, not from a lease:
   `statusWorker.evaluateState` treats any node with `shardsTotal > 0` as active,
   so three healthy nodes are all Active. The gateway/bot components aggregate

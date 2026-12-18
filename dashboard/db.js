@@ -4415,16 +4415,21 @@ const NODE_ROLES = ['sn1', 'sn2', 'sn3'];
 
 /** pg returns JSONB already parsed; tolerate a string from an older driver. */
 function toShardIdArray(value) {
+    // NULL means "this node has never published shard telemetry" and must stay
+    // distinct from `[]` ("published: serves no shards"). Collapsing NULL to an
+    // empty array made every guild on a pre-upgrade node look `shard_not_ready`.
+    if (value == null) return null;
     if (Array.isArray(value)) return value.map(Number).filter(Number.isInteger);
     if (typeof value === 'string') {
         try {
             const parsed = JSON.parse(value);
-            return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isInteger) : [];
+            if (parsed == null) return null;
+            return Array.isArray(parsed) ? parsed.map(Number).filter(Number.isInteger) : null;
         } catch (_) {
-            return [];
+            return null;
         }
     }
-    return [];
+    return null;
 }
 
 async function ensureNodeStatusTables() {
@@ -4598,6 +4603,7 @@ async function getNodeStats() {
         nodes: rows.map(row => ({
             role: String(row.role || '').toLowerCase(),
             nodeName: row.node_name,
+            active: row.active === true,
             ageMs: row.age_ms == null ? null : Math.round(Number(row.age_ms)),
             shardIds: toShardIdArray(row.shard_ids),
             shardReady: row.shard_ready == null ? null : Number(row.shard_ready),
@@ -4635,6 +4641,19 @@ async function getNodeStats() {
         stale: Number(leaseRow.age_ms || Infinity) > staleAfterMs,
     } : null;
 
+    let timingFallback = null;
+    if (!fleet.timing) {
+        try {
+            const resolved = require('../utils/sharding/config').resolveShardConfig({
+                ...process.env,
+                ...(shardCount > 0 ? { SHARD_COUNT: String(shardCount) } : {}),
+            });
+            timingFallback = resolved && resolved.timing ? resolved.timing : null;
+        } catch (_) {
+            timingFallback = null;
+        }
+    }
+
     return {
         // `nodes` stays the canonical API field; each entry now also carries the
         // user-facing `label` ("Cluster 1"…), shard ownership and telemetry.
@@ -4656,8 +4675,11 @@ async function getNodeStats() {
         lease,
         thresholdMs: staleAfterMs,
         // Effective runtime timing (published by the nodes) with a config
-        // fallback so the dashboard always shows something truthful.
-        timing: fleet.timing || (resolvedShardConfig && resolvedShardConfig.enabled ? resolvedShardConfig.timing : null),
+        // fallback so the dashboard always shows something truthful. The
+        // dashboard may not carry SHARD_COUNT, so re-resolve with the count the
+        // nodes themselves reported before falling back to "unavailable".
+        timing: fleet.timing || timingFallback,
+        timingSource: fleet.timing ? 'nodes' : (timingFallback ? 'config' : null),
         generatedAt: fleet.generatedAt,
     };
 }
@@ -5139,6 +5161,8 @@ module.exports = {
     isTicketNameConflict,
     uniqueCloneName,
     normalizeTicketPanel,
+    // Shard telemetry normalisation (NULL must stay distinct from []).
+    toShardIdArray,
     // YouTube Notifications (Creator Hub)
     getYoutubePool,
     ensureYoutubeTables,

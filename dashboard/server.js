@@ -118,6 +118,7 @@ function buildFleetGuildReport(stats = {}, guildIds = [], opts = {}) {
         ...report,
         shardCount,
         timing: timing ? timingSummary(timing) : null,
+        timingSource: stats.timingSource || (timing ? 'nodes' : null),
     };
 }
 
@@ -640,6 +641,7 @@ app.get('/api/status/fleet', async (req, res) => {
         res.json({
             shardCount: report.shardCount,
             timing: report.timing,
+            timingSource: report.timingSource,
             nodes: report.nodes.map(n => ({
                 role: n.role,
                 label: n.label,
@@ -657,6 +659,9 @@ app.get('/api/status/fleet', async (req, res) => {
                 guildsOnline: n.guildsOnline,
                 guildsOffline: n.guildsOffline,
                 guildsUnknown: n.guildsUnknown,
+                guildsInferred: n.guildsInferred,
+                shardsInferred: n.shardsInferred,
+                incorrectClassifications: n.incorrectClassifications,
                 lastHeartbeatAgeMs: n.lastHeartbeatAgeMs,
                 lastHeartbeat: n.lastHeartbeat,
                 generation: n.generation,
@@ -693,6 +698,7 @@ app.get('/api/status/fleet/guilds', requireAuth, async (req, res) => {
         res.json({
             shardCount: report.shardCount,
             timing: report.timing,
+            timingSource: report.timingSource,
             nodes: report.nodes,
             totals: report.totals,
             guilds: manageable.map(g => {

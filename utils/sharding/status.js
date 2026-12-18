@@ -169,6 +169,9 @@ function describeFleet({
             role,
             label: clusterLabel(role, index),
             nodeName: node?.nodeName || null,
+            // The node's own "I serve at least one shard" flag. Used only as
+            // corroboration when per-shard readiness is not published.
+            active: node?.active == null ? null : Boolean(node.active),
             health,
             healthLabel: HEALTH_LABELS[health],
             roleLabel: ROLE_LABELS[role_],

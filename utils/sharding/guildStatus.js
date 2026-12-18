@@ -144,16 +144,37 @@ function buildOwnership({ assignments = [], nodes = new Map() } = {}) {
 }
 
 /**
+ * Fallback evidence when a node has not published per-shard readiness.
+ *
+ * The node's own guild cache is written from `client.guilds.cache.size` on the
+ * same heartbeat. If it holds at least as many guilds as the registry assigns
+ * to that node, the gateway delivered every one of them — so the guilds are
+ * reachable even though we cannot see WHICH shard is READY. This is an
+ * INFERENCE (`guild_cache_complete`), never reported as a direct observation,
+ * and it is refused when the node says it is not serving or the cache is short.
+ */
+function guildCacheComplete(node, assignedGuildCount) {
+    if (!node) return false;
+    if (node.active === false) return false;
+    const cached = num(node.guildCount);
+    const assigned = num(assignedGuildCount);
+    if (cached == null || assigned == null || assigned <= 0) return false;
+    return cached >= assigned;
+}
+
+/**
  * Classify one guild.
  *
  * status: online | offline | unknown
- * reason: ready | owner_offline | shard_not_ready | shard_unowned |
- *         shard_readiness_unknown | shard_count_unknown | invalid_guild_id
+ * reason: ready | guild_cache_complete | owner_offline | shard_not_ready |
+ *         shard_unowned | shard_readiness_unknown | shard_count_unknown |
+ *         invalid_guild_id
  */
 function classifyGuild(guildId, {
     shardCount = 0,
     nodes = new Map(),
     ownerByShard = new Map(),
+    assignedGuildCounts = null,
     failureTimeoutMs = 45000,
 } = {}) {
     const id = String(guildId);
@@ -180,14 +201,36 @@ function classifyGuild(guildId, {
         return { ...base, status: 'offline', online: false, reason: 'owner_offline' };
     }
     if (ready === false) {
-        return { ...base, status: 'offline', online: false, reason: 'shard_not_ready' };
+        return { ...base, status: 'offline', online: false, reason: 'shard_not_ready', confidence: 'observed' };
     }
     if (ready == null) {
-        // The owner is alive but did not publish which shard is ready. This is
+        // The owner is alive but did not publish which shard is ready. Its
+        // complete guild cache is corroborating evidence; without it this is
         // missing information, not proof of a fault.
+        const assigned = assignedGuildCounts instanceof Map
+            ? assignedGuildCounts.get(owner.role)
+            : null;
+        if (guildCacheComplete(node, assigned)) {
+            return {
+                ...base, status: 'online', online: true,
+                reason: 'guild_cache_complete', confidence: 'inferred',
+            };
+        }
         return { ...base, status: 'unknown', online: null, reason: 'shard_readiness_unknown' };
     }
-    return { ...base, status: 'online', online: true, reason: 'ready' };
+    return { ...base, status: 'online', online: true, reason: 'ready', confidence: 'observed' };
+}
+
+/** Guilds per owner role, for the cache-completeness fallback. */
+function assignedCountsByRole(guildIds, { shardCount, ownerByShard }) {
+    const counts = new Map();
+    for (const guildId of guildIds || []) {
+        const shardId = shardIdFor(String(guildId), shardCount);
+        const owner = shardId == null ? null : ownerByShard.get(shardId);
+        if (!owner) continue;
+        counts.set(owner.role, (counts.get(owner.role) || 0) + 1);
+    }
+    return counts;
 }
 
 function classifyGuilds({ guildIds = [], ...ctx } = {}) {
@@ -195,7 +238,10 @@ function classifyGuilds({ guildIds = [], ...ctx } = {}) {
     const { ownerByShard, duplicates } = ctx.ownerByShard
         ? { ownerByShard: ctx.ownerByShard, duplicates: [] }
         : buildOwnership({ assignments: ctx.assignments, nodes });
-    const rows = (guildIds || []).map(guildId => classifyGuild(guildId, { ...ctx, nodes, ownerByShard }));
+    const assignedGuildCounts = assignedCountsByRole(guildIds, { shardCount: ctx.shardCount, ownerByShard });
+    const rows = (guildIds || []).map(guildId => classifyGuild(guildId, {
+        ...ctx, nodes, ownerByShard, assignedGuildCounts,
+    }));
     return { guilds: rows, ownerByShard, duplicates };
 }
 
@@ -221,10 +267,16 @@ function buildNodeGuildReport({
     const byRole = nodes instanceof Map ? nodes : indexNodes(nodes);
     const { ownerByShard, duplicates } = buildOwnership({ assignments, nodes: byRole });
     const actualMembers = actualMemberIds ? new Set([...actualMemberIds].map(String)) : null;
+    const assignedGuildCounts = assignedCountsByRole(
+        (guilds || []).map(entry => String(typeof entry === 'object' && entry !== null ? entry.id : entry)),
+        { shardCount, ownerByShard },
+    );
 
     const classified = (guilds || []).map(entry => {
         const guildId = String(typeof entry === 'object' && entry !== null ? entry.id : entry);
-        const result = classifyGuild(guildId, { shardCount, nodes: byRole, ownerByShard, failureTimeoutMs });
+        const result = classifyGuild(guildId, {
+            shardCount, nodes: byRole, ownerByShard, assignedGuildCounts, failureTimeoutMs,
+        });
         const reportedValue = reported instanceof Map
             ? reported.get(guildId)
             : (reported ? reported[guildId] : undefined);
@@ -254,7 +306,9 @@ function buildNodeGuildReport({
         const online = assigned.filter(g => g.status === 'online');
         const offline = assigned.filter(g => g.status === 'offline');
         const unknown = assigned.filter(g => g.status === 'unknown');
+        const inferred = assigned.filter(g => g.reason === 'guild_cache_complete');
         const incorrect = assigned.filter(g => g.incorrect === true);
+        const cacheComplete = guildCacheComplete(node, assigned.length);
         const stableAge = num(node && node.stableSinceAgeMs);
         const recovering = Boolean(node) && health !== 'offline' && health !== 'never'
             && stableAge != null && stableAge < recoveryStabilityMs;
@@ -263,6 +317,8 @@ function buildNodeGuildReport({
         else if (health === 'never' || health === 'offline') failoverStatus = 'offline';
         else if (recovering) failoverStatus = 'recovering';
         else if (ownedShards.length === 0) failoverStatus = 'standby';
+        else if (unknownShards.length === ownedShards.length && cacheComplete) failoverStatus = 'serving';
+        else if (unknownShards.length === ownedShards.length) failoverStatus = 'unknown';
         else if (unhealthyShards.length > 0 || unknownShards.length > 0) failoverStatus = 'degraded';
         else failoverStatus = 'serving';
 
@@ -292,7 +348,14 @@ function buildNodeGuildReport({
             guildsOnline: online.length,
             guildsOffline: offline.length,
             guildsUnknown: unknown.length,
-            incorrectClassifications: incorrect.length,
+            // Online from the owner's complete guild cache rather than an
+            // observed per-shard READY. Exposed so the dashboard can say so.
+            guildsInferred: inferred.length,
+            shardsInferred: unknownShards.length === ownedShards.length && cacheComplete,
+            // Only defined when the caller supplied both the displayed
+            // presence and the real membership. Otherwise it is unknown, and
+            // reporting 0 would claim a correctness check that never ran.
+            incorrectClassifications: actualMembers ? incorrect.length : null,
             lastHeartbeatAgeMs: node ? num(node.ageMs) : null,
             lastHeartbeat: node ? node.lastHeartbeat || null : null,
             shardReady: node ? num(node.shardReady) : null,
@@ -307,7 +370,8 @@ function buildNodeGuildReport({
         online: classified.filter(g => g.status === 'online').length,
         offline: classified.filter(g => g.status === 'offline').length,
         unknown: classified.filter(g => g.status === 'unknown').length,
-        incorrect: classified.filter(g => g.incorrect === true).length,
+        inferred: classified.filter(g => g.reason === 'guild_cache_complete').length,
+        incorrect: actualMembers ? classified.filter(g => g.incorrect === true).length : null,
         duplicates: duplicates.length,
         shards: Number(shardCount) || 0,
     };
@@ -371,6 +435,8 @@ module.exports = {
     indexNodes,
     nodeHealth,
     shardReadiness,
+    guildCacheComplete,
+    assignedCountsByRole,
     buildOwnership,
     classifyGuild,
     classifyGuilds,

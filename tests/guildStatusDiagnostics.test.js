@@ -20,8 +20,9 @@ const Module = require('module');
 const { shardIdFor } = require('../utils/sharding/visibility');
 const {
     classifyGuild, classifyGuilds, buildNodeGuildReport, nodeHealth,
-    shardReadiness, timingSummary,
+    shardReadiness, timingSummary, guildCacheComplete,
 } = require('../utils/sharding/guildStatus');
+const { toShardIdArray } = require('../dashboard/db');
 const { resolveShardConfig } = require('../utils/sharding/config');
 
 const SHARDS = 12;
@@ -167,6 +168,98 @@ test('the per-node report separates assigned / online / offline guilds and count
     assert.equal(sn1.failoverStatus, 'serving');
     assert.equal(sn2.failoverStatus, 'degraded');
     assert.equal(sn3.failoverStatus, 'offline');
+});
+
+// ── 1b. pre-upgrade nodes: NULL telemetry is not "offline" ────────────────
+
+/** The shape a node deployed before shard telemetry existed writes. */
+function preUpgradeNode(overrides = {}) {
+    return {
+        role: 'sn1', nodeName: 'CloudeWave', ageMs: 5000, active: true,
+        processHealth: 'healthy', shardIds: null, shardReady: null,
+        shardReadyIds: null, shardTotal: null, guildCount: 1,
+        stableSinceAgeMs: 120000, ...overrides,
+    };
+}
+
+test('NULL shard telemetry stays NULL, not an empty READY list', () => {
+    assert.equal(toShardIdArray(null), null, 'never published is not "nothing ready"');
+    assert.equal(toShardIdArray(undefined), null);
+    assert.deepEqual(toShardIdArray('[]'), [], 'an explicit empty list is preserved');
+    assert.deepEqual(toShardIdArray([0, 2]), [0, 2]);
+    assert.equal(toShardIdArray('not json'), null);
+});
+
+test('a pre-upgrade node with a complete guild cache is online by inference', () => {
+    const g0 = guildForShard(0);
+    const report = buildNodeGuildReport({
+        nodes: [preUpgradeNode({ guildCount: 1 })],
+        assignments: [{ shardId: 0, ownerRole: 'sn1', preferredRole: 'sn1', epoch: 1, ageMs: 2000 }],
+        guilds: [g0],
+        shardCount: SHARDS,
+        failureTimeoutMs: 60000,
+        recoveryStabilityMs: 60000,
+    });
+    const sn1 = report.nodes.find(n => n.role === 'sn1');
+    assert.equal(sn1.guildsOnline, 1, 'the node cached every guild assigned to it');
+    assert.equal(sn1.guildsOffline, 0, 'missing per-shard data must never be called offline');
+    assert.equal(sn1.guildsInferred, 1);
+    assert.equal(sn1.healthyShards.length, 0, 'no shard was OBSERVED ready');
+    assert.deepEqual(sn1.unknownShards, [0]);
+    assert.equal(sn1.shardsInferred, true);
+    assert.equal(sn1.failoverStatus, 'serving', 'a complete cache is serving evidence');
+    assert.equal(sn1.incorrectClassifications, null, 'no audit inputs means unknown, not zero');
+    assert.equal(report.guilds[0].reason, 'guild_cache_complete');
+    assert.equal(report.guilds[0].confidence, 'inferred');
+    assert.equal(report.totals.inferred, 1);
+});
+
+test('a pre-upgrade node with a short guild cache is unknown, never offline', () => {
+    const g0 = guildForShard(0), g1 = guildForShard(1);
+    const report = buildNodeGuildReport({
+        nodes: [preUpgradeNode({ guildCount: 1 })],
+        assignments: [
+            { shardId: 0, ownerRole: 'sn1', preferredRole: 'sn1', epoch: 1, ageMs: 2000 },
+            { shardId: 1, ownerRole: 'sn1', preferredRole: 'sn1', epoch: 1, ageMs: 2000 },
+        ],
+        guilds: [g0, g1],
+        shardCount: SHARDS,
+        failureTimeoutMs: 60000,
+        recoveryStabilityMs: 60000,
+    });
+    const sn1 = report.nodes.find(n => n.role === 'sn1');
+    assert.equal(sn1.guildsAssigned, 2);
+    assert.equal(sn1.guildsOnline, 0);
+    assert.equal(sn1.guildsOffline, 0, 'a short cache is not proof of an outage');
+    assert.equal(sn1.guildsUnknown, 2);
+    assert.equal(sn1.failoverStatus, 'unknown');
+});
+
+test('an explicit empty READY list is still an observed outage', () => {
+    const g0 = guildForShard(0);
+    const report = buildNodeGuildReport({
+        nodes: [preUpgradeNode({ shardIds: [0], shardReadyIds: [], shardReady: 0, shardTotal: 1 })],
+        assignments: [{ shardId: 0, ownerRole: 'sn1', preferredRole: 'sn1', epoch: 1, ageMs: 2000 }],
+        guilds: [g0],
+        shardCount: SHARDS,
+        failureTimeoutMs: 60000,
+        recoveryStabilityMs: 60000,
+    });
+    const sn1 = report.nodes.find(n => n.role === 'sn1');
+    assert.equal(sn1.guildsOffline, 1);
+    assert.equal(sn1.guildsInferred, 0);
+    assert.deepEqual(sn1.unhealthyShards, [0]);
+    assert.equal(sn1.failoverStatus, 'degraded');
+    assert.equal(report.guilds[0].reason, 'shard_not_ready');
+    assert.equal(report.guilds[0].confidence, 'observed');
+});
+
+test('guildCacheComplete refuses a node that says it is not serving', () => {
+    assert.equal(guildCacheComplete({ active: false, guildCount: 10 }, 5), false);
+    assert.equal(guildCacheComplete({ active: true, guildCount: 10 }, 5), true);
+    assert.equal(guildCacheComplete({ active: true, guildCount: 4 }, 5), false);
+    assert.equal(guildCacheComplete({ active: true, guildCount: null }, 5), false);
+    assert.equal(guildCacheComplete({ active: true, guildCount: 10 }, 0), false);
 });
 
 // ── 2. timing ──────────────────────────────────────────────────────────────
@@ -448,5 +541,42 @@ test('/api/status/fleet exposes per-node owned/healthy/guild counts and runtime 
     assert.equal(body.totals.offline, 2);
     assert.equal(body.timing.heartbeatMs, 30000);
     assert.equal(body.timing.reclaimAfterMs, 60000);
+    assert.equal(body.timingSource, 'nodes');
     assert.equal(body.guildListAvailable, true);
+    assert.equal(sn1.incorrectClassifications, null,
+        'no audit inputs means the correctness check is unknown, not 0');
+});
+
+test('/api/status/fleet infers online from a complete cache on a pre-upgrade node', async () => {
+    const g0 = guildForShard(0);
+    nodeStatsFixture = {
+        nodes: [{
+            role: 'sn1', label: 'Cluster 1', nodeName: 'CloudeWave', ageMs: 5000,
+            active: true, health: 'online',
+            // Exactly what a node deployed before shard telemetry writes.
+            shardIds: null, shardReady: null, shardReadyIds: null, shardTotal: null,
+            guildCount: 1, stableSinceAgeMs: 120000, lastHeartbeat: new Date().toISOString(),
+        }],
+        assignments: [{ shardId: 0, ownerRole: 'sn1', preferredRole: 'sn1', epoch: 1, ageMs: 2000 }],
+        shardCount: SHARDS,
+        thresholdMs: 60000,
+        timing: resolveShardConfig({ SHARD_COUNT: String(SHARDS) }).timing,
+        timingSource: 'config',
+        lease: null,
+    };
+    behavior.botGuilds = [{ id: g0 }];
+
+    const body = JSON.parse((await get('/api/status/fleet')).body);
+    const sn1 = body.nodes.find(n => n.role === 'sn1');
+    assert.equal(sn1.guildsAssigned, 1);
+    assert.equal(sn1.guildsOnline, 1, 'a complete guild cache is online evidence');
+    assert.equal(sn1.guildsOffline, 0, 'missing shard telemetry must not read as offline');
+    assert.equal(sn1.guildsInferred, 1);
+    assert.equal(sn1.shardsInferred, true);
+    assert.equal(sn1.failoverStatus, 'serving');
+    assert.equal(body.totals.online, 1);
+    assert.equal(body.totals.offline, 0);
+    assert.equal(body.totals.inferred, 1);
+    assert.equal(body.timingSource, 'config',
+        'configured timing is labelled, never presented as the nodes runtime values');
 });

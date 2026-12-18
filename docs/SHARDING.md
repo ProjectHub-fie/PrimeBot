@@ -157,13 +157,22 @@ and the API:
 - an owner that is fresh but whose shard is not READY gives **offline**
   (`shard_not_ready`) — this is the "Discord shows the bot online, commands do
   not answer" state;
+- a node that has never published shard telemetry (`shard_ready_ids` NULL, as
+  opposed to `[]` = "published, nothing ready") is **never** treated as
+  offline. If its own guild cache holds every guild the registry assigns to it
+  (`guild_count >= assigned`, `active != false`), its guilds are **online** with
+  reason `guild_cache_complete` and `confidence: inferred`; otherwise they are
+  **unknown**. This is the pre-upgrade fallback: a deployed node older than the
+  telemetry columns must not turn every guild red.
 - anything the telemetry cannot answer (unowned shard, no `SHARD_COUNT`, a
   legacy row with only a ready COUNT) is **unknown**, never offline and never
   online.
 
 `GET /api/status/fleet` returns the per-node table (owned / healthy / unhealthy
-shards, assigned / online / offline guilds, last heartbeat, failover status) and
-the effective runtime `timing`. `GET /api/status/fleet/guilds` adds the
+shards, assigned / online / offline / inferred guilds, last heartbeat, failover
+status) and the effective `timing` with `timingSource` (`nodes` = published by
+the nodes, `config` = the dashboard's resolved configuration because the nodes
+have not published theirs). `GET /api/status/fleet/guilds` adds the
 per-guild rows for the caller's manageable guilds, including whether the
 dashboard's presence answer disagreed with the authoritative bot guild list.
 

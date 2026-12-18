@@ -93,11 +93,11 @@
         }
     }
 
-    function renderTiming(timing) {
+    function renderTiming(timing, source) {
         const note = el('fleet-timing-note');
         if (!note) return;
         if (!timing) {
-            note.textContent = 'Failover timing is not published by the nodes yet.';
+            note.textContent = 'Failover timing is not available yet.';
             return;
         }
         const parts = [
@@ -109,19 +109,26 @@
             `worst case ${seconds(timing.worstCaseFailoverMs)}`,
             `recovery stability ${seconds(timing.recoveryStabilityMs)}`,
         ];
-        note.textContent = `Effective runtime timing — ${parts.join(' · ')}.`;
+        const prefix = source === 'config'
+            ? 'Configured timing (the nodes have not published their runtime values yet)'
+            : 'Effective runtime timing';
+        note.textContent = `${prefix} — ${parts.join(' · ')}.`;
     }
 
     function render(payload) {
         const sub = el('fleet-guilds-sub');
         renderNodes(payload.nodes);
-        renderTiming(payload.timing);
+        renderTiming(payload.timing, payload.timingSource);
         if (sub) {
             const totals = payload.totals || {};
             if (payload.guildListAvailable === false) {
                 sub.textContent = 'Guild counts unavailable (Discord REST list could not be read).';
             } else {
-                sub.textContent = `${fmt(totals.guilds)} guilds · ${fmt(totals.online)} online · ${fmt(totals.offline)} offline · ${fmt(totals.unknown)} unknown`;
+                const inferred = Number(totals.inferred) || 0;
+                const inferredNote = inferred > 0
+                    ? ` · ${fmt(inferred)} online inferred from the owner's complete guild cache`
+                    : '';
+                sub.textContent = `${fmt(totals.guilds)} guilds · ${fmt(totals.online)} online · ${fmt(totals.offline)} offline · ${fmt(totals.unknown)} unknown${inferredNote}`;
             }
         }
     }
