@@ -479,16 +479,17 @@ test('the documented timing is the timing the code uses', () => {
     env.SHARD_COUNT = '12';
     const config = resolveShardConfig(env, { role: 'sn1' });
 
-    assert.equal(config.timing.heartbeatMs, 15000);
-    assert.equal(config.timing.failureTimeoutMs, 45000);
+    assert.equal(config.timing.heartbeatMs, 30000, 'the published heartbeat is the 30s failover loop');
+    assert.equal(config.timing.shardHeartbeatMs, 15000, 'the shard-only standby cadence is still configurable');
+    assert.equal(config.timing.failureTimeoutMs, 60000);
     assert.equal(config.timing.leaseMs, 60000);
     assert.equal(config.timing.reconcileIntervalMs, 10000);
     assert.equal(config.timing.recoveryStabilityMs, 60000);
     assert.equal(config.timing.recoveryBatch, 2);
     assert.equal(config.timing.gatewayLostTimeoutMs, 90000);
     assert.deepEqual(config.timing.warnings, [], 'the shipped values are internally consistent');
-    // Detection happens before the lease lapses, and the lease outlives two beats.
-    assert.ok(config.timing.failureTimeoutMs < config.timing.leaseMs);
+    // Detection happens no later than the lease, and the lease outlives two beats.
+    assert.ok(config.timing.failureTimeoutMs <= config.timing.leaseMs);
     assert.ok(config.timing.leaseMs >= config.timing.heartbeatMs * 2);
     assert.equal(config.timing.reclaimAfterMs, config.timing.leaseMs);
 });
@@ -498,7 +499,7 @@ test('an inconsistent timing configuration is reported, not silently accepted', 
         { SHARD_COUNT: '12', SHARD_HEARTBEAT_INTERVAL_MS: '20000', SHARD_FAILURE_TIMEOUT_MS: '5000' },
         { role: 'sn1' },
     );
-    assert.equal(tooFast.timing.failureTimeoutMs, 40000, 'raised to two beats');
+    assert.equal(tooFast.timing.failureTimeoutMs, 60000, 'raised to two published (30s) beats');
     assert.ok(tooFast.timing.warnings.some(w => /shorter than two heartbeats/.test(w)));
 
     const slow = resolveShardConfig(

@@ -98,17 +98,24 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
     const reassignPolicy = REASSIGN_POLICIES.includes(rawPolicy) ? rawPolicy : DEFAULTS.reassignPolicy;
     const leaseMs = Math.max(5000, toInt(env.SHARD_LEASE_MS, DEFAULTS.leaseMs));
     const heartbeatMs = Math.max(5000, toInt(env.SHARD_HEARTBEAT_INTERVAL_MS, DEFAULTS.heartbeatMs));
+    // The active-active node heartbeat loop is nodeFailover's loop, whose cadence
+    // is FAILOVER_HEARTBEAT_INTERVAL_MS (30s by default). SHARD_HEARTBEAT_INTERVAL_MS
+    // only tunes the standby re-claim cadence, so judging "dead" against it would
+    // declare a healthy node dead on ONE missed 30s beat. The failure floor uses
+    // the slower of the two published cadences.
+    const failoverHeartbeatMs = Math.max(5000, toInt(env.FAILOVER_HEARTBEAT_INTERVAL_MS, 30000));
+    const effectiveHeartbeatMs = Math.max(heartbeatMs, failoverHeartbeatMs);
     // A failure timeout shorter than two heartbeat intervals would mark healthy
     // nodes dead on a single dropped beat, so it is raised to that floor. It is
     // deliberately NOT raised to the lease: detection and reclaimability are
     // different things (see timing.reclaimAfterMs).
     const requestedFailureTimeoutMs = toInt(env.SHARD_FAILURE_TIMEOUT_MS, DEFAULTS.failureTimeoutMs)
         || DEFAULTS.failureTimeoutMs;
-    const failureTimeoutMs = Math.max(heartbeatMs * 2, requestedFailureTimeoutMs);
+    const failureTimeoutMs = Math.max(effectiveHeartbeatMs * 2, requestedFailureTimeoutMs);
     const timingWarnings = [];
-    if (requestedFailureTimeoutMs < heartbeatMs * 2) {
+    if (requestedFailureTimeoutMs < effectiveHeartbeatMs * 2) {
         timingWarnings.push(
-            `SHARD_FAILURE_TIMEOUT_MS=${requestedFailureTimeoutMs} is shorter than two heartbeats (${heartbeatMs * 2}ms) — using ${failureTimeoutMs}ms so one dropped beat cannot declare a healthy node dead.`,
+            `SHARD_FAILURE_TIMEOUT_MS=${requestedFailureTimeoutMs} is shorter than two heartbeats (${effectiveHeartbeatMs * 2}ms, heartbeat=${effectiveHeartbeatMs}ms) — using ${failureTimeoutMs}ms so one dropped beat cannot declare a healthy node dead.`,
         );
     }
     if (leaseMs < heartbeatMs * 2) {
@@ -175,7 +182,12 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
         // claimable: the lease must lapse first, even though the node is
         // declared dead earlier.
         timing: {
-            heartbeatMs,
+            // The ACTUAL heartbeat the fleet publishes (the failover loop), plus
+            // the shard-only standby cadence, so a report can never claim 15s
+            // while the nodes beat every 30s.
+            heartbeatMs: effectiveHeartbeatMs,
+            shardHeartbeatMs: heartbeatMs,
+            failoverHeartbeatMs,
             failureTimeoutMs,
             leaseMs,
             reconcileIntervalMs: Math.max(

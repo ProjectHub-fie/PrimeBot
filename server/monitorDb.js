@@ -243,7 +243,17 @@ async function upsertNodePulse(pulse) {
         gatewayConnected = false, gatewayReady = false,
         shardsTotal = 0, shardsReady = 0, shardsActive = 0,
         pid = null, startedAt = null, resource = null, detail = null,
+        shardIds = null, shardReadyIds = null, timing = null,
     } = pulse;
+    // Shard ownership/readiness and the effective timing are diagnostics, so
+    // they ride the existing `detail` JSONB column (no extra schema for the
+    // monitoring pulse table).
+    const mergedDetail = {
+        ...(detail && typeof detail === 'object' ? detail : {}),
+        ...(Array.isArray(shardIds) ? { shardIds } : {}),
+        ...(Array.isArray(shardReadyIds) ? { shardReadyIds } : {}),
+        ...(timing ? { timing } : {}),
+    };
     // A node's identity is its stable node_id (falling back to node_name).
     // Writing the same id from every node is what collapsed the fleet into a
     // single row — callers now supply a per-node id. The row is keyed by
@@ -269,7 +279,7 @@ async function upsertNodePulse(pulse) {
             started_at = EXCLUDED.started_at,
             resource = EXCLUDED.resource,
             detail = EXCLUDED.detail
-    `, [id, id, role, processHealth, gatewayConnected, gatewayReady, shardsTotal, shardsReady, shardsActive, pid, startedAt, resource, detail]);
+    `, [id, id, role, processHealth, gatewayConnected, gatewayReady, shardsTotal, shardsReady, shardsActive, pid, startedAt, resource, mergedDetail]);
 }
 
 async function getNodePulses() {
@@ -292,6 +302,9 @@ async function getNodePulses() {
         shardsTotal: Number(r.shards_total) || 0,
         shardsReady: Number(r.shards_ready) || 0,
         shardsActive: Number(r.shards_active) || 0,
+        shardIds: Array.isArray(r.detail && r.detail.shardIds) ? r.detail.shardIds : null,
+        shardReadyIds: Array.isArray(r.detail && r.detail.shardReadyIds) ? r.detail.shardReadyIds : null,
+        timing: (r.detail && r.detail.timing) || null,
         pid: r.pid != null ? Number(r.pid) : null,
         startedAt: r.started_at,
         resource: r.resource || null,

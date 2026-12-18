@@ -4442,6 +4442,18 @@ async function ensureNodeStatusTables() {
         // (utils/nodeFailover.js). Self-migrate tables created before these existed.
         await p.query(`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS guild_count INTEGER`).catch(() => {});
         await p.query(`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS member_count BIGINT`).catch(() => {});
+        // Shard telemetry: which shards a node serves, which of them are READY,
+        // and the effective failover timing it is running.
+        for (const ddl of [
+            'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_ids JSONB',
+            'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_ready INTEGER',
+            'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_ready_ids JSONB',
+            'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_total INTEGER',
+            'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_timing JSONB',
+            'ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS heartbeat_interval_ms INTEGER',
+        ]) {
+            await p.query(ddl).catch(() => {});
+        }
         await p.query(`
             CREATE TABLE IF NOT EXISTS bot_failover_lock (
                 id INTEGER PRIMARY KEY DEFAULT 1,
@@ -4513,8 +4525,8 @@ async function getNodeStats() {
     const [statusRes, leaseRes, assignRes, eventRes] = await Promise.all([
         p.query(`
             SELECT role, node_name, last_heartbeat, active, guild_count, member_count,
-                   shard_ids, shard_ready, shard_total, started_at, cpu_pct,
-                   ram_mb, ram_total_mb, pid, version, stable_since, max_shards, shard_count,
+                   shard_ids, shard_ready, shard_ready_ids, shard_total, shard_timing, started_at, cpu_pct,
+                   ram_mb, ram_total_mb, pid, version, stable_since, max_shards, shard_count, heartbeat_interval_ms,
                    EXTRACT(EPOCH FROM (NOW() - last_heartbeat)) * 1000 AS age_ms,
                    CASE WHEN started_at IS NULL THEN NULL
                         ELSE EXTRACT(EPOCH FROM (NOW() - started_at)) END AS uptime_s
@@ -4569,8 +4581,18 @@ async function getNodeStats() {
         || Math.max(0, ...rows.map(r => Number(r.shard_count) || 0))
         || (assignments.length ? Math.max(...assignments.map(a => a.shardId)) + 1 : 0)
         || Math.max(0, ...rows.map(r => Number(r.shard_total) || 0));
-    const staleAfterMs = Number(process.env.SHARD_LEASE_MS)
-        || Math.max(90000, ...rows.map(r => (Number(r.heartbeat_interval_ms) || 30000) * 3));
+    // Node health uses the SAME failure timeout the coordinator uses, so the
+    // dashboard cannot declare a node dead before the shard registry does. The
+    // dashboard may not have the shard env vars, in which case fall back to the
+    // published heartbeat cadence (two missed beats, never one).
+    let resolvedShardConfig = null;
+    try {
+        resolvedShardConfig = require('../utils/sharding/config').resolveShardConfig(process.env);
+    } catch (_) { /* config is diagnostic here */ }
+    const staleAfterMs = resolvedShardConfig && resolvedShardConfig.enabled
+        ? resolvedShardConfig.failureTimeoutMs
+        : (Number(process.env.SHARD_LEASE_MS)
+            || Math.max(90000, ...rows.map(r => (Number(r.heartbeat_interval_ms) || 30000) * 3)));
 
     const fleet = describeFleet({
         nodes: rows.map(row => ({
@@ -4579,7 +4601,9 @@ async function getNodeStats() {
             ageMs: row.age_ms == null ? null : Math.round(Number(row.age_ms)),
             shardIds: toShardIdArray(row.shard_ids),
             shardReady: row.shard_ready == null ? null : Number(row.shard_ready),
+            shardReadyIds: toShardIdArray(row.shard_ready_ids),
             shardTotal: row.shard_total == null ? null : Number(row.shard_total),
+            timing: row.shard_timing || null,
             guildCount: row.guild_count == null ? null : Number(row.guild_count),
             memberCount: row.member_count == null ? null : Number(row.member_count),
             uptimeSeconds: row.uptime_s == null ? null : Math.round(Number(row.uptime_s)),
@@ -4631,6 +4655,9 @@ async function getNodeStats() {
         events: shardEvents,
         lease,
         thresholdMs: staleAfterMs,
+        // Effective runtime timing (published by the nodes) with a config
+        // fallback so the dashboard always shows something truthful.
+        timing: fleet.timing || (resolvedShardConfig && resolvedShardConfig.enabled ? resolvedShardConfig.timing : null),
         generatedAt: fleet.generatedAt,
     };
 }

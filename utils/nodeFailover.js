@@ -62,11 +62,25 @@ const FAILOVER_HEARTBEAT_MISSES = Math.max(
 );
 
 // A node that stops heartbeating for this long is unhealthy for shard
-// assignment. Mirrors utils/sharding/config.js SHARD_FAILURE_TIMEOUT_MS.
-const SHARD_FAILURE_TIMEOUT_MS = Math.max(
-    HEARTBEAT_INTERVAL_MS * 2,
-    parseInt(process.env.SHARD_FAILURE_TIMEOUT_MS, 10) || Math.max(HEARTBEAT_INTERVAL_MS * 3, 90000),
-);
+// assignment. This MUST be the same value the shard coordinator uses, because
+// it also decides when a returning node's recovery-stability clock restarts:
+// with a longer value here than in utils/sharding/config.js, a node that was
+// down for (coordinatorTimeout, thisTimeout) would come back "already stable"
+// and reclaim its preferred shards before SHARD_RECOVERY_STABILITY_MS — the
+// exact shard-stealing the recovery window exists to prevent. When sharding is
+// enabled the resolved config is authoritative; otherwise fall back to the
+// legacy single-active value.
+const SHARD_FAILURE_TIMEOUT_MS = (() => {
+    try {
+        const { resolveShardConfig } = require('./sharding/config');
+        const cfg = resolveShardConfig(process.env, { role: NODE_ROLE });
+        if (cfg && cfg.enabled) return cfg.failureTimeoutMs;
+    } catch (_) { /* fall through to the legacy value */ }
+    return Math.max(
+        HEARTBEAT_INTERVAL_MS * 2,
+        parseInt(process.env.SHARD_FAILURE_TIMEOUT_MS, 10) || Math.max(HEARTBEAT_INTERVAL_MS * 3, 90000),
+    );
+})();
 
 /**
  * Cadence to use for the next heartbeat. While the bot is handling Discord
@@ -225,7 +239,15 @@ async function ensureTable() {
     // ready, and what it costs to run.
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_ids JSONB`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_ready INTEGER`);
+    // WHICH shards are READY (not just how many). Without this a dashboard can
+    // only say "2/3 shards ready" and cannot tell whether the guild it is
+    // looking at is on the one shard that is down.
+    await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_ready_ids JSONB`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_total INTEGER`);
+    // The effective failover timing this process is running (lease, heartbeat,
+    // failure timeout, recovery stability). The dashboard reports runtime values
+    // instead of the documented ones.
+    await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS shard_timing JSONB`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS started_at TIMESTAMP`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS cpu_pct NUMERIC`);
     await seasonDb.execute(sql`ALTER TABLE bot_node_status ADD COLUMN IF NOT EXISTS ram_mb INTEGER`);
@@ -293,14 +315,16 @@ async function writeHeartbeat(role, active) {
     await seasonDb.execute(sql`
         INSERT INTO bot_node_status (
             role, node_name, last_heartbeat, active, guild_count, member_count, heartbeat_interval_ms,
-            shard_ids, shard_ready, shard_total, started_at, cpu_pct, ram_mb, ram_total_mb, pid, version,
+            shard_ids, shard_ready, shard_ready_ids, shard_total, shard_timing, started_at, cpu_pct, ram_mb, ram_total_mb, pid, version,
             stable_since, max_shards, shard_count, commit_sha, release_id
         )
         VALUES (
             ${role}, ${NODE_NAME}, NOW(), ${active}, ${guildCount}, ${memberCount}, ${intervalMs},
             ${shard && shard.shardIds ? JSON.stringify(shard.shardIds) : null}::jsonb,
             ${shard ? shard.shardReady ?? null : null},
+            ${shard && Array.isArray(shard.shardReadyIds) ? JSON.stringify(shard.shardReadyIds) : null}::jsonb,
             ${shard ? shard.shardTotal ?? null : null},
+            ${shard && shard.timing ? JSON.stringify(shard.timing) : null}::jsonb,
             ${shard && shard.startedAt ? shard.startedAt : null},
             ${shard ? shard.cpuPercent ?? null : null},
             ${shard ? shard.ramMB ?? null : null},
@@ -322,7 +346,9 @@ async function writeHeartbeat(role, active) {
             heartbeat_interval_ms = EXCLUDED.heartbeat_interval_ms,
             shard_ids = EXCLUDED.shard_ids,
             shard_ready = EXCLUDED.shard_ready,
+            shard_ready_ids = EXCLUDED.shard_ready_ids,
             shard_total = EXCLUDED.shard_total,
+            shard_timing = EXCLUDED.shard_timing,
             started_at = EXCLUDED.started_at,
             cpu_pct = EXCLUDED.cpu_pct,
             ram_mb = EXCLUDED.ram_mb,

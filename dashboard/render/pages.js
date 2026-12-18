@@ -258,6 +258,28 @@ function statsPage({ user } = {}) {
       </div>
     </div>
 
+    <div class="stats-band fleet-guilds-band" id="fleet-guilds-band" aria-live="polite">
+      <div class="stats-band-head">
+        <span class="stats-band-title">Cluster guild status</span>
+        <span class="stats-band-sub" id="fleet-guilds-sub">Loading per-node guild status…</span>
+      </div>
+      <div class="fleet-nodes-wrap">
+        <table class="fleet-table fleet-guilds-table">
+          <thead>
+            <tr>
+              <th>Node</th><th>Health</th><th>Owned shards</th><th>Healthy</th><th>Unhealthy</th>
+              <th>Guilds</th><th>Online</th><th>Offline</th><th>Incorrect</th>
+              <th>Last heartbeat</th><th>Failover</th>
+            </tr>
+          </thead>
+          <tbody id="fleet-guilds-body">
+            <tr><td colspan="11" class="fleet-guilds-empty">Loading…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="deploy-note" id="fleet-timing-note"></p>
+    </div>
+
     <div class="stats-band deploy-band" id="deploy-band" hidden aria-live="polite">
       <div class="stats-band-head">
         <span class="stats-band-title">Deployment</span>
@@ -281,7 +303,7 @@ function statsPage({ user } = {}) {
     // login: !user renders the no-nav shell for logged-out visitors (Stats is a
     // public status page, linked from the login screen). tab-status.js must load
     // BEFORE status.js — the board boots the tab indicator with its summary.
-    return render({ title: 'PrimeBot · Stats', body, active: 'stats', scripts: ['/js/tab-status.js', '/js/nodeChart.js', '/js/status.js', '/js/fleet.js', '/js/deployment.js'], user, login: !user });
+    return render({ title: 'PrimeBot · Stats', body, active: 'stats', scripts: ['/js/tab-status.js', '/js/nodeChart.js', '/js/status.js', '/js/fleet.js', '/js/fleet-guilds.js', '/js/deployment.js'], user, login: !user });
 }
 
 // ── Live (split into Polls and Giveaways) ────────────────────────────────────
@@ -318,12 +340,24 @@ function liveGiveawaysPage({ user } = {}) {
 
 // ── Overview (servers) ──────────────────────────────────────────────────────
 
-function guildCardHTML(g, present) {
+function guildStatusOf(g) {
+    if (g && typeof g.botStatus === 'string') return g.botStatus;
+    if (g && g.botPresent === true) return 'present';
+    if (g && g.botPresent === false) return 'absent';
+    return 'unknown';
+}
+
+function guildCardHTML(g, status = 'present') {
     const tags = [];
     tags.push(`<span class="tag prefix">${esc(g.prefix || '$')} prefix</span>`);
-    if (present) {
+    if (status === 'present') {
         tags.push(g.welcomeEnabled ? `<span class="tag on">${svgIcon('hand')} Welcome</span>` : `<span class="tag off">Welcome off</span>`);
         tags.push(g.levelingEnabled ? `<span class="tag on">${svgIcon('trendingUp')} Leveling</span>` : `<span class="tag off">Leveling off</span>`);
+    } else if (status === 'unknown') {
+        // Presence could not be determined (Discord REST failed). Never claim
+        // the bot is absent — that is what moved active guilds into the
+        // "not yet added" list.
+        tags.push(`<span class="tag off">Presence unavailable</span>`);
     } else {
         tags.push(`<span class="tag absent">Bot not added</span>`);
     }
@@ -345,15 +379,18 @@ function guildCardHTML(g, present) {
 }
 
 function overviewPage({ guilds = [], clientId, user } = {}) {
-    const manageable = guilds.filter(g => g.botPresent);
-    const absent = guilds.filter(g => !g.botPresent);
+    // Unknown presence stays in the main grid: hiding a guild because a REST
+    // probe failed is exactly the bug this page used to have.
+    const manageable = guilds.filter(g => guildStatusOf(g) !== 'absent');
+    const absent = guilds.filter(g => guildStatusOf(g) === 'absent');
+    const present = guilds.filter(g => guildStatusOf(g) === 'present');
 
     const statsHTML = `
     <div class="stats">
       <div class="stat"><div class="sv">${guilds.length}</div><div class="sl">Servers you manage</div></div>
-      <div class="stat"><div class="sv">${manageable.length}</div><div class="sl">With PrimeBot</div></div>
-      <div class="stat"><div class="sv">${manageable.filter(g => g.welcomeEnabled).length}</div><div class="sl">Welcome enabled</div></div>
-      <div class="stat"><div class="sv">${manageable.filter(g => g.levelingEnabled).length}</div><div class="sl">Leveling enabled</div></div>
+      <div class="stat"><div class="sv">${present.length}</div><div class="sl">With PrimeBot</div></div>
+      <div class="stat"><div class="sv">${present.filter(g => g.welcomeEnabled).length}</div><div class="sl">Welcome enabled</div></div>
+      <div class="stat"><div class="sv">${present.filter(g => g.levelingEnabled).length}</div><div class="sl">Leveling enabled</div></div>
     </div>`;
 
     let listHTML = '';
@@ -367,12 +404,12 @@ function overviewPage({ guilds = [], clientId, user } = {}) {
       </div>`;
     } else {
         if (manageable.length) {
-            listHTML += `<div class="guild-grid">` + manageable.map(g => guildCardHTML(g, true)).join('') + `</div>`;
+            listHTML += `<div class="guild-grid">` + manageable.map(g => guildCardHTML(g, guildStatusOf(g))).join('') + `</div>`;
         }
         if (absent.length) {
             listHTML += `
         <h3 style="margin:28px 0 12px;font-size:15px;color:var(--text-dim)">PrimeBot not yet added</h3>
-        <div class="guild-grid">` + absent.map(g => guildCardHTML(g, false)).join('') + `</div>`;
+        <div class="guild-grid">` + absent.map(g => guildCardHTML(g, 'absent')).join('') + `</div>`;
         }
     }
 

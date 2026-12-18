@@ -268,8 +268,14 @@ function guildPage({ config = null, selectors = true, roles = 'unassignable', an
             // These are independent of each other, so they run in ONE parallel
             // batch: bot presence, the optional channel/role lookups, the config
             // slices this page renders, and the beta/bypass flags.
-            const [botGuild, channels, guildRoles, configData, betaAccess, bypassGates] = await Promise.all([
+            const [botGuild, botGuildMap, channels, guildRoles, configData, betaAccess, bypassGates] = await Promise.all([
                 discord.getBotGuild(guildId).then(g => ({ guild: g })).catch(err => ({ err })),
+                // Authoritative membership list, used ONLY to recover from a
+                // transient per-guild probe failure. A 429/timeout must not be
+                // reported as "the bot is not in this server".
+                typeof discord.getBotGuildMap === 'function'
+                    ? discord.getBotGuildMap().catch(() => null)
+                    : Promise.resolve(null),
                 selectors
                     ? discord.getGuildChannels(guildId)
                         .then(cs => cs.map(c => ({ id: c.id, name: c.name })))
@@ -291,6 +297,7 @@ function guildPage({ config = null, selectors = true, roles = 'unassignable', an
                 betaGates ? canBypassFeatureGates(req).catch(() => false) : Promise.resolve(false),
             ]);
 
+            let bg = botGuild.guild || null;
             if (botGuild.err) {
                 const err = botGuild.err;
                 if (err.status === 401) {
@@ -303,10 +310,24 @@ function guildPage({ config = null, selectors = true, roles = 'unassignable', an
                     const body = `<div class="card"><div class="alert alert-warn">PrimeBot is not in this server.</div><p>To configure PrimeBot here, add it to your server first.</p><p style="margin-top:16px"><a class="btn btn-primary" href="${invite}" target="_blank" rel="noopener">Invite PrimeBot</a></p><p style="margin-top:12px"><a href="/">← Back to servers</a></p></div>`;
                     return res.status(404).type('html').send(L.render({ title: 'PrimeBot · Not in server', body, user: req.session && req.session.user }));
                 }
-                throw err;
+                // Transient failure (429/5xx/timeout): the bot may well be in
+                // the guild. Recover from the authoritative membership list.
+                const listed = botGuildMap instanceof Map ? botGuildMap.get(String(guildId)) : null;
+                if (listed) {
+                    bg = {
+                        id: listed.id,
+                        name: listed.name,
+                        icon: listed.icon,
+                        owner_id: listed.owner_id || null,
+                        approximate_member_count: listed.approximate_member_count ?? null,
+                    };
+                } else {
+                    // Do NOT claim the bot is absent — report the real problem.
+                    const body = `<div class="card"><div class="alert alert-warn">PrimeBot's status could not be verified right now (${err.status ? `Discord API ${err.status}` : 'Discord unreachable'}). Please retry in a moment.</div><p><a href="/">← Back to servers</a></p></div>`;
+                    return res.status(503).type('html').send(L.render({ title: 'PrimeBot · Temporarily unavailable', body, user: req.session && req.session.user }));
+                }
             }
 
-            const bg = botGuild.guild;
             req.guild = {
                 id: bg.id,
                 name: bg.name,

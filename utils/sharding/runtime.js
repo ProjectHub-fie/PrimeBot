@@ -169,18 +169,27 @@ function createShardRuntime({
             ? target.ws.shards
             : (target && target.shards ? target.shards : null);
         if (!collection || typeof collection[Symbol.iterator] !== 'function') {
-            return { shardIds: [...currentShards], shardReady: 0, shardTotal: currentShards.length };
+            return { shardIds: [...currentShards], shardReady: 0, shardTotal: currentShards.length, shardReadyIds: [] };
         }
         const ids = [];
+        const readyIds = [];
         let ready = 0;
         for (const shard of collection.values()) {
-            ids.push(Number(shard.id));
-            if (Number(shard.status) === 0) ready++;
+            const id = Number(shard.id);
+            ids.push(id);
+            if (Number(shard.status) === 0) {
+                ready++;
+                readyIds.push(id);
+            }
         }
         return {
             shardIds: ids.length ? ids.sort((a, b) => a - b) : [...currentShards],
             shardReady: ready,
             shardTotal: ids.length || currentShards.length,
+            // WHICH shards are READY (not just how many). The dashboard maps a
+            // guild to its shard, so a count alone cannot say whether that
+            // guild is being served.
+            shardReadyIds: readyIds.sort((a, b) => a - b),
         };
     }
 
@@ -195,6 +204,7 @@ function createShardRuntime({
         return {
             shardIds: state.shardIds,
             shardReady: state.shardReady,
+            shardReadyIds: state.shardReadyIds,
             shardTotal: state.shardTotal,
             startedAt: STARTED_AT,
             cpuPercent: cpuPercent(),
@@ -206,6 +216,9 @@ function createShardRuntime({
             shardCount: config.shardCount,
             pid: process.pid,
             version: process.env.npm_package_version || null,
+            // The exact timing this process is using. The dashboard shows the
+            // runtime values instead of the documented ones.
+            timing: config.timing || null,
         };
     }
 

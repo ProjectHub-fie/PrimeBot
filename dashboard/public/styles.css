@@ -5028,6 +5028,24 @@ select:focus {
 .fleet-table td { color: var(--text); font-variant-numeric: tabular-nums; }
 .fleet-table tr:last-child td { border-bottom: 0; }
 .fleet-table .fleet-row-idle td { color: var(--text-faint); }
+/* Cluster guild status: node health must never be inferred from colour alone,
+   so the label text carries the meaning and the colour only reinforces it. */
+.fleet-guilds-band { margin-top: 22px; }
+.fleet-guilds-table .fg-health { font-weight: 700; }
+.fleet-guilds-table .fg-health-online { color: var(--green); }
+.fleet-guilds-table .fg-health-stale { color: var(--yellow); }
+.fleet-guilds-table .fg-health-offline { color: var(--red); }
+.fleet-guilds-table .fg-health-never { color: var(--text-faint); }
+.fleet-guilds-table .fg-incorrect { color: var(--yellow); font-weight: 700; }
+.fleet-guilds-empty { color: var(--text-dim); }
+@media (max-width: 900px) {
+  .fleet-guilds-table th:nth-child(4),
+  .fleet-guilds-table td:nth-child(4),
+  .fleet-guilds-table th:nth-child(5),
+  .fleet-guilds-table td:nth-child(5),
+  .fleet-guilds-table th:nth-child(10),
+  .fleet-guilds-table td:nth-child(10) { display: none; }
+}
 @media (max-width: 640px) {
   .fleet-table th:nth-child(3),
   .fleet-table td:nth-child(3) { display: none; }

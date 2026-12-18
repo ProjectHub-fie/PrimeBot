@@ -69,9 +69,55 @@ async function fetchJson(url, options = {}) {
         err.status = res.status;
         err.body = body;
         err.reason = reason;
+        // Discord's 429 body carries the wait in SECONDS (`retry_after`); the
+        // header is in seconds too. Capturing it lets the caller honour the
+        // server's own backoff instead of hammering the bucket.
+        const retryAfter = body && typeof body === 'object' ? (body.retry_after ?? body.retryAfter) : null;
+        const headerRetry = res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
+        const wait = Number(retryAfter ?? headerRetry);
+        if (Number.isFinite(wait) && wait >= 0) err.retryAfter = wait;
         throw err;
     }
     return body;
+}
+
+/** A failure that says nothing about whether the bot is in the guild. */
+function isTransientDiscordError(err) {
+    if (!err) return false;
+    const status = Number(err.status);
+    // No HTTP status = network error / timeout / DNS — always transient.
+    if (!Number.isFinite(status)) return true;
+    return status === 429 || status >= 500;
+}
+
+/** 403/404 from `GET /guilds/:id` is Discord telling us the bot is not there. */
+function isDefinitiveAbsence(err) {
+    return Boolean(err) && (Number(err.status) === 403 || Number(err.status) === 404);
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * Retry only the failures that are NOT an answer. A 403/404 is a definitive
+ * "the bot is not in this guild" and must never be retried; a 429/5xx/timeout
+ * says nothing and must never be treated as absence.
+ */
+async function fetchJsonWithRetry(url, options = {}, { retries = 2, baseDelayMs = 400, maxDelayMs = 8000 } = {}) {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+            return await fetchJson(url, options);
+        } catch (err) {
+            lastErr = err;
+            if (!isTransientDiscordError(err) || attempt === retries) throw err;
+            const retryAfterMs = Number.isFinite(err.retryAfter) ? err.retryAfter * 1000 : null;
+            const delay = retryAfterMs != null
+                ? Math.min(30000, Math.max(0, retryAfterMs))
+                : Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt));
+            await sleep(delay);
+        }
+    }
+    throw lastErr;
 }
 
 function botHeaders() {
@@ -146,7 +192,54 @@ async function getUserGuilds(accessToken) {
 
 /** Get a single guild's basic info using the bot token. */
 async function getBotGuild(guildId) {
-    return fetchJson(`${API_BASE}/guilds/${guildId}`, { headers: botHeaders() });
+    return fetchJsonWithRetry(`${API_BASE}/guilds/${guildId}`, { headers: botHeaders() });
+}
+
+// ── Bot guild list (authoritative presence for the servers page) ────────────
+//
+// The servers page used to ask `GET /guilds/:id` once per guild (up to 50 in
+// parallel) and treat ANY failure as "the bot is not in this guild". A single
+// 429/5xx/timeout then moved a guild the bot was actively serving into the
+// "PrimeBot not yet added" list. One paginated list call answers presence for
+// every guild from the same authoritative source Discord uses, and a failure
+// is reported as UNKNOWN instead of absence.
+const BOT_GUILD_LIST_TTL_MS = 60_000;
+let _botGuildListCache = { value: null, expiresAt: 0 };
+
+/**
+ * @returns {Promise<Array|null>} every guild the bot is a member of, or `null`
+ * when the list cannot be determined (never an empty array — that would mean
+ * "the bot is in no guilds").
+ */
+async function getBotGuilds({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && Array.isArray(_botGuildListCache.value) && now < _botGuildListCache.expiresAt) {
+        return _botGuildListCache.value;
+    }
+    try {
+        let all = [];
+        let after = '0';
+        for (let i = 0; i < 50; i++) {
+            const url = `${API_BASE}/users/@me/guilds?limit=200${after !== '0' ? `&after=${after}` : ''}`;
+            const page = await fetchJsonWithRetry(url, { headers: botHeaders() });
+            if (!Array.isArray(page) || page.length === 0) break;
+            all = all.concat(page);
+            if (page.length < 200) break;
+            after = page.reduce((m, g) => (g.id > m ? g.id : m), after);
+        }
+        _botGuildListCache = { value: all, expiresAt: now + BOT_GUILD_LIST_TTL_MS };
+        return all;
+    } catch (err) {
+        console.warn('[DASHBOARD] getBotGuilds failed (presence unknown, not absent):', err.message);
+        return null;
+    }
+}
+
+/** Map of guildId -> guild for the bot's memberships, or `null` when unknown. */
+async function getBotGuildMap({ force = false } = {}) {
+    const list = await getBotGuilds({ force });
+    if (!Array.isArray(list)) return null;
+    return new Map(list.map(g => [String(g.id), g]));
 }
 
 /**
@@ -565,6 +658,10 @@ module.exports = {
     getCurrentUser,
     getUserGuilds,
     getBotGuild,
+    getBotGuilds,
+    getBotGuildMap,
+    isTransientDiscordError,
+    isDefinitiveAbsence,
     getBotGuildCount,
     getBotMemberCount,
     getBotSelf,

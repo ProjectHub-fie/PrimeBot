@@ -1,0 +1,379 @@
+/**
+ * Guild reachability + per-node guild accounting — pure, deterministic, no I/O.
+ *
+ * A guild is reachable only when ALL of these hold:
+ *   1. the guild maps to a shard (`shard_id = (guild_id >> 22) % SHARD_COUNT`),
+ *   2. the registry says one node owns that shard,
+ *   3. that node is heartbeating (fresh, not dead),
+ *   4. that node's gateway reports the shard READY.
+ *
+ * Node health alone is NOT evidence that every guild it owns is online: a node
+ * can be online with 0/3 shards READY, and that is exactly the state where
+ * Discord shows the bot as online while commands do not respond in the guilds
+ * on the unready shard.
+ *
+ * The dashboard is a separate process with no gateway, so it classifies from the
+ * heartbeat rows (`bot_node_status`: shard_ids / shard_ready / shard_ready_ids)
+ * plus the ownership registry (`bot_shard_assignment`). A missing fact is
+ * reported as `unknown`, never as `offline`: absence of telemetry is not
+ * evidence that a guild is down.
+ */
+
+const { shardIdFor } = require('./visibility');
+
+const ROLE_ORDER = ['sn1', 'sn2', 'sn3'];
+
+function normalizeRole(role) {
+    return String(role || '').trim().toLowerCase() || null;
+}
+
+function num(value) {
+    if (value == null || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+}
+
+function toShardList(value) {
+    if (!Array.isArray(value)) return [];
+    return value.map(Number).filter(Number.isInteger);
+}
+
+/** Freshest row per role wins (a pre-upgrade deployment can leave an orphan). */
+function indexNodes(nodes = []) {
+    const byRole = new Map();
+    for (const row of nodes || []) {
+        const role = normalizeRole(row && row.role);
+        if (!role) continue;
+        const current = byRole.get(role);
+        const age = num(row.ageMs);
+        if (!current || (age == null ? Infinity : age) < (num(current.ageMs) == null ? Infinity : num(current.ageMs))) {
+            byRole.set(role, { ...row, role });
+        }
+    }
+    return byRole;
+}
+
+/**
+ * `online | stale | offline | never`.
+ * A STALE heartbeat is still online (its data is merely late); it is not an
+ * outage. Only an age beyond the failure timeout is `offline`.
+ */
+function nodeHealth(node, { failureTimeoutMs = 60000 } = {}) {
+    if (!node) return 'never';
+    const age = num(node.ageMs);
+    if (age == null) return 'never';
+    if (age > failureTimeoutMs) return 'offline';
+    if (node.processHealth && ['dead', 'stopped'].includes(node.processHealth)) return 'offline';
+    if (age > failureTimeoutMs / 2) return 'stale';
+    return 'online';
+}
+
+/**
+ * Is one shard READY on the node that owns it?
+ *   true  the node explicitly reported this shard id as READY
+ *   false the node owns the shard but it is not READY
+ *   null  the node did not publish enough information to decide
+ *
+ * `shard_ready_ids` is authoritative when present (even an empty array means
+ * "nothing is ready"). The legacy `shard_ready` count is only used as a
+ * fallback, and only says "all ready" when the ready count covers every owned
+ * shard — a partial count cannot identify WHICH shard is down.
+ */
+function shardReadiness(node, shardId) {
+    if (!node) return null;
+    if (Array.isArray(node.shardReadyIds)) {
+        return toShardList(node.shardReadyIds).includes(Number(shardId));
+    }
+    const owned = toShardList(node.shardIds);
+    if (owned.length && !owned.includes(Number(shardId))) return false;
+    const ready = num(node.shardReady);
+    const total = num(node.shardTotal);
+    if (ready == null) return null;
+    if (total != null && total > 0) {
+        if (ready >= total) return true;
+        return ready > 0 ? null : false;
+    }
+    return ready > 0 ? null : false;
+}
+
+/**
+ * Current owner per shard. The registry wins; a node's published `shard_ids`
+ * fills gaps when the assignment rows are unavailable (e.g. the dashboard read
+ * failed but the heartbeats are fine).
+ */
+function buildOwnership({ assignments = [], nodes = new Map() } = {}) {
+    const ownerByShard = new Map();
+    const duplicates = [];
+    for (const row of assignments || []) {
+        const shardId = Number(row && row.shardId);
+        if (!Number.isInteger(shardId)) continue;
+        const role = normalizeRole(row.ownerRole);
+        if (!role) continue;
+        const existing = ownerByShard.get(shardId);
+        if (existing && existing.role !== role) {
+            duplicates.push({ shardId, roles: [existing.role, role] });
+            continue;
+        }
+        ownerByShard.set(shardId, {
+            shardId,
+            role,
+            source: 'assignment',
+            leaseAgeMs: num(row.ageMs),
+            epoch: num(row.epoch),
+            preferredRole: normalizeRole(row.preferredRole) || role,
+            assignmentReason: row.assignmentReason || null,
+            recoveryStatus: row.recoveryStatus || null,
+        });
+    }
+    for (const [role, node] of nodes.entries()) {
+        for (const shardId of toShardList(node.shardIds)) {
+            if (ownerByShard.has(shardId)) continue;
+            ownerByShard.set(shardId, {
+                shardId,
+                role,
+                source: 'heartbeat',
+                leaseAgeMs: null,
+                epoch: null,
+                preferredRole: role,
+                assignmentReason: null,
+                recoveryStatus: null,
+            });
+        }
+    }
+    return { ownerByShard, duplicates };
+}
+
+/**
+ * Classify one guild.
+ *
+ * status: online | offline | unknown
+ * reason: ready | owner_offline | shard_not_ready | shard_unowned |
+ *         shard_readiness_unknown | shard_count_unknown | invalid_guild_id
+ */
+function classifyGuild(guildId, {
+    shardCount = 0,
+    nodes = new Map(),
+    ownerByShard = new Map(),
+    failureTimeoutMs = 45000,
+} = {}) {
+    const id = String(guildId);
+    const shardId = shardIdFor(id, shardCount);
+    if (shardId == null) {
+        return {
+            guildId: id, shardId: null, ownerRole: null, nodeHealth: 'unknown',
+            status: 'unknown', online: null, ready: null, reason: 'shard_count_unknown',
+        };
+    }
+    const owner = ownerByShard.get(shardId) || null;
+    if (!owner) {
+        return {
+            guildId: id, shardId, ownerRole: null, nodeHealth: 'unknown',
+            status: 'unknown', online: null, ready: null, reason: 'shard_unowned',
+        };
+    }
+    const node = nodes.get(owner.role) || null;
+    const health = nodeHealth(node, { failureTimeoutMs });
+    const ready = shardReadiness(node, shardId);
+    const base = { guildId: id, shardId, ownerRole: owner.role, nodeHealth: health, ready };
+
+    if (health === 'never' || health === 'offline') {
+        return { ...base, status: 'offline', online: false, reason: 'owner_offline' };
+    }
+    if (ready === false) {
+        return { ...base, status: 'offline', online: false, reason: 'shard_not_ready' };
+    }
+    if (ready == null) {
+        // The owner is alive but did not publish which shard is ready. This is
+        // missing information, not proof of a fault.
+        return { ...base, status: 'unknown', online: null, reason: 'shard_readiness_unknown' };
+    }
+    return { ...base, status: 'online', online: true, reason: 'ready' };
+}
+
+function classifyGuilds({ guildIds = [], ...ctx } = {}) {
+    const nodes = ctx.nodes instanceof Map ? ctx.nodes : indexNodes(ctx.nodes);
+    const { ownerByShard, duplicates } = ctx.ownerByShard
+        ? { ownerByShard: ctx.ownerByShard, duplicates: [] }
+        : buildOwnership({ assignments: ctx.assignments, nodes });
+    const rows = (guildIds || []).map(guildId => classifyGuild(guildId, { ...ctx, nodes, ownerByShard }));
+    return { guilds: rows, ownerByShard, duplicates };
+}
+
+/**
+ * Per-node accounting for the dashboard diagnostics table.
+ *
+ * `reported` (optional) is a Map of guildId -> the presence the dashboard
+ * currently displays. When supplied together with `actualMemberIds`, the report
+ * counts guilds the dashboard wrongly shows as "not added" (the offline-list
+ * bug) — that is the only honest definition of a misclassification.
+ */
+function buildNodeGuildReport({
+    nodes = [],
+    assignments = [],
+    guilds = [],
+    shardCount = 0,
+    failureTimeoutMs = 45000,
+    recoveryStabilityMs = 60000,
+    lease = null,
+    reported = null,
+    actualMemberIds = null,
+} = {}) {
+    const byRole = nodes instanceof Map ? nodes : indexNodes(nodes);
+    const { ownerByShard, duplicates } = buildOwnership({ assignments, nodes: byRole });
+    const actualMembers = actualMemberIds ? new Set([...actualMemberIds].map(String)) : null;
+
+    const classified = (guilds || []).map(entry => {
+        const guildId = String(typeof entry === 'object' && entry !== null ? entry.id : entry);
+        const result = classifyGuild(guildId, { shardCount, nodes: byRole, ownerByShard, failureTimeoutMs });
+        const reportedValue = reported instanceof Map
+            ? reported.get(guildId)
+            : (reported ? reported[guildId] : undefined);
+        const actual = actualMembers ? actualMembers.has(guildId) : undefined;
+        return {
+            ...result,
+            reportedPresent: reportedValue === undefined ? null : Boolean(reportedValue),
+            actualMember: actual === undefined ? null : actual,
+            // The dashboard's presence answer disagreed with the bot's actual
+            // membership. Only defined when both inputs were supplied.
+            incorrect: (reportedValue === undefined || actual === undefined)
+                ? null
+                : Boolean(reportedValue) !== Boolean(actual),
+        };
+    });
+
+    const roles = [...new Set([...ROLE_ORDER, ...byRole.keys(), ...[...ownerByShard.values()].map(o => o.role)])];
+    const reports = roles.map(role => {
+        const node = byRole.get(role) || null;
+        const health = nodeHealth(node, { failureTimeoutMs });
+        const ownedFromRegistry = [...ownerByShard.values()].filter(o => o.role === role).map(o => o.shardId);
+        const ownedShards = [...new Set(ownedFromRegistry)].sort((a, b) => a - b);
+        const healthyShards = ownedShards.filter(id => shardReadiness(node, id) === true);
+        const unhealthyShards = ownedShards.filter(id => shardReadiness(node, id) === false);
+        const unknownShards = ownedShards.filter(id => shardReadiness(node, id) == null);
+        const assigned = classified.filter(g => g.ownerRole === role);
+        const online = assigned.filter(g => g.status === 'online');
+        const offline = assigned.filter(g => g.status === 'offline');
+        const unknown = assigned.filter(g => g.status === 'unknown');
+        const incorrect = assigned.filter(g => g.incorrect === true);
+        const stableAge = num(node && node.stableSinceAgeMs);
+        const recovering = Boolean(node) && health !== 'offline' && health !== 'never'
+            && stableAge != null && stableAge < recoveryStabilityMs;
+        let failoverStatus = 'unknown';
+        if (!node) failoverStatus = 'unknown';
+        else if (health === 'never' || health === 'offline') failoverStatus = 'offline';
+        else if (recovering) failoverStatus = 'recovering';
+        else if (ownedShards.length === 0) failoverStatus = 'standby';
+        else if (unhealthyShards.length > 0 || unknownShards.length > 0) failoverStatus = 'degraded';
+        else failoverStatus = 'serving';
+
+        const preferredShards = [...new Set([...ownerByShard.values()]
+            .filter(o => o.preferredRole === role)
+            .map(o => o.shardId))].sort((a, b) => a - b);
+        const temporaryShards = ownedShards.filter(id => {
+            const owner = ownerByShard.get(id);
+            return owner && owner.preferredRole && owner.preferredRole !== role;
+        });
+
+        return {
+            role,
+            label: `Cluster ${ROLE_ORDER.indexOf(role) >= 0 ? ROLE_ORDER.indexOf(role) + 1 : roles.indexOf(role) + 1}`,
+            nodeName: node ? node.nodeName || null : null,
+            health,
+            online: health === 'online' || health === 'stale',
+            failoverStatus,
+            recovering,
+            ownedShards,
+            healthyShards,
+            unhealthyShards,
+            unknownShards,
+            preferredShards,
+            temporaryShards,
+            guildsAssigned: assigned.length,
+            guildsOnline: online.length,
+            guildsOffline: offline.length,
+            guildsUnknown: unknown.length,
+            incorrectClassifications: incorrect.length,
+            lastHeartbeatAgeMs: node ? num(node.ageMs) : null,
+            lastHeartbeat: node ? node.lastHeartbeat || null : null,
+            shardReady: node ? num(node.shardReady) : null,
+            shardTotal: node ? num(node.shardTotal) : null,
+            guildCount: node ? num(node.guildCount) : null,
+            generation: node ? num(node.generation) : null,
+        };
+    });
+
+    const totals = {
+        guilds: classified.length,
+        online: classified.filter(g => g.status === 'online').length,
+        offline: classified.filter(g => g.status === 'offline').length,
+        unknown: classified.filter(g => g.status === 'unknown').length,
+        incorrect: classified.filter(g => g.incorrect === true).length,
+        duplicates: duplicates.length,
+        shards: Number(shardCount) || 0,
+    };
+
+    return { nodes: reports, guilds: classified, totals, duplicates, lease };
+}
+
+/**
+ * Turn a resolved sharding config into the operator-facing timing table.
+ * Everything is derived from the SAME config the runtime uses, so the report
+ * cannot drift from the implementation.
+ */
+function timingSummary(config = {}) {
+    // `config` may be the full resolveShardConfig() result (where the
+    // shard-only `heartbeatMs` is the 15s standby cadence and the EFFECTIVE
+    // node heartbeat lives in `timing.heartbeatMs`) or an already-flattened
+    // timing object. Prefer the effective value in both shapes.
+    const heartbeatMs = (config.timing && num(config.timing.heartbeatMs))
+        || num(config.heartbeatMs)
+        || 30000;
+    const failureTimeoutMs = (config.timing && num(config.timing.failureTimeoutMs))
+        || num(config.failureTimeoutMs)
+        || 60000;
+    const leaseMs = (config.timing && num(config.timing.leaseMs))
+        || num(config.leaseMs)
+        || 60000;
+    const reconcileIntervalMs = num(config.reconcileIntervalMs)
+        || (config.timing && num(config.timing.reconcileIntervalMs))
+        || 10000;
+    const reclaimAfterMs = num(config.reclaimAfterMs)
+        || (config.timing && num(config.timing.reclaimAfterMs))
+        || Math.max(leaseMs, failureTimeoutMs);
+    const recoveryStabilityMs = num(config.recoveryStabilityMs) || 60000;
+    return {
+        heartbeatMs,
+        heartbeatIntervalMs: heartbeatMs,
+        failureTimeoutMs,
+        missedHeartbeats: Math.max(1, Math.ceil(failureTimeoutMs / heartbeatMs)),
+        leaseMs,
+        leaseRenewIntervalMs: reconcileIntervalMs,
+        leaseExpiryCheckIntervalMs: reconcileIntervalMs,
+        failoverDetectionMs: reclaimAfterMs,
+        reclaimAfterMs,
+        // A dead node's shard is claimable at the lease boundary, and a healthy
+        // peer notices on its next reconcile tick.
+        worstCaseFailoverMs: reclaimAfterMs + reconcileIntervalMs,
+        recoveryStabilityMs,
+        recoveryBatch: num(config.recoveryBatch) || 1,
+        gatewayLostTimeoutMs: num(config.gatewayLostTimeoutMs)
+            || (config.timing && num(config.timing.gatewayLostTimeoutMs))
+            || 90000,
+        shardAddDelayMs: num(config.shardAddDelayMs) || 0,
+        warnings: (Array.isArray(config.warnings) ? config.warnings : null)
+            || (config.timing && Array.isArray(config.timing.warnings) ? config.timing.warnings : [])
+            || [],
+    };
+}
+
+module.exports = {
+    ROLE_ORDER,
+    indexNodes,
+    nodeHealth,
+    shardReadiness,
+    buildOwnership,
+    classifyGuild,
+    classifyGuilds,
+    buildNodeGuildReport,
+    timingSummary,
+};
