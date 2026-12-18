@@ -287,8 +287,9 @@ test('restart detection never compares one role\'s startedAt against another\'s'
 });
 
 // ── 7. Dashboard card: standby is online, never red ──────────────────────────
-test('the stats page renders standby nodes as Online with a Standby chip (never offline)', async () => {
+test('the stats page renders standby nodes as Online, never offline', async () => {
     const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'public', 'js', 'status.js'), 'utf8');
+    const chartSrc = fs.readFileSync(path.join(ROOT, 'dashboard', 'public', 'js', 'nodeChart.js'), 'utf8');
     const listeners = {};
     const elements = new Map();
     function makeEl(id) {
@@ -355,6 +356,7 @@ test('the stats page renders standby nodes as Online with a Standby chip (never 
     ctx.window.document = doc;
     ctx.window.fetch = ctx.fetch;
     vm.createContext(ctx);
+    vm.runInContext(chartSrc, ctx);
     vm.runInContext(src, ctx);
 
     await new Promise(resolve => setTimeout(resolve, 30));
@@ -368,19 +370,20 @@ test('the stats page renders standby nodes as Online with a Standby chip (never 
 
     const sn1 = cardOf('sn1');
     assert.match(sn1, /pill-ok[^>]*>Online/, 'the active node reads Online');
-    assert.match(sn1, /role-active[^>]*>Active/);
     assert.ok(!/dot-down/.test(sn1) && !/pill-down/.test(sn1), 'an active node is never red');
+    // The role/gateway chips are chart rows now: the gateway bar says the rest.
+    assert.match(html, /nc-value[^>]*>ready</, 'the active node gateway is ready');
 
     const sn2 = cardOf('sn2');
     assert.match(sn2, /pill-standby[^>]*>Online/, 'a healthy standby reads Online');
-    assert.match(sn2, /role-standby[^>]*>Standby/);
     assert.ok(!/dot-down/.test(sn2), 'a healthy standby is never red');
     assert.ok(!/pill-down/.test(sn2), 'a healthy standby is never "Outage"');
-    assert.match(sn2, /Gateway idle \(standby\)/);
+    assert.match(html, /nc-value[^>]*>idle</, 'a standby gateway reads idle');
 
     const sn3 = cardOf('sn3');
     assert.match(sn3, /pill-down[^>]*>Offline/, 'a genuinely unreachable node reads Offline');
     assert.match(sn3, /dot-down/);
+    assert.match(html, /nc-value[^>]*>offline</, 'an unreachable gateway reads offline');
 });
 
 // ── 8. Fleet summary from the API's own summarizer ───────────────────────────

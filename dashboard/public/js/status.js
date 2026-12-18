@@ -86,127 +86,28 @@
         return lines.join('\n');
     }
 
-    // 30-day bar strip (compact sparkline + tooltip). Renders EVERY position.
-    function barStrip(series, componentLabel, incidentsByDay) {
-        const days = Array.isArray(series) ? series : [];
-        return days.map(day => {
-            const st = barState(day);
-            const inc = incidentsByDay && (incidentsByDay[day.day] || []).length || 0;
-            return `<div class="uptime-bar bar-${st}" role="img"
-              aria-label="${barTitle(day, componentLabel, inc).replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"
-              data-tip="${barTitle(day, componentLabel, inc).replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"></div>`;
-        }).join('');
-    }
-
-    function incidentsByDayMap(incidents) {
-        const map = {};
-        for (const inc of incidents || []) {
-            const day = String(inc.startedAt || '').slice(0, 10);
-            if (!day) continue;
-            (map[day] = map[day] || []).push(inc);
-        }
-        return map;
-    }
-
-    // Shard nodes report ONLINE state separately from their ROLE. A healthy
-    // standby has no gateway connection and zero assigned shards because it is
-    // not serving Discord — that is its normal state, not a fault, so it must
-    // never render red. Only a node whose heartbeat has genuinely lapsed is
-    // Offline; a node with no pulse data at all is "No data" (grey).
-    // `status` is the component-level status from the API (the node object
-    // carries online/healthy, not a status of its own).
+    /** Node health → pill wording. Role (active/standby) is not health. */
     function nodeMeta(n, status) {
         if (!n || status === 'unknown' || status === 'never' || n.status === 'never') return { label: 'No data', cls: 'no-data' };
         if (!n.online) return { label: 'Offline', cls: 'down' };
         if (status === 'stale' || n.status === 'stale') return { label: 'Stale', cls: 'stale' };
-        if (n.recovering) return { label: 'Recovering', cls: 'stale' };
         if (!n.healthy || status === 'degraded') return { label: 'Degraded', cls: 'degraded' };
         return { label: 'Online', cls: n.isActive ? 'ok' : 'standby' };
     }
 
-    // Independent node chips: role (active/standby), gateway, shards, ownership,
-    // load and heartbeat. Shared by the node rows and the detail view so the
-    // wording only exists once.
-    function nodeChipsHTML(n) {
-        if (!n) return '';
-        const isStandby = !n.isActive;
-        const roleChip = n.isActive ? 'Active' : 'Standby';
-        const gwChip = n.gateway && n.gateway.ready ? 'Gateway ready'
-            : (n.gateway && n.gateway.connected ? 'Gateway connecting'
-                : (isStandby ? 'Gateway idle (standby)' : 'No gateway'));
-        const ids = Array.isArray(n.shardIds) ? n.shardIds : [];
-        const shardChip = n.shards && n.shards.assigned > 0
-            ? `${n.shards.ready}/${n.shards.assigned} shards${ids.length ? ` · ${ids.join(', ')}` : ''}`
-            : 'No shards assigned';
-        // Preferred vs temporary ownership: the current owner can differ from the
-        // plan while a failed node's shards are covered.
-        const preferred = Array.isArray(n.preferredShards) ? n.preferredShards : [];
-        const tempCount = Number(n.transferredShards) || 0;
-        const ownershipChip = `Current ${ids.length ? ids.join(', ') : '—'} · Preferred ${preferred.length ? preferred.join(', ') : '—'}`
-            + (tempCount ? ` · ${tempCount} temporary` : '')
-            + (n.generation != null ? ` · gen ${n.generation}` : '');
-        // Health and ROLE are separate chips; a healthy cluster that owns shards
-        // is always Active, never Standby.
-        const guildChip = n.guildCount != null ? `${n.guildCount} servers` : '';
-        const ramChip = n.ramMB != null ? `${n.ramMB} MB` : '';
-        const cpuChip = n.cpuPercent != null ? `${Math.round(Number(n.cpuPercent))}% CPU` : '';
-        const hbChip = n.lastHeartbeatAgeMs != null
-            ? `Heartbeat ${Math.max(0, Math.round(n.lastHeartbeatAgeMs / 1000))}s ago`
-            : '';
-        return `<span class="status-foot-chip node-role ${n.isActive ? 'role-active' : 'role-standby'}">${roleChip}</span>`
-            + `<span class="status-foot-chip">${gwChip}</span>`
-            + `<span class="status-foot-chip">${shardChip}</span>`
-            + `<span class="status-foot-chip node-ownership">${ownershipChip}</span>`
-            + (guildChip ? `<span class="status-foot-chip">${guildChip}</span>` : '')
-            + (ramChip ? `<span class="status-foot-chip">${ramChip}</span>` : '')
-            + (cpuChip ? `<span class="status-foot-chip">${cpuChip}</span>` : '')
-            + (hbChip ? `<span class="status-foot-chip">${hbChip}</span>` : '');
-    }
-
-    /** Live stats for one node, in the shape the chart rows render. */
-    function liveNode(c) {
+    /** The one row shape every stat uses — components and shard nodes alike. */
+    function chartItem(c) {
+        const isNode = NODE_KEYS.includes(c.key);
         const n = c.node || {};
         return {
             key: c.key,
             label: c.label || String(c.key || '').toUpperCase(),
-            tier: n.tier || '',
-            status: nodeMeta(c.node, c.status),
-            chips: nodeChipsHTML(c.node),
+            tier: isNode ? (n.tier || '') : '',
+            status: isNode ? nodeMeta(c.node, c.status) : (STATUS_META[c.status] || STATUS_META.unknown),
             uptime: c.uptime30 ? fmtPct(c.uptime30.pct) : '',
             lastCheck: `Last check ${lastCheckLabel(c.lastObservedAt)}`,
-            series: [],
+            series: c.series || [],
         };
-    }
-
-    function componentCard(c, incByDay) {
-        const label = c.label || c.key;
-        const isNode = c.key === 'sn1' || c.key === 'sn2' || c.key === 'sn3';
-        const meta = isNode ? nodeMeta(c.node, c.status) : (STATUS_META[c.status] || STATUS_META.unknown);
-        const stri = c.series ? barStrip(c.series, label, incByDay) : '';
-        // Independent node chips: role (active/standby), gateway, shards.
-        const nodeChips = isNode && c.node ? nodeChipsHTML(c.node) : '';
-        const uptimeCap = c.uptime30
-            ? '30-day uptime'
-            : 'no monitored history';
-        return `
-        <button type="button" class="status-card" data-component="${c.key}" aria-label="View ${label} history">
-          <div class="status-card-top">
-            <span class="status-dot dot-${meta.cls}"></span>
-            <span class="status-card-name">${label}</span>
-            <span class="status-pill pill-${meta.cls}">${meta.label}</span>
-          </div>
-          <div class="status-card-uptime">
-            <span class="status-uptime-big">${fmtPct(c.uptime30 && c.uptime30.pct)}</span>
-            <span class="status-uptime-cap">${uptimeCap}</span>
-          </div>
-          <div class="uptime-strip" title="">
-            ${stri}
-          </div>
-          <div class="status-card-foot">
-            ${nodeChips || (isNode ? `<span class="status-foot-chip">Cluster</span>` : (label === 'Main Website' || label === 'Dashboard / API') ? `<span class="status-foot-chip">HTTP</span>` : '')}
-            <span class="status-foot-last">Last check ${lastCheckLabel(c.lastObservedAt)}</span>
-          </div>
-        </button>`;
     }
 
     function shardEventsHTML(events) {
@@ -233,59 +134,6 @@
             <div class="infra-events-title">Recent failover / recovery events</div>
             <ul>${rows}</ul>
           </div>`;
-    }
-
-    function shardInfra(components, summary) {
-        const nodes = ['sn1', 'sn2', 'sn3'].map(k => components[k]).filter(Boolean);
-        // Prefer the fleet summary computed by the backend (independent signals).
-        const fleet = summary.fleet || null;
-        const online = fleet ? fleet.online : nodes.filter(n => n.status === 'operational' || n.status === 'degraded').length;
-        const healthy = fleet ? fleet.healthy : nodes.filter(n => n.status === 'operational').length;
-        const active = fleet ? fleet.active : nodes.filter(n => n.node && n.node.isActive).length;
-        const standby = fleet ? fleet.standby : nodes.filter(n => n.node && !n.node.isActive && n.online).length;
-        const offline = fleet ? fleet.offline : nodes.filter(n => n.status === 'unavailable').length;
-        const stale = fleet ? (fleet.stale || 0) : nodes.filter(n => n.status === 'stale').length;
-
-        let combinedMonitored = 0, combinedDown = 0, combinedDeg = 0;
-        for (const n of nodes) {
-            if (n.uptime30) {
-                combinedMonitored += n.uptime30.monitoredMs;
-                combinedDown += n.uptime30.downtimeMs;
-                combinedDeg += n.uptime30.degradedMs;
-            }
-        }
-        const combinedPct = combinedMonitored > 0 ? ((combinedMonitored - combinedDown) / combinedMonitored) * 100 : null;
-
-        let mostReliable = null, mostDown = null;
-        for (const n of nodes) {
-            if (!n.uptime30) continue;
-            if (!mostReliable || (n.uptime30.pct || 0) > (mostReliable.uptime30.pct || 0)) mostReliable = n;
-            if (!mostDown || (n.uptime30.downtimeMs || 0) > (mostDown.uptime30.downtimeMs || 0)) mostDown = n;
-        }
-
-        const botComp = components.bot;
-        return `
-        <div class="card status-infra">
-          <div class="card-title"><span><span class="icon">${window.svgIcon ? window.svgIcon('activity') : ''}</span> Shard infrastructure</span></div>
-          <div class="infra-grid">
-            <div class="infra-stat"><span class="infra-num">${online}/3</span><span class="infra-cap">Clusters online</span></div>
-            <div class="infra-stat"><span class="infra-num">${healthy}/3</span><span class="infra-cap">Healthy clusters</span></div>
-            <div class="infra-stat"><span class="infra-num">${active}/3</span><span class="infra-cap">Active clusters</span></div>
-            <div class="infra-stat"><span class="infra-num">${standby}/3</span><span class="infra-cap">Standby clusters</span></div>
-            <div class="infra-stat"><span class="infra-num">${offline}/3</span><span class="infra-cap">Offline clusters</span></div>
-            ${stale > 0 ? `<div class="infra-stat"><span class="infra-num">${stale}/3</span><span class="infra-cap">Stale clusters</span></div>` : ''}
-            <div class="infra-stat"><span class="infra-num">${fmtPct(combinedPct)}</span><span class="infra-cap">Combined shard availability</span></div>
-            <div class="infra-stat"><span class="infra-num">${summary.openIncidents || 0}</span><span class="infra-cap">Open incidents</span></div>
-            <div class="infra-stat"><span class="infra-num">${fleet && fleet.temporary != null ? fleet.temporary : 0}</span><span class="infra-cap">Temporary shard assignments</span></div>
-            <div class="infra-stat"><span class="infra-num">${fmtDuration(combinedDown)}</span><span class="infra-cap">Total shard downtime (30d)</span></div>
-            <div class="infra-stat"><span class="infra-num">${mostReliable ? mostReliable.label : '—'}</span><span class="infra-cap">Most reliable cluster</span></div>
-          </div>
-          <div class="infra-service">
-            <span>PrimeBot service availability (30d):</span>
-            <strong>${fmtPct(botComp && botComp.uptime30 && botComp.uptime30.pct)}</strong>
-          </div>
-          ${shardEventsHTML(summary.shardEvents)}
-        </div>`;
     }
 
     function incidentsHTML(active, resolved) {
@@ -482,74 +330,354 @@
         return data;
     }
 
-    /** Live stats come from the board summary; only the series comes from the API. */
-    function nodeChartInput(data, components) {
-        const nodes = [];
-        for (const meta of (window.PrimeBotNodeChart ? window.PrimeBotNodeChart.NODES : [])) {
-            const fromApi = (data && data.nodes && data.nodes[meta.key]) || null;
-            const comp = components[meta.key];
-            if (!fromApi && !comp) continue;
-            const live = comp ? liveNode(comp) : { key: meta.key, label: meta.label, tier: meta.tier };
-            nodes.push({
-                ...live,
-                label: live.label || (fromApi && fromApi.label) || meta.label,
-                tier: live.tier || meta.tier,
-                series: (fromApi && fromApi.series) || [],
-            });
+    const NODE_LABELS = { sn1: 'SN1', sn2: 'SN2', sn3: 'SN3' };
+
+    /**
+     * The fleet's own day buckets, summed from the three nodes' daily series.
+     * Same maths as the 30-day uptime total, only kept per day so the fleet can
+     * be charted beside the components instead of inventing a node.
+     */
+    function fleetDailySeries(comps) {
+        const byDay = new Map();
+        for (const key of NODE_KEYS) {
+            const comp = comps[key];
+            if (!comp) continue;
+            for (const day of comp.series || []) {
+                const id = String(day.day || '').slice(0, 10);
+                if (!id) continue;
+                const bucket = byDay.get(id) || {
+                    day: id, monitoredMs: 0, downtimeMs: 0, degradedMs: 0, maintenanceMs: 0, samples: 0,
+                };
+                bucket.monitoredMs += Number(day.monitoredMs) || 0;
+                bucket.downtimeMs += Number(day.downtimeMs) || 0;
+                bucket.degradedMs += Number(day.degradedMs) || 0;
+                bucket.maintenanceMs += Number(day.maintenanceMs) || 0;
+                bucket.samples += Number(day.samples) || 0;
+                byDay.set(id, bucket);
+            }
         }
-        return nodes;
+        return [...byDay.values()]
+            .sort((a, b) => a.day.localeCompare(b.day))
+            .map(b => ({
+                ...b,
+                hasData: b.monitoredMs > 0,
+                uptime: b.monitoredMs > 0 ? ((b.monitoredMs - b.downtimeMs) / b.monitoredMs) * 100 : null,
+                coverage: null,
+                dataStatus: 'complete',
+            }));
     }
 
-    function paintNodeChart(host, nodes, incidentsByDay) {
+    /** Availability rows: every service component, the fleet, then each node. */
+    function availabilityRows(comps, history) {
+        const rows = [];
+        for (const key of COLUMNS) {
+            if (comps[key]) rows.push(chartItem(comps[key]));
+        }
+        const fleet = fleetDailySeries(comps);
+        if (fleet.length) {
+            // Same 30-day maths as the old "combined shard availability" stat.
+            const monitored = fleet.reduce((sum, day) => sum + (day.monitoredMs || 0), 0);
+            const down = fleet.reduce((sum, day) => sum + (day.downtimeMs || 0), 0);
+            rows.push({
+                key: 'fleet', label: 'Shard fleet', status: null, tier: '',
+                uptime: monitored > 0 ? fmtPct(((monitored - down) / monitored) * 100) : '',
+                lastCheck: '', series: fleet,
+                summary: 'combined availability of the three shard nodes',
+            });
+        }
+        for (const key of NODE_KEYS) {
+            const comp = comps[key];
+            if (!comp) continue;
+            const item = chartItem(comp);
+            const fromApi = history && history.nodes && history.nodes[key];
+            rows.push({ ...item, series: (fromApi && fromApi.series) || item.series });
+        }
+        return rows;
+    }
+
+    /** Downtime rows: the same 30 days, in minutes instead of percent. */
+    function downtimeRows(comps, history) {
+        const rows = [];
+        const push = (key, label, series) => {
+            const days = (series || []).map(day => ({
+                day: day.day,
+                hasData: Boolean(day.hasData),
+                downtimeMs: Number(day.downtimeMs) || 0,
+                minutes: (Number(day.downtimeMs) || 0) / 60000,
+            }));
+            if (days.length) {
+                const total = days.reduce((sum, day) => sum + day.downtimeMs, 0);
+                rows.push({
+                    key, label, series: days,
+                    uptime: fmtDuration(total), uptimeLabel: '30-day total',
+                    summary: `downtime for ${label}`,
+                });
+            }
+        };
+        for (const key of NODE_KEYS) {
+            const comp = comps[key];
+            if (!comp) continue;
+            const fromApi = history && history.nodes && history.nodes[key];
+            push(key, NODE_LABELS[key], (fromApi && fromApi.series) || comp.series);
+        }
+        push('fleet', 'Shard fleet', fleetDailySeries(comps));
+        return rows;
+    }
+
+    function downtimeState(day) {
+        if (!day || !day.hasData) return 'no-data';
+        return day.downtimeMs > 0 ? 'degraded' : 'ok';
+    }
+
+    function downtimeTitle(day, label) {
+        const date = new Date(`${day.day}T00:00:00Z`).toLocaleDateString(undefined, {
+            month: 'short', day: 'numeric', year: 'numeric',
+        });
+        return `${label}\n${date}\nDowntime: ${fmtDuration(day.downtimeMs)}`;
+    }
+
+    /** One row: the stats, then a slot the chart fills with its bars. */
+    function chartRowHTML(item) {
+        const label = esc(item.label);
+        const tier = item.tier ? `<span class="nc-tier">${esc(item.tier)}</span>` : '';
+        const state = item.status
+            ? `<span class="status-dot dot-${esc(item.status.cls)}" aria-hidden="true"></span>`
+                + `<span class="status-pill pill-${esc(item.status.cls)}">${esc(item.status.label)}</span>`
+            : '';
+        const uptime = item.uptime
+            ? `<span class="nc-uptime"><strong>${esc(item.uptime)}</strong><em>${esc(item.uptimeLabel || '30-day uptime')}</em></span>`
+            : '';
+        return `
+            <div class="nc-row" data-node="${esc(item.key)}" role="group"
+                 aria-label="${label}${item.tier ? `, ${esc(item.tier)}` : ''}${item.status ? `, ${esc(item.status.label)}` : ''}">
+              <button type="button" class="nc-row-head" data-component="${esc(item.key)}"
+                      aria-label="View ${label} history">
+                <span class="nc-node">${label}</span>
+                ${tier}
+                ${state}
+                ${item.lastCheck ? `<span class="nc-last">${esc(item.lastCheck)}</span>` : ''}
+                ${uptime}
+              </button>
+              <div class="nc-bars-slot" data-bars="${esc(item.key)}">
+                <div class="nc-bars nc-bars-empty"><span>Loading 30-day history…</span></div>
+              </div>
+            </div>`;
+    }
+
+    /** A series chart: title, one row per stat, one shared date axis. */
+    function seriesChartHTML(id, title, subtitle, rows) {
+        if (!rows.length) return '<div class="status-error">No components.</div>';
+        return `
+          <div class="node-chart" id="${esc(id)}" aria-live="polite">
+            <div class="nc-rows">${rows.map(chartRowHTML).join('')}</div>
+            <div class="nc-axis-slot" data-axis="${esc(id)}"></div>
+          </div>`;
+    }
+
+    function paintChart(host, items, incidentsByDay, { dayValue, max, stateOf, titleFor } = {}) {
         const chart = window.PrimeBotNodeChart;
         if (!chart) return;
         const width = host.clientWidth || (window.innerWidth || 0);
         const model = chart.buildModel({
-            nodes,
+            nodes: items,
             width,
-            stateOf: barState,
-            tooltipFor: (day, label) => barTitle(day, label, (incidentsByDay[day.day] || []).length),
+            max,
+            dayValue,
+            stateOf: stateOf || barState,
+            tooltipFor: (day, label) => (titleFor
+                ? titleFor(day, label)
+                : barTitle(day, label, (incidentsByDay[day.day] || []).length)),
         });
-        host.innerHTML = chart.renderHTML(model);
+        model.title = '';
+        for (const row of model.rows) {
+            const slot = host.querySelector(`[data-bars="${row.key}"]`);
+            if (slot) slot.innerHTML = chart.barsHTML(row, model.dayCount);
+            const rowEl = host.querySelector(`.nc-row[data-node="${row.key}"]`);
+            if (rowEl) {
+                const tier = row.tier ? `, ${row.tier}` : '';
+                const state = row.status ? `, ${row.status}` : '';
+                rowEl.setAttribute('aria-label', `${row.label}${tier}${state}: ${row.summary}`);
+            }
+        }
+        const axis = host.querySelector('[data-axis]');
+        if (axis) axis.innerHTML = chart.axisHTML(model);
     }
 
     // Last painted input, so a resize can re-lay-out without refetching.
-    let lastNodeChart = null;
+    let lastCharts = null;
     let resizeBound = false;
 
-    function repaintNodeChart() {
-        const host = $('#node-chart');
-        if (!host || !lastNodeChart) return;
-        paintNodeChart(host, lastNodeChart.nodes, lastNodeChart.incidentsByDay);
+    function repaintCharts() {
+        if (!lastCharts) return;
+        const availability = $('#availability-chart');
+        const downtime = $('#downtime-chart');
+        if (availability) {
+            paintChart(availability, lastCharts.availability, lastCharts.incidentsByDay);
+        }
+        if (downtime) {
+            paintChart(downtime, lastCharts.downtime, lastCharts.incidentsByDay, {
+                dayValue: day => day.minutes,
+                max: lastCharts.downtimeMax,
+                stateOf: downtimeState,
+                titleFor: downtimeTitle,
+            });
+        }
     }
 
-    function bindNodeChartResize() {
-        if (resizeBound) return;
+    function bindChartResize() {
+        if (resizeBound || typeof window.addEventListener !== 'function') return;
         resizeBound = true;
         window.addEventListener('resize', () => {
             if (nodeChartTimer) clearTimeout(nodeChartTimer);
-            nodeChartTimer = setTimeout(repaintNodeChart, 150);
+            nodeChartTimer = setTimeout(repaintCharts, 150);
         });
     }
 
-    async function renderNodeChart(components, incidentsByDay) {
-        const host = $('#node-chart');
-        if (!host || !window.PrimeBotNodeChart) return;
-        const comps = components || {};
+    /** Node history arrives from its own (minute-cached) request and repaints. */
+    async function renderCharts(comps, incidentsByDay) {
+        const availability = $('#availability-chart');
+        const downtime = $('#downtime-chart');
+        if ((!availability && !downtime) || !window.PrimeBotNodeChart) return;
         const byDay = incidentsByDay || {};
+        let history = null;
         try {
-            const data = await loadNodeHistory();
-            lastNodeChart = { nodes: nodeChartInput(data, comps), incidentsByDay: byDay };
-            repaintNodeChart();
-            bindNodeChartResize();
+            history = await loadNodeHistory();
         } catch (_) {
-            // The live stats are already on screen; only the bars are missing, so
-            // say that instead of replacing the whole panel with an error.
-            lastNodeChart = { nodes: nodeChartInput(null, comps), incidentsByDay: byDay };
-            repaintNodeChart();
-            const note = host.querySelector('.nc-bars-empty span');
+            // The live stats are already on screen; only the node bars are missing.
+            const note = availability && availability.querySelector('.nc-bars-empty span');
             if (note) note.textContent = '30-day history is unavailable right now.';
         }
+        const downRows = downtimeRows(comps, history);
+        const downtimeMax = Math.max(1, ...downRows.flatMap(row => row.series.map(day => day.minutes)));
+        lastCharts = {
+            availability: availabilityRows(comps, history),
+            downtime: downRows,
+            downtimeMax,
+            incidentsByDay: byDay,
+        };
+        repaintCharts();
+        bindChartResize();
+    }
+
+    // ── value charts: one bar per category, same geometry as the day strips ──
+
+    const NODE_METRIC_ROWS = [
+        {
+            key: 'uptime', label: 'Uptime', caption: '30-day', unit: '%',
+            value: (n, c) => (c.uptime30 && c.uptime30.pct != null ? c.uptime30.pct : null),
+            display: (n, c) => (c.uptime30 && c.uptime30.pct != null ? fmtPct(c.uptime30.pct) : '—'),
+            tip: (n, c) => `${NODE_LABELS[n.key]} · 30-day uptime: ${c.uptime30 ? fmtPct(c.uptime30.pct) : 'no data'}`,
+        },
+        {
+            key: 'servers', label: 'Servers', caption: 'guilds', unit: '',
+            value: n => (n.node && n.node.guildCount != null ? Number(n.node.guildCount) : null),
+            display: n => (n.node && n.node.guildCount != null ? String(n.node.guildCount) : '—'),
+            tip: (n) => `${NODE_LABELS[n.key]} · servers: ${n.node && n.node.guildCount != null ? n.node.guildCount : 'no data'}`,
+        },
+        {
+            key: 'shards', label: 'Shards', caption: 'ready / assigned', unit: '',
+            value: n => (n.node && n.node.shards && n.node.shards.ready != null ? Number(n.node.shards.ready) : null),
+            display: n => (n.node && n.node.shards
+                ? `${n.node.shards.ready}/${n.node.shards.assigned}` : '—'),
+            tip: (n) => {
+                if (!n.node || !n.node.shards) return `${NODE_LABELS[n.key]} · shards: no data`;
+                const ids = Array.isArray(n.node.shardIds) ? n.node.shardIds : [];
+                return `${NODE_LABELS[n.key]} · shards: ${n.node.shards.ready}/${n.node.shards.assigned} ready`
+                    + (ids.length ? ` (ids ${ids.join(', ')})` : '');
+            },
+        },
+        {
+            key: 'gateway', label: 'Gateway', caption: 'ready / idle', unit: '',
+            value: n => (!n.node || !n.node.gateway ? null : (n.node.gateway.ready ? 1 : 0)),
+            display: n => (!n.node ? '—' : (!n.node.online ? 'offline' : (n.node.gateway && n.node.gateway.ready ? 'ready' : 'idle'))),
+            tip: n => `${NODE_LABELS[n.key]} · gateway: ${!n.node ? 'no data'
+                : (!n.node.online ? 'offline' : (n.node.gateway && n.node.gateway.ready ? 'ready' : 'idle (standby)'))}`,
+            // Ready is the only healthy gateway; idle is normal for a standby node.
+            state: n => (!n.node || !n.node.gateway ? 'no-data' : (n.node.gateway.ready ? 'ok' : 'standby')),
+        },
+        {
+            key: 'cpu', label: 'CPU', caption: 'process', unit: '%',
+            value: n => (n.node && n.node.cpuPercent != null ? Number(n.node.cpuPercent) : null),
+            display: n => (n.node && n.node.cpuPercent != null ? `${Math.round(Number(n.node.cpuPercent))}%` : '—'),
+            tip: (n) => `${NODE_LABELS[n.key]} · CPU: ${n.node && n.node.cpuPercent != null
+                ? `${Math.round(Number(n.node.cpuPercent))}%` : 'no data'}`,
+        },
+        {
+            key: 'ram', label: 'Memory', caption: 'resident', unit: 'MB',
+            value: n => (n.node && n.node.ramMB != null ? Number(n.node.ramMB) : null),
+            display: n => (n.node && n.node.ramMB != null ? `${n.node.ramMB} MB` : '—'),
+            tip: (n) => `${NODE_LABELS[n.key]} · memory: ${n.node && n.node.ramMB != null ? `${n.node.ramMB} MB` : 'no data'}`,
+        },
+        {
+            key: 'heartbeat', label: 'Heartbeat', caption: 'age', unit: 's',
+            value: n => (n.node && n.node.lastHeartbeatAgeMs != null ? Number(n.node.lastHeartbeatAgeMs) / 1000 : null),
+            display: n => (n.node && n.node.lastHeartbeatAgeMs != null
+                ? `${Math.max(0, Math.round(Number(n.node.lastHeartbeatAgeMs) / 1000))}s` : '—'),
+            tip: (n) => `${NODE_LABELS[n.key]} · heartbeat: ${n.node && n.node.lastHeartbeatAgeMs != null
+                ? `${Math.round(Number(n.node.lastHeartbeatAgeMs) / 1000)}s ago` : 'no data'}`,
+            // A late pulse is degraded, never a hard outage: the node may be fine.
+            state: n => {
+                if (!n.node || n.node.lastHeartbeatAgeMs == null) return 'no-data';
+                return Number(n.node.lastHeartbeatAgeMs) > 90000 ? 'degraded' : 'ok';
+            },
+        },
+    ];
+
+    function nodeMetricsHTML(comps) {
+        const nodes = NODE_KEYS.map(key => comps[key]).filter(Boolean);
+        if (!nodes.length) return '<div class="status-error">No shard nodes.</div>';
+        // A failed chart script must not blank the whole board.
+        if (!window.PrimeBotNodeChart) return '<div class="nc-empty">Chart module unavailable.</div>';
+        const rows = NODE_METRIC_ROWS.map(metric => {
+            const bars = nodes.map(comp => {
+                const value = metric.value(comp, comps[comp.key]);
+                return {
+                    label: NODE_LABELS[comp.key],
+                    value,
+                    display: metric.display(comp, comps[comp.key]),
+                    state: metric.state ? metric.state(comp) : (value == null ? 'no-data' : 'ok'),
+                    tip: metric.tip(comp, comps[comp.key]),
+                };
+            });
+            let note = '';
+            if (metric.key === 'uptime') {
+                // The most reliable cluster is the tallest bar, named.
+                const best = nodes
+                    .filter(n => n.uptime30 && n.uptime30.pct != null)
+                    .sort((a, b) => b.uptime30.pct - a.uptime30.pct)[0];
+                if (best) note = `Most reliable cluster: ${NODE_LABELS[best.key]}`;
+            }
+            return { key: metric.key, label: metric.label, caption: metric.caption, note, bars };
+        });
+        const model = window.PrimeBotNodeChart.buildValueModel({
+            rows, title: '', subtitle: '',
+        });
+        return window.PrimeBotNodeChart.renderValueHTML(model);
+    }
+
+    function fleetHTML(summary) {
+        if (!window.PrimeBotNodeChart) return '<div class="nc-empty">Chart module unavailable.</div>';
+        const fleet = summary.fleet || {};
+        const counts = [
+            { label: 'Online', value: fleet.online, state: fleet.online > 0 ? 'ok' : 'no-data' },
+            { label: 'Healthy', value: fleet.healthy, state: fleet.healthy > 0 ? 'ok' : 'no-data' },
+            { label: 'Active', value: fleet.active, state: fleet.active > 0 ? 'ok' : 'down' },
+            { label: 'Standby', value: fleet.standby, state: 'standby' },
+            { label: 'Offline', value: fleet.offline, state: fleet.offline > 0 ? 'down' : 'ok' },
+            { label: 'Incidents', value: summary.openIncidents || 0, state: summary.openIncidents > 0 ? 'degraded' : 'ok' },
+            { label: 'Temporary', value: fleet.temporary || 0, state: fleet.temporary > 0 ? 'degraded' : 'ok' },
+        ].map(entry => ({
+            label: entry.label,
+            value: Number(entry.value) || 0,
+            display: String(Number(entry.value) || 0),
+            state: entry.state,
+            tip: `${entry.label}: ${Number(entry.value) || 0} of ${fleet.total != null ? fleet.total : 3}`,
+        }));
+        const model = window.PrimeBotNodeChart.buildValueModel({
+            rows: [{ key: 'fleet', label: 'Clusters', caption: 'live count', note: '', bars: counts }],
+            title: '', subtitle: '',
+        });
+        return window.PrimeBotNodeChart.renderValueHTML(model);
     }
 
     function closeDetail() {
@@ -560,7 +688,7 @@
     function bindMouseStrips() {
         const tooltip = $('#status-tooltip');
         if (!tooltip) return;
-        const TIP_SELECTOR = '.uptime-bar[data-tip], .nc-bar[data-tip]';
+        const TIP_SELECTOR = '.nc-bar[data-tip]';
         // Touch clients have no hover: a tap pins the tooltip, and a tap outside
         // the chart dismisses it.
         document.addEventListener('click', (e) => {
@@ -697,19 +825,6 @@
     }
 
     /** Shard nodes in the new style: live stats + 30-day bars, one row each. */
-    function nodesSectionHTML(summary, comps) {
-        const present = NODE_KEYS.filter(key => comps[key]);
-        if (!present.length) return '';
-        return `
-          <div class="status-nodes">
-            <div class="status-nodes-head">
-              <span class="status-nodes-title">Shard nodes</span>
-              <span class="status-nodes-sub">SN1 · SN2 · SN3 — live stats and 30-day uptime</span>
-            </div>
-            <div class="node-chart" id="node-chart" aria-live="polite"></div>
-          </div>`;
-    }
-
     function render(summary) {
         const comps = {};
         for (const c of summary.components || []) comps[c.key] = c;
@@ -727,44 +842,38 @@
             byComponentDay[comp] = incidentsByDayMap(list);
         }
 
-        const grid = COLUMNS.map(k => comps[k]).filter(Boolean).map(c => componentCard(c, byComponentDay[c.key])).join('');
-
         const adminControls = summary.isAdmin
             ? `<div class="status-admin">
                  <span class="status-admin-hint">You have admin access. Incidents resolve automatically on recovery; use the API to manage maintenance windows.</span>
                </div>`
             : '';
 
+        const updated = Math.round((summary.measurement && summary.measurement.intervalMs || 60000) / 1000);
+        const card = (title, hint, body) => `
+        <div class="card status-components">
+          <div class="card-title"><span><span class="icon"></span> ${title}</span>
+            ${hint ? `<span class="status-update-hint">${hint}</span>` : ''}
+          </div>
+          ${body}
+        </div>`;
+
+        // Every statistic on this page is an `nc` chart: the same rows, bars,
+        // axis, typography and tooltips the shard nodes have always used.
         $('#status-result').innerHTML = `
         ${overallBanner(summary)}
-        ${shardInfra(comps, summary)}
+        ${card('Availability', `Updates every ${updated}s`, seriesChartHTML('availability-chart', '', '', availabilityRows(comps, null)))}
+        ${card('Shard downtime', 'minutes per day', seriesChartHTML('downtime-chart', '', '', downtimeRows(comps, null)))}
+        ${card('Live node metrics', 'per shard node', nodeMetricsHTML(comps))}
+        ${card('Fleet state', 'live counts', fleetHTML(summary) + shardEventsHTML(summary.shardEvents))}
         ${adminControls}
-        <div class="card status-components">
-          <div class="card-title"><span><span class="icon"></span> Components</span>
-            <span class="status-update-hint">Updates every ${Math.round((summary.measurement && summary.measurement.intervalMs || 60000) / 1000)}s</span>
-          </div>
-          <div class="status-grid">${grid || '<div class="status-error">No components.</div>'}</div>
-          ${nodesSectionHTML(summary, comps)}
-        </div>
         ${incidentsHTML(summary.activeIncidents, summary.resolvedIncidents)}
         `;
 
-        // Shard nodes: live stats paint straight away, the 30-day bars arrive from
-        // their own (minute-cached) request and repaint the same rows.
-        const nodesHost = $('#node-chart');
-        if (nodesHost && window.PrimeBotNodeChart) {
-            const liveNodes = nodeChartInput(null, comps);
-            if (liveNodes.length) {
-                lastNodeChart = { nodes: liveNodes, incidentsByDay: byComponentDay };
-                paintNodeChart(nodesHost, liveNodes, byComponentDay);
-            }
-        }
-        renderNodeChart(comps, byComponentDay);
+        // Rows paint straight away from the summary; the nodes' 30-day series
+        // arrives from its own (minute-cached) request and repaints the same rows.
+        renderCharts(comps, byComponentDay);
 
-        // Detail links: component cards and node rows both open the history modal.
-        $$('.status-card', $('#status-result')).forEach(card => {
-            card.addEventListener('click', () => openDetail(card.dataset.component, card.querySelector('.status-card-name').textContent));
-        });
+        // A row head opens the same history modal the card used to.
         $$('.nc-row-head[data-component]', $('#status-result')).forEach(row => {
             row.addEventListener('click', () => {
                 const name = row.querySelector('.nc-node');

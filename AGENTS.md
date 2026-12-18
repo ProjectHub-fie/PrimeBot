@@ -3275,3 +3275,30 @@ guess an emoji id** and never substitute an unrelated Unicode emoji.
 - `tests/statusNodeChart.test.js` runs the real module in a vm and the real
   `getNodeSeries` against a stubbed `monitorDb`; it also asserts the wiring
   (script order, endpoint shape, `min-width: 0` on every grid level).
+
+### Every /stats statistic is an `nc` chart
+
+- The node chart (`nc` namespace, `window.PrimeBotNodeChart`) is the **only**
+  visual language on the board: one row per stat, a shared axis under the rows,
+  legend in the figure head, `.nc-bar bar-<state>` bars. Cards and stat tiles
+  are gone (`.status-grid`, `.status-card*`, `.uptime-strip`, `.infra-*` and the
+  `shardInfra()` builder were deleted).
+- Two modes, same geometry/typography/axis:
+  - **series rows** (`buildModel` + `renderHTML`): one row per component/node,
+    one bar per day, 30 columns. Used by Availability and Shard downtime.
+  - **value rows** (`buildValueModel` + `renderValueHTML`): one bar per
+    *category* (SN1·SN2·SN3, or the fleet states), numeric readout pinned under
+    each bar's own column, names on the shared axis. Used by Live node metrics
+    and Fleet state.
+- The four charts on `/stats` are Availability (`#availability-chart`), Shard
+  downtime (`#downtime-chart`), Live node metrics and Fleet state. Each series
+  row is still `<button data-component>` so the detail modal opens as before.
+- Value charts cap only the **bars and the axis** (`nc-value-plot`, 76px per
+  column) — the row head keeps the card width so its label and readout line up
+  with every other row. Under 560px the readouts hide; tooltips keep the values.
+- A stat that lived in a chip must reappear as a row (Gateway, Shards with its
+  shard ids in the tooltip, Servers, CPU, Memory, Heartbeat). `heightFor` keeps
+  a 2px sliver for `hasData: false` **and** for a real `0`, so a zero bar is
+  visible but greyed (`.nc-bar-zero`).
+- `status.js` degrades to "Chart module unavailable" if `window.PrimeBotNodeChart`
+  is missing, so a failed script load cannot blank the board.

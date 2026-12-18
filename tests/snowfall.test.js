@@ -193,7 +193,7 @@ test('flakes carry depth-consistent size, speed and opacity', () => {
     for (let i = 0; i < 200; i += 1) {
         const flake = snow.flakeFor(rng, BOUNDS);
         assert.ok(flake.depth >= 0 && flake.depth <= 1);
-        assert.ok(flake.r >= 0.7 && flake.r <= 2.9, `radius ${flake.r}`);
+        assert.ok(flake.r >= 3.7 && flake.r <= 5.9, `radius ${flake.r}`);
         assert.ok(flake.vy >= 12 && flake.vy <= 46, `fall speed ${flake.vy}`);
         assert.ok(flake.alpha >= 0.22 && flake.alpha <= 0.66, `alpha ${flake.alpha}`);
         assert.ok(flake.amp > 0 && flake.freq > 0, 'sway is always positive');

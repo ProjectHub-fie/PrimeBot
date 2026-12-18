@@ -515,6 +515,7 @@ test('16: the client renders all 30 bar elements for a 30-position series', () =
     const fs = require('node:fs');
     const vm = require('node:vm');
     const src = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'status.js'), 'utf8');
+    const chartSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'nodeChart.js'), 'utf8');
 
     // Minimal DOM: the script builds the shell then paints the summary.
     const listeners = {};
@@ -572,19 +573,40 @@ test('16: the client renders all 30 bar elements for a 30-position series', () =
     ctx.window.document = doc;
     ctx.window.fetch = ctx.fetch;
     vm.createContext(ctx);
+    vm.runInContext(chartSrc, ctx);
     vm.runInContext(src, ctx);
 
     // Flush the async init.
     return new Promise(resolve => setTimeout(() => {
         const result = elements.get('#status-result');
         assert.ok(result && result.innerHTML, 'the board rendered');
-        const bars = (result.innerHTML.match(/class="uptime-bar bar-/g) || []).length;
-        // 4 components × 30 positions = 120 bars (never a single lit bar).
-        assert.equal(bars, 120, `expected 120 bars, got ${bars}`);
-        assert.ok(result.innerHTML.includes('role-standby'), 'standby chip rendered');
-        assert.ok(result.innerHTML.includes('role-active'), 'active chip rendered');
-        assert.ok(result.innerHTML.includes('No shards assigned'), 'standby shard chip rendered');
-        assert.ok(result.innerHTML.includes('Standby clusters'), 'fleet standby count rendered');
+        // Every stat is a row now, and each day-series row owns one bar slot.
+        // (This stub hands out a fresh node per querySelector, so the painted
+        // bars land outside `#status-result`; the chart module is asserted
+        // directly below and in tests/statusNodeChart.test.js.)
+        // Fixture has bot + sn1..sn3, so availability is 5 rows (bot, fleet,
+        // three nodes) and downtime is 4 (three nodes, fleet).
+        const slots = (result.innerHTML.match(/data-bars="/g) || []).length;
+        assert.equal(slots, 9, `expected a slot per series row, got ${slots}`);
+        assert.ok(result.innerHTML.includes('data-bars="bot"'), 'components get a graph too');
+        assert.ok(result.innerHTML.includes('data-bars="sn1"'), 'nodes get a graph');
+        assert.ok(result.innerHTML.includes('data-bars="fleet"'), 'the fleet gets its own row');
+        // The value charts are static: their bars are in the board markup.
+        const valueBars = (result.innerHTML.match(/class="nc-bar bar-/g) || []).length;
+        assert.equal(valueBars, 28, `expected 7 metric rows x 3 + 7 fleet bars, got ${valueBars}`);
+
+        // One 30-day series still renders 30 positions — never a single bar.
+        const chart = ctx.window.PrimeBotNodeChart;
+        const model = chart.buildModel({
+            nodes: [{ key: 'sn1', label: 'SN1', series }], width: 900,
+        });
+        const markup = chart.barsHTML(model.rows[0], model.dayCount);
+        assert.equal((markup.match(/class="nc-bar bar-/g) || []).length, 30, '30 positions');
+        // Chips became chart rows: the same facts are now bars + axis names.
+        assert.ok(result.innerHTML.includes('>Standby<'), 'standby column rendered');
+        assert.ok(result.innerHTML.includes('>Active<'), 'active column rendered');
+        assert.match(result.innerHTML, /nc-value[^>]*>0\/0</, 'standby nodes report no ready shards');
+        assert.ok(result.innerHTML.includes('>Offline<'), 'offline column rendered');
         resolve();
     }, 20));
 });

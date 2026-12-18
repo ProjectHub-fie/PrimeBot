@@ -4355,19 +4355,6 @@ select:focus {
 .overall-critical .overall-orb { background: #b0181b; box-shadow: 0 0 0 6px rgba(176,24,27,0.2); }
 .overall-no-data .overall-orb { background: #8c8c94; box-shadow: 0 0 0 6px rgba(140,140,148,0.15); }
 
-.status-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px;
-}
-.status-card {
-  display: flex; flex-direction: column; gap: 10px; text-align: left;
-  background: var(--surface-1); border: 1px solid var(--border-soft); border-radius: 14px;
-  padding: 14px 16px; cursor: pointer; color: var(--text);
-  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
-  font: inherit;
-}
-.status-card:hover { transform: translateY(-2px); border-color: var(--border-strong); box-shadow: var(--shadow-sm); }
-.status-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.status-card-top { display: flex; align-items: center; gap: 8px; }
 .status-dot { width: 10px; height: 10px; border-radius: 50%; flex: 0 0 auto; }
 .dot-ok { background: #23a55a; }
 .dot-degraded { background: #f0b232; }
@@ -4380,7 +4367,6 @@ select:focus {
 /* Healthy STANDBY node: online but not serving shards. Blurple reads as a
    neutral "standby" state — never red, which means genuinely offline. */
 .dot-standby { background: #5865f2; }
-.status-card-name { font-weight: 600; font-size: 0.95rem; flex: 1 1 auto; }
 .status-pill {
   font-size: 0.7rem; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em;
   padding: 3px 8px; border-radius: 999px; white-space: nowrap;
@@ -4391,25 +4377,16 @@ select:focus {
 .pill-stale { color: #9aa0aa; background: rgba(154,160,170,0.16); }
 .pill-down { color: #ed4245; background: rgba(237,66,69,0.14); }
 .pill-no-data { color: #8c8c94; background: rgba(140,140,148,0.14); }
-.status-card-uptime { margin-top: 4px; }
-.status-uptime-big { font-family: 'Sora', sans-serif; font-size: 1.6rem; font-weight: 700; }
-.status-uptime-cap { margin-left: 8px; color: var(--text-dim); font-size: 0.78rem; }
-.uptime-strip {
-  display: flex; gap: 3px; height: 22px; align-items: stretch; padding-top: 2px;
-}
-.uptime-bar { flex: 1 1 0; border-radius: 3px; position: relative; }
 .bar-ok       { background: #23a55a; }
 .bar-degraded { background: #f0b232; }
 .bar-partial  { background: #e67e22; }
 .bar-down     { background: #ed4245; }
 .bar-no-data  { background: rgba(140,140,148,0.35); }
 .bar-maint    { background: #5865f2; }
-.status-card-foot { display: flex; align-items: center; justify-content: space-between; margin-top: auto; }
 .status-foot-chip {
   font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.05em;
   color: var(--text-dim); border: 1px solid var(--border-soft); border-radius: 6px; padding: 2px 6px;
 }
-.status-foot-last { font-size: 0.72rem; color: var(--text-dim); }
 /* Node role chip: distinguishes the active node from a healthy standby. */
 .status-foot-chip.node-role.role-active { color: #23a55a; border-color: rgba(35,165,90,0.4); }
 .status-foot-chip.node-role.role-standby { color: #5865f2; border-color: rgba(88,101,242,0.4); }
@@ -4485,6 +4462,27 @@ select:focus {
   font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.05em;
   color: var(--text-dim); white-space: nowrap;
 }
+.nc-bars-slot, .nc-axis-slot { display: block; min-width: 0; }
+/* Value rows (one bar per category): same strip, capped so 3 bars never become
+   slabs, plus the numeric readout pinned under each bar's own column. */
+.nc-value-plot { min-width: 0; }
+.nc-bars-value { height: 56px; }
+.nc-values {
+  display: grid; gap: 2px; margin-top: 4px;
+  font-size: 0.72rem; color: var(--text-dim); text-align: center;
+}
+.nc-value {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.nc-bar-zero { height: 2px !important; background: rgba(140,140,148,0.35); }
+.nc-row-head-static { cursor: default; }
+.nc-row-head-static:hover .nc-node { color: inherit; }
+@media (max-width: 560px) {
+  /* Three columns fit; seven do not — the tooltips still carry every value. */
+  .nc-values { display: none; }
+  .nc-bars-value { height: 44px; }
+}
 .nc-bars {
   display: grid; align-items: end; gap: 1px; height: 46px; min-width: 0;
   border-bottom: 1px solid var(--border-soft);
@@ -4534,22 +4532,6 @@ select:focus {
 .status-tooltip strong { color: #fff; }
 
 .status-infra { margin-bottom: 0; }
-.infra-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px;
-  margin: 14px 0;
-}
-.infra-stat {
-  background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: 12px;
-  padding: 14px; display: flex; flex-direction: column; gap: 4px;
-}
-.infra-num { font-family: 'Sora', sans-serif; font-size: 1.35rem; font-weight: 700; }
-.infra-cap { color: var(--text-dim); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
-.infra-service {
-  border-top: 1px solid var(--border-soft); padding-top: 12px; display: flex; gap: 8px;
-  color: var(--text-dim); font-size: 0.85rem; align-items: baseline;
-}
-.infra-service strong { color: var(--text); font-size: 1rem; }
-
 .status-admin {
   border: 1px dashed var(--border-strong); border-radius: 12px; padding: 12px 16px;
   color: var(--text-dim); font-size: 0.82rem; background: rgba(88,101,242,0.05);
@@ -4649,13 +4631,12 @@ select:focus {
 .sk-banner { height: 76px; border-radius: var(--radius-lg, 14px); }
 .sk-infra { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; }
 .sk-stat { height: 66px; border-radius: 10px; }
-.sk-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
-.sk-card { height: 132px; border-radius: var(--radius-lg, 14px); }
+.sk-rows { display: flex; flex-direction: column; gap: 12px; }
+.sk-row { height: 96px; border-radius: var(--radius-lg, 14px); }
 .sk-lines { display: flex; flex-direction: column; gap: 10px; }
 .sk-line { height: 44px; border-radius: 10px; }
 @media (max-width: 720px) {
   .sk-infra { grid-template-columns: repeat(3, 1fr); }
-  .sk-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) { .sk-shimmer { animation: none; } }
 
