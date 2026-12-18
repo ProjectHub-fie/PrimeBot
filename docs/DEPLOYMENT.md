@@ -40,7 +40,7 @@ run id travel as job outputs.
 | Deployment panel | `/stats` (dashboard) | Read-only view of the rollout. No deploy button by design. |
 
 Node count and shard count are different things: `DEPLOYMENT_STAGE_ORDER=sn1,sn2,sn3`
-is three **nodes**; `SHARD_COUNT=12` is twelve **shards** distributed across them
+is three **nodes**; `SHARD_COUNT=8` is eight **shards** distributed across them
 by the existing sharding coordinator.
 
 ---
@@ -145,7 +145,7 @@ fails if the two locations ever drift apart.
 | --- | --- | --- |
 | `DEPLOY_CONTROL_URL` | `https://sn1.example.com:8790` | **Required.** Base URL of a node's deployment receiver, or all three comma-separated. Normally the same base URL as the `NODE_SN1_DEPLOY_URL` secret. |
 | `DEPLOYMENT_STAGE_ORDER` | `sn1,sn2,sn3` | Rollout order. Never parallel. |
-| `SHARD_COUNT` | `12` | Total gateway shards (must be ≥ node count). |
+| `SHARD_COUNT` | `8` | Total gateway shards (must be ≥ node count). |
 | `PRODUCTION_URL` | `https://…` | Cosmetic link for the environment. |
 
 Set the control URL once:
@@ -181,7 +181,7 @@ Add to each host's environment (see `.env.example` for the full list):
 
 ```bash
 NODE_ROLE=sn1                       # sn2 on the second host, sn3 on the third
-SHARD_COUNT=12                      # same on every host
+SHARD_COUNT=8                       # same on every host
 SHARD_NODES=sn1,sn2,sn3             # same on every host
 
 DEPLOYMENT_ENABLED=true
@@ -441,7 +441,7 @@ reachable when the runner died mid-stage. The lock then expires after
 | Existing | Role in the deployment system |
 | --- | --- |
 | `npm start` → `node start-bot.js` → `index.js` | Unchanged. The receiver starts inside `index.js`. |
-| `NODE_ROLE` / `SHARD_NODES` / `SHARD_COUNT` (12) | `DEPLOYMENT_NODE_ID` defaults to `NODE_ROLE`; shard count and node order come from the same values. |
+| `NODE_ROLE` / `SHARD_NODES` / `SHARD_COUNT` (8) | `DEPLOYMENT_NODE_ID` defaults to `NODE_ROLE`; shard count and node order come from the same values. |
 | `bot_node_status` (SEASON DB) | Now also carries `commit_sha` + `release_id`, so the verifier reads what each node actually runs. |
 | `utils/sharding/*` coordinator | Supplies the live snapshot used by the shard pre-flight check. |
 | `dashboard/auth.js` (`canBypassFeatureGates`) | Owner gate for `/api/deployment`. |
