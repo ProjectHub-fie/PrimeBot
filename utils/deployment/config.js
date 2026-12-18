@@ -23,8 +23,8 @@ const DEFAULTS = Object.freeze({
     restartTimeoutMs: 2 * 60 * 1000,
     stageOrder: ['sn1', 'sn2', 'sn3'],
     githubRepo: 'ProjectHub-fie/PrimeBot',
-    releaseWorkflow: 'release-prepare.yml',
-    deployWorkflow: 'deploy-production.yml',
+    releaseWorkflow: 'release-deploy.yml',
+    deployWorkflow: 'release-deploy.yml',
 });
 
 const MIN_SECRET_LENGTH = 16;
@@ -85,8 +85,8 @@ function resolveDeploymentConfig(env = process.env) {
     const explicitNodeId = String(env.DEPLOYMENT_NODE_ID || '').trim().toLowerCase();
     const nodeId = explicitNodeId || identity.role;
     const secret = String(env.DEPLOYMENT_WEBHOOK_SECRET || '');
-    // Registration is a different capability from deploying: Release Prepare
-    // gets its own secret so the workflow that runs on every push to main never
+    // Registration is a different capability from deploying: the RELEASE
+    // section gets its own secret so the section that prepares a release never
     // holds the credential that can ask a node to deploy.
     const controlSecret = firstNonBlank(env.DEPLOYMENT_CONTROL_SECRET) || secret;
     const stageOrder = parseStageOrder(env.DEPLOYMENT_STAGE_ORDER);
@@ -161,5 +161,6 @@ function describeGithubVerification(config) {
 }
 
 module.exports = {
-    resolveDeploymentConfig, describeGithubVerification, DEFAULTS, MIN_SECRET_LENGTH, parseStageOrder,
+    resolveDeploymentConfig, describeGithubVerification, firstNonBlank,
+    DEFAULTS, MIN_SECRET_LENGTH, parseStageOrder,
 };

@@ -11,8 +11,17 @@
  * The transport is injectable so the sequencing, the stop-on-failure rule and
  * the SHA verification are testable without a network or a bot.
  *
+ * With `--skip-deployed` a node already running the approved SHA is skipped, so
+ * re-running an interrupted rollout does not restart healthy nodes again.
+ *
+ * When the driver gives up on a stage it tells the fleet to stop
+ * (`POST /deploy/abort`): a node that never comes back cannot report its own
+ * failure, and leaving the rollout DEPLOYING would hold the persistent lock
+ * until its TTL. The coordinator then records the failure, releases the lock
+ * and the run can be retried.
+ *
  * Usage (in the workflow):
- *   node scripts/deploy-rollout.js --release-id <id> --sha <sha> --run-id <id>
+ *   node scripts/deploy-rollout.js --release-id <id> --sha <sha> --run-id <id> [--skip-deployed]
  *
  * Environment:
  *   DEPLOYMENT_WEBHOOK_SECRET   shared HMAC secret (required)
@@ -52,6 +61,31 @@ function signedFetch({ secret, url, method = 'GET', payload = null, request, tim
 const sleepDefault = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
+ * Ask the fleet to stop an in-flight rollout. Best effort: the first node that
+ * answers wins, and a failure here must not mask the rollout failure itself.
+ */
+async function abortRollout({ nodes, secret, releaseId, commitSha, request, nodeId, reason, log }) {
+    for (const node of nodes) {
+        if (!node.url) continue;
+        try {
+            const res = await signedFetch({
+                secret, url: `${node.url}/deploy/abort`, method: 'POST', request,
+                payload: { releaseId, commitSha, nodeId, reason },
+            });
+            const body = await safeJson(res);
+            if (res.ok && body && body.ok) {
+                log(`■ rollout stopped in the fleet: ${body.status}`);
+                return body;
+            }
+        } catch {
+            // try the next node
+        }
+    }
+    log('⚠ could not reach the fleet to stop the rollout; the lock expires on its own');
+    return null;
+}
+
+/**
  * @param {object} params
  * @param {Array<{nodeId: string, url: string}>} params.nodes
  * @param {string} params.secret
@@ -60,19 +94,51 @@ const sleepDefault = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 async function runRollout({
     nodes, secret, releaseId, commitSha, workflowRunId = null, owner = 'github-actions',
     request = globalThis.fetch, sleep = sleepDefault, log = console.log,
-    nodeTimeoutMs = 300_000, pollIntervalMs = 5_000, now = Date.now,
+    nodeTimeoutMs = 300_000, pollIntervalMs = 5_000, now = Date.now, skipDeployed = false,
+    abortOnFailure = false,
 }) {
     const results = [];
+    // Record the failure, stop the fleet and hand the same shape back.
+    const stop = async (nodeId, failure, { manual = false } = {}) => {
+        results.push({ nodeId, ...failure });
+        if (abortOnFailure) {
+            await abortRollout({
+                nodes, secret, releaseId, commitSha, request, nodeId,
+                reason: failure.error || failure.status, log,
+            });
+        }
+        return manual
+            ? { ok: false, manual: true, results, failedAt: nodeId }
+            : { ok: false, results, failedAt: nodeId };
+    };
     for (const node of nodes) {
         if (!node.url) {
             const failure = {
-                nodeId: node.nodeId, status: 'BLOCKED',
+                status: 'BLOCKED',
                 error: `${node.envKey || `NODE_${node.nodeId.toUpperCase()}_DEPLOY_URL`} is not configured — `
                     + 'this node needs a manual restart (see docs/DEPLOYMENT.md)',
             };
-            results.push(failure);
             log(`✖ ${node.nodeId}: ${failure.error}`);
-            return { ok: false, manual: true, results, failedAt: node.nodeId };
+            return stop(node.nodeId, failure, { manual: true });
+        }
+
+        if (skipDeployed) {
+            // A retried rollout must not restart a node that is already on the
+            // approved commit: ask it first, and only act if it is not.
+            let running = null;
+            try {
+                const probe = await signedFetch({ secret, url: `${node.url}/deploy/status`, method: 'GET', request });
+                running = await safeJson(probe);
+            } catch {
+                // Unreachable here is not a skip: fall through and let the
+                // deployment request report it properly.
+                running = null;
+            }
+            if (running && running.status === 'DEPLOYED' && running.runningSha === commitSha) {
+                results.push({ nodeId: node.nodeId, status: 'ALREADY_DEPLOYED', runningSha: running.runningSha });
+                log(`= ${node.nodeId}: already running ${commitSha.slice(0, 12)} — skipped`);
+                continue;
+            }
         }
 
         log(`▶ ${node.nodeId}: requesting ${releaseId} (${commitSha.slice(0, 12)})`);
@@ -83,24 +149,21 @@ async function runRollout({
                 payload: { releaseId, commitSha, workflowRunId, owner, nodeId: node.nodeId },
             });
         } catch (err) {
-            results.push({ nodeId: node.nodeId, status: 'UNREACHABLE', error: err.message });
             log(`✖ ${node.nodeId}: unreachable (${err.message})`);
-            return { ok: false, results, failedAt: node.nodeId };
+            return stop(node.nodeId, { status: 'UNREACHABLE', error: err.message });
         }
 
         const body = await safeJson(response);
         if (response.status === 202 && body && body.manual) {
-            results.push({
-                nodeId: node.nodeId, status: 'RESTART_REQUIRED', error: body.instructions || 'manual restart required',
-            });
             log(`⚠ ${node.nodeId}: files staged, manual restart required`);
-            return { ok: false, manual: true, results, failedAt: node.nodeId };
+            return stop(node.nodeId, {
+                status: 'RESTART_REQUIRED', error: body.instructions || 'manual restart required',
+            }, { manual: true });
         }
         if (!response.ok || !body || body.ok !== true) {
             const error = (body && (body.error || body.reason)) || `http_${response.status}`;
-            results.push({ nodeId: node.nodeId, status: 'REJECTED', error });
             log(`✖ ${node.nodeId}: request rejected (${error})`);
-            return { ok: false, results, failedAt: node.nodeId };
+            return stop(node.nodeId, { status: 'REJECTED', error });
         }
 
         const deadline = now() + nodeTimeoutMs;
@@ -128,20 +191,20 @@ async function runRollout({
             if (status && (TERMINAL_FAIL.has(status.status) || status.runningSha && status.runningSha !== commitSha
                 && TERMINAL_OK.has(status.status))) {
                 const error = status.error || `unexpected_status:${status.status}`;
-                results.push({ nodeId: node.nodeId, status: 'FAILED', error, runningSha: status.runningSha || null });
                 log(`✖ ${node.nodeId}: ${error}`);
-                return { ok: false, results, failedAt: node.nodeId };
+                return stop(node.nodeId, {
+                    status: 'FAILED', error, runningSha: status.runningSha || null,
+                });
             }
             await sleep(pollIntervalMs);
         }
         if (deployed) continue;
-        results.push({
-            nodeId: node.nodeId, status: 'TIMEOUT',
+        log(`✖ ${node.nodeId}: health check timed out`);
+        return stop(node.nodeId, {
+            status: 'TIMEOUT',
             error: `no healthy ${commitSha.slice(0, 12)} within ${Math.round(nodeTimeoutMs / 1000)}s`,
             last,
         });
-        log(`✖ ${node.nodeId}: health check timed out`);
-        return { ok: false, results, failedAt: node.nodeId };
     }
     return { ok: true, results };
 }
@@ -183,6 +246,9 @@ async function main() {
         owner: args.owner || process.env.GITHUB_ACTOR || 'github-actions',
         nodeTimeoutMs: Number(process.env.DEPLOY_NODE_TIMEOUT_MS || 300_000),
         pollIntervalMs: Number(process.env.DEPLOY_POLL_INTERVAL_MS || 5_000),
+        skipDeployed: args['skip-deployed'] === true
+            || String(process.env.DEPLOY_SKIP_DEPLOYED || '') === 'true',
+        abortOnFailure: args['no-abort'] !== true,
     });
     console.log(`::group::Rollout summary`);
     for (const row of result.results) {

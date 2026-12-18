@@ -868,6 +868,11 @@ function sanitizeNode(node) {
         assignmentReason: node.assignmentReason || null,
         recoveryStatus: node.recoveryStatus || null,
         capacity: node.capacity == null ? null : node.capacity,
+        // Load, not identity: the public board draws these as rows (servers,
+        // CPU, memory) and they say nothing about who is connected.
+        guildCount: node.guildCount == null ? null : Number(node.guildCount),
+        cpuPercent: node.cpuPercent == null ? null : Number(node.cpuPercent),
+        ramMB: node.ramMB == null ? null : Number(node.ramMB),
     };
 }
 

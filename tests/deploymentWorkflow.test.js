@@ -1,8 +1,14 @@
-// Workflow boundaries for the deployment system.
+// Workflow boundaries for the unified Release & Deploy workflow.
 //
 // These assertions are the machine-checked version of the core requirement:
-// merging a PR prepares a release but can NEVER deploy it, and deployment only
-// happens through the manual, reviewer-protected workflow.
+// ONE manually dispatched workflow with TWO sections. RELEASE prepares, tags,
+// registers and verifies a release and can never touch a node; DEPLOYMENT
+// continues from it automatically, waits behind the `production` environment,
+// and only rolls out after a reviewer approves.
+//
+// The superseded pair (release-prepare.yml + deploy-production.yml) is gone:
+// keeping either would mean two release registrations and two ways to start a
+// rollout, which is exactly what this consolidation removes.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -15,12 +21,16 @@ const ROOT = path.join(__dirname, '..');
 // into .github/workflows/). Validate whichever copy is authoritative.
 const INSTALLED_WORKFLOWS = path.join(ROOT, '.github', 'workflows');
 const SOURCE_WORKFLOWS = path.join(ROOT, 'deploy', 'workflows');
-const WORKFLOWS = fs.existsSync(path.join(INSTALLED_WORKFLOWS, 'deploy-production.yml'))
+const WORKFLOWS = fs.existsSync(path.join(INSTALLED_WORKFLOWS, 'release-deploy.yml'))
     ? INSTALLED_WORKFLOWS
     : SOURCE_WORKFLOWS;
-const DEPLOY = fs.readFileSync(path.join(WORKFLOWS, 'deploy-production.yml'), 'utf8');
-const PREPARE = fs.readFileSync(path.join(WORKFLOWS, 'release-prepare.yml'), 'utf8');
+const WORKFLOW = fs.readFileSync(path.join(WORKFLOWS, 'release-deploy.yml'), 'utf8');
 const { install, FILES } = require('../scripts/install-workflows');
+
+const RELEASE_AT = WORKFLOW.search(/^ {2}release:/m);
+const DEPLOY_AT = WORKFLOW.search(/^ {2}deploy:/m);
+const RELEASE = WORKFLOW.slice(RELEASE_AT, DEPLOY_AT);
+const DEPLOY = WORKFLOW.slice(DEPLOY_AT);
 
 /** Keys directly under a top-level mapping key (e.g. the `on:` triggers). */
 function childKeys(yaml, key) {
@@ -37,181 +47,315 @@ function childKeys(yaml, key) {
     return keys;
 }
 
+/** The text of one `- name:` step, up to the next step. */
+function stepBlock(yaml, name) {
+    const at = yaml.indexOf(`- name: ${name}`);
+    if (at < 0) return '';
+    const rest = yaml.slice(at + 1);
+    const next = rest.search(/^\s{6}- name:/m);
+    return next === -1 ? rest : rest.slice(0, next);
+}
+
+/** The `on:` block only, so a job named like a trigger cannot confuse it. */
+function onBlock(yaml) {
+    const at = yaml.search(/^on:/m);
+    const rest = yaml.slice(at);
+    const end = rest.search(/^\S/m);
+    return end === -1 ? rest : rest.slice(0, end);
+}
+
 function topLevelKeys(yaml) {
     return yaml.split('\n')
         .filter(line => /^[A-Za-z_][A-Za-z0-9_-]*:/.test(line))
         .map(line => line.slice(0, line.indexOf(':')));
 }
 
-test('workflows: the deploy workflow is manual-only', () => {
-    const triggers = childKeys(DEPLOY, 'on');
-    assert.deepEqual(triggers, ['workflow_dispatch'],
-        `deploy-production.yml must only be manually dispatched, got: ${triggers.join(', ')}`);
+// ── One workflow, manual only ───────────────────────────────────────────────
+
+test('unified: there is exactly one release/deploy workflow', () => {
+    const files = fs.readdirSync(WORKFLOWS);
+    assert.deepEqual(FILES, ['release-deploy.yml'], 'the installer manages the unified workflow');
+    for (const retired of ['release-prepare.yml', 'deploy-production.yml']) {
+        assert.equal(files.includes(retired), false,
+            `${retired} must be deleted — it would register a release or start a rollout on its own`);
+    }
+    assert.ok(files.includes('release-deploy.yml'), 'release-deploy.yml is installed');
 });
 
-test('workflows: no automatic trigger can deploy', () => {
+test('unified: the workflow is manual-only', () => {
+    const triggers = childKeys(WORKFLOW, 'on');
+    assert.deepEqual(triggers, ['workflow_dispatch'],
+        `release-deploy.yml must only be manually dispatched, got: ${triggers.join(', ')}`);
+});
+
+test('unified: no automatic trigger can release or deploy', () => {
+    const triggers = onBlock(WORKFLOW);
     for (const forbidden of ['push', 'pull_request', 'pull_request_target', 'workflow_run', 'schedule', 'release']) {
-        assert.equal(new RegExp(`^  ${forbidden}:`, 'm').test(DEPLOY), false,
-            `deploy-production.yml must not trigger on ${forbidden}`);
+        assert.equal(new RegExp(`^ {2}${forbidden}:`, 'm').test(triggers), false,
+            `release-deploy.yml must not trigger on ${forbidden}`);
     }
 });
 
-test('workflows: merging to main prepares but never deploys', () => {
-    const triggers = childKeys(PREPARE, 'on');
-    assert.ok(triggers.includes('push'), 'release-prepare runs on push to main');
-    assert.ok(!triggers.includes('workflow_dispatch') || true);
-    assert.equal(/deploy-rollout\.js/.test(PREPARE), false, 'preparation must not run the rollout script');
-    assert.equal(/^\s{4}environment:/m.test(PREPARE), false, 'preparation must not use an environment');
-    // Registering a release needs the shared secret. That is not a deploy
-    // capability: the receiver re-verifies the tag and run against GitHub, and
-    // `/deploy` still refuses to start without an approval recorded from a
-    // verified `production` review, which this workflow cannot produce.
-    assert.match(PREPARE, /deploy-control\.js prepare/, 'preparation registers the release it produced');
-    assert.equal(/deploy-control\.js approve/.test(PREPARE), false, 'preparation must never record approvals');
-    assert.equal(/deploy-rollout|\/deploy\s|\/deploy"/.test(PREPARE), false, 'preparation must not call the deploy endpoint');
+test('unified: a release is dispatched on main only', () => {
+    // The approval is read back for this run, so the run's head must be the
+    // commit being released; anything else and that binding is meaningless.
+    assert.match(RELEASE, /REF_TYPE[\s\S]{0,200}REF_NAME/);
+    assert.match(RELEASE, /"\$REF_NAME" != "main"/);
 });
 
-test('workflows: preparation needs no production deployment URL', () => {
-    // Regression: release-prepare.yml read `vars.DEPLOY_CONTROL_URL ||
-    // secrets.NODE_SN1_DEPLOY_URL`. The node URLs are `production` environment
-    // secrets, invisible in a workflow without that environment, so the release
-    // failed with "set DEPLOY_CONTROL_URL (repo variable) or
-    // NODE_SN1_DEPLOY_URL (secret)" on a step that only registers metadata.
-    assert.equal(/NODE_SN\d_DEPLOY_URL/.test(PREPARE), false,
-        'preparation must not reference the production environment node URLs');
-    assert.equal(/secrets\.NODE_SN/.test(PREPARE), false,
-        'preparation must not reference node secrets at all');
-    assert.match(PREPARE, /DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\}\}/,
+test('unified: the two sections are two jobs, in order', () => {
+    assert.ok(RELEASE_AT > 0, 'a RELEASE job exists');
+    assert.ok(DEPLOY_AT > RELEASE_AT, 'DEPLOYMENT comes after RELEASE');
+    assert.deepEqual(childKeys(WORKFLOW, 'jobs'), ['release', 'deploy']);
+});
+
+test('unified: only DEPLOYMENT is behind the production approval gate', () => {
+    assert.match(DEPLOY, /environment:\s*\n\s*name:\s*production/,
+        'the deployment job must reference the production environment so required reviewers gate it');
+    assert.equal(/^\s{4}environment:/m.test(RELEASE), false,
+        'the release section must never wait for an approval');
+});
+
+test('unified: a run is serialised', () => {
+    assert.match(WORKFLOW, /concurrency:\s*\n\s*group:\s*release-deploy\s*\n\s*cancel-in-progress:\s*false/);
+});
+
+// ── Section 1: RELEASE ─────────────────────────────────────────────────────
+
+test('unified: RELEASE checks out, installs, validates and tests before tagging', () => {
+    const checkoutAt = RELEASE.indexOf('actions/checkout');
+    const installAt = RELEASE.indexOf('npm ci');
+    const validateAt = RELEASE.indexOf('validate-deployment-config.js');
+    const testAt = RELEASE.indexOf('npm test');
+    const manifestAt = RELEASE.indexOf('release-manifest.js');
+    const tagAt = RELEASE.indexOf('git tag -f');
+    assert.ok(checkoutAt > 0 && checkoutAt < installAt, 'checkout precedes install');
+    assert.ok(installAt < validateAt, 'install precedes config validation');
+    assert.ok(validateAt < testAt, 'config validation precedes the test suite');
+    assert.ok(testAt < manifestAt, 'the manifest records the test outcome');
+    assert.ok(manifestAt < tagAt, 'the tag is created only after the manifest');
+    assert.match(RELEASE, /ref:\s*\$\{\{\s*github\.sha\s*\}\}/, 'RELEASE checks out the dispatched commit');
+});
+
+test('unified: RELEASE refuses a manifest that is not READY', () => {
+    assert.match(RELEASE, /m\.status !== "READY"/);
+    assert.match(RELEASE, /m\.tests\.failed > 0/);
+    assert.match(RELEASE, /m\.commitSha !== process\.env\.COMMIT_SHA/);
+});
+
+test('unified: RELEASE registers the release strictly and confirms READY from the fleet', () => {
+    const registerAt = RELEASE.indexOf('deploy-control.js prepare');
+    const statusAt = RELEASE.indexOf('deploy-control.js status');
+    assert.ok(registerAt > 0, 'RELEASE registers the release it produced');
+    // The failure record is allowed to be best effort; the real registration is
+    // not. Only the successful path counts.
+    const successfulPath = RELEASE.split('Record a failed preparation')[0];
+    assert.equal(/deploy-control\.js prepare --optional/.test(successfulPath), false,
+        'RELEASE registers strictly — a release that is not registered is not deployable');
+    assert.ok(statusAt > registerAt, 'RELEASE confirms READY only after registering');
+    assert.match(RELEASE, /--expect-ready/, 'READY is asserted, not assumed');
+    assert.match(RELEASE, /DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\}\}/,
         'the control URL comes from an explicit repository variable');
-    assert.match(PREPARE, /deploy-control\.js prepare --optional/,
-        'a missing control URL must not fail the release');
-    assert.equal(/set DEPLOY_CONTROL_URL \(repo variable\) or/.test(PREPARE), false,
-        'the hard requirement is gone');
 });
 
-test('workflows: deployment keeps the URL requirement and registers before approving', () => {
-    assert.match(DEPLOY, /DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\|\|\s*secrets\.NODE_SN1_DEPLOY_URL\s*\}\}/,
-        'the deployment workflow may fall back to the production-scoped secret');
-    assert.match(DEPLOY, /\[ -n "\$DEPLOY_CONTROL_URL" \] \|\|/, 'deployment still fails loudly without a URL');
-    assert.equal(/deploy-control\.js prepare --optional/.test(DEPLOY), false,
-        'deployment registers strictly, never optionally');
+test('unified: RELEASE never references a node URL or the deploy secret', () => {
+    assert.equal(/NODE_SN\d_DEPLOY_URL/.test(RELEASE), false,
+        'the release section must not be able to reach a node');
+    assert.equal(/secrets\.NODE_SN/.test(RELEASE), false, 'no node secrets in the release section');
+    assert.equal(/DEPLOYMENT_WEBHOOK_SECRET/.test(RELEASE), false,
+        'the release section must not hold the deployment secret');
+    assert.equal(/deploy-rollout\.js/.test(RELEASE), false, 'the release section must never roll out');
+    assert.equal(/deploy-control\.js approve/.test(RELEASE), false, 'the release section must never record approvals');
+});
 
+test('unified: RELEASE verifies through the GitHub API, not just the tag', () => {
+    const tagAt = RELEASE.indexOf('git tag -f');
+    const verifyAt = RELEASE.indexOf('release-verify.js');
+    assert.ok(verifyAt > tagAt, 'verification happens after the tag exists');
+    assert.match(RELEASE, /--require-main/, 'the commit must still be main');
+
+    // The verifier itself must check the run, not only the tag.
+    const verifier = fs.readFileSync(path.join(ROOT, 'scripts', 'release-verify.js'), 'utf8');
+    assert.match(verifier, /verifyReleaseTag/);
+    assert.match(verifier, /verifyReleaseRun/, 'a tag alone is never verification');
+});
+
+test('unified: RELEASE publishes what a reviewer needs before the gate', () => {
+    for (const field of ['Release ID', 'Release tag', 'Commit SHA', 'Preparation run', 'Verification', 'Target nodes']) {
+        assert.ok(RELEASE.includes(field), `the deployment request summary must show "${field}"`);
+    }
+    const summaryAt = RELEASE.indexOf('Publish the deployment request');
+    assert.ok(summaryAt > 0 && summaryAt < RELEASE.indexOf('Upload the release manifest'),
+        'the request is published before the artefacts are uploaded and the job ends');
+    assert.match(RELEASE, /name: release-manifest/, 'the manifest is uploaded');
+    assert.match(RELEASE, /retention-days: 90/);
+    assert.match(RELEASE, /RELEASE failed/, 'a failed preparation says so');
+});
+
+// ── The handoff ────────────────────────────────────────────────────────────
+
+test('unified: RELEASE exports the release as job outputs', () => {
+    for (const field of ['release_id', 'tag', 'commit_sha', 'workflow_run_id', 'workflow_run_url', 'nodes', 'verified']) {
+        assert.match(RELEASE, new RegExp(`^ {6}${field}:`, 'm'), `RELEASE must output ${field}`);
+    }
+});
+
+test('unified: DEPLOYMENT reads the release from those outputs, never from inputs', () => {
+    assert.match(DEPLOY, /needs:\s*release/);
+    for (const field of ['release_id', 'tag', 'commit_sha', 'workflow_run_id']) {
+        assert.match(DEPLOY, new RegExp(`needs\\.release\\.outputs\\.${field}`),
+            `DEPLOYMENT must read ${field} from needs.release.outputs`);
+    }
+    assert.equal(/inputs\.(release_id|commit_sha|prepare_run_id)/.test(WORKFLOW), false,
+        'nobody retypes a release id, SHA or run id');
+
+    // The dispatch inputs carry no release identity at all.
+    const fromDispatch = WORKFLOW.slice(WORKFLOW.indexOf('workflow_dispatch:'));
+    const inputsBlock = fromDispatch.slice(0, fromDispatch.search(/^\S/m));
+    assert.equal(/(release_id|commit_sha|prepare_run_id|release_sha):/.test(inputsBlock), false,
+        'the dispatch inputs must not include a release id, SHA or run id');
+});
+
+test('unified: DEPLOYMENT only runs for a verified release', () => {
+    assert.match(DEPLOY, /if:\s*needs\.release\.outputs\.verified\s*==\s*'true'/);
+    assert.match(DEPLOY, /Verify the release handoff/);
+    assert.match(DEPLOY, /did not arrive from RELEASE/);
+});
+
+test('unified: DEPLOYMENT checks out the released commit, not the triggering ref', () => {
+    assert.equal(/ref:\s*\$\{\{\s*github\.sha\s*\}\}/.test(DEPLOY), false,
+        'github.sha in the deploy job is not necessarily the released commit');
+    assert.match(DEPLOY, /ref:\s*\$\{\{\s*needs\.release\.outputs\.commit_sha\s*\}\}/);
+});
+
+// ── Section 2: DEPLOYMENT ──────────────────────────────────────────────────
+
+test('unified: DEPLOYMENT records the approver GitHub saw, and never names one', () => {
+    assert.match(DEPLOY, /release-approval\.js/, 'the approving account is read from GitHub');
+    assert.match(DEPLOY, /--require-role admin,maintain/, 'only admin/maintain may release the gate');
+    assert.equal(/--approver/.test(DEPLOY), false, 'the workflow never supplies an approver itself');
+    assert.match(DEPLOY, /--deploy-run-id "\$\{\{ github\.run_id \}\}"/,
+        'the fleet reads the approval back for this very run');
+});
+
+test('unified: DEPLOYMENT re-verifies the release after approval', () => {
+    const approvalAt = DEPLOY.indexOf('release-approval.js');
+    const reverifyAt = DEPLOY.indexOf('Re-verify the release after approval');
+    assert.ok(reverifyAt > approvalAt, 'the release is re-checked after the gate opened');
+    assert.match(DEPLOY.slice(reverifyAt), /release-verify\.js/);
+    assert.match(DEPLOY.slice(reverifyAt), /--require-main/);
+});
+
+test('unified: DEPLOYMENT probes the hosts before anything is registered or approved', () => {
+    const probeAt = DEPLOY.indexOf('deploy-control.js probe');
     const registerAt = DEPLOY.indexOf('deploy-control.js prepare');
     const approveAt = DEPLOY.indexOf('deploy-control.js approve');
-    const rolloutAt = DEPLOY.indexOf('deploy-rollout.js');
-    assert.ok(registerAt > 0, 'deployment registers the release');
+    assert.ok(probeAt > 0, 'the hosts are probed');
+    assert.ok(probeAt < registerAt, 'the probe runs before registration');
+    assert.ok(probeAt < approveAt, 'the probe runs before the approval is recorded');
+    for (const node of ['SN1', 'SN2', 'SN3']) {
+        assert.match(DEPLOY, new RegExp(`--url "\\$NODE_${node}_DEPLOY_URL"`), `the probe covers ${node}`);
+    }
+});
+
+test('unified: DEPLOYMENT registers, then approves, then rolls out', () => {
+    const registerAt = DEPLOY.indexOf('deploy-control.js prepare');
+    const approveAt = DEPLOY.indexOf('deploy-control.js approve');
+    const rolloutAt = DEPLOY.indexOf('node scripts/deploy-rollout.js');
+    assert.ok(registerAt > 0, 'the release is registered');
+    assert.equal(/deploy-control\.js prepare --optional/.test(DEPLOY), false,
+        'registration is strict in the deployment section too');
     assert.ok(registerAt < approveAt, 'registration precedes the approval it enables');
     assert.ok(approveAt < rolloutAt, 'the approval precedes any node');
 });
 
-test('workflows: deployment checks the hosts can be controlled before approving', () => {
-    // A host running a build from before the control endpoints answers 404
-    // not_found, so the run must stop before an approval is recorded for a
-    // deployment that cannot happen.
-    const probeAt = DEPLOY.indexOf('deploy-control.js probe');
-    const registerAt = DEPLOY.indexOf('deploy-control.js prepare');
-    const approveAt = DEPLOY.indexOf('deploy-control.js approve');
-    assert.ok(probeAt > 0, 'the deployment workflow probes the hosts');
-    assert.ok(probeAt < registerAt, 'the probe runs before registration');
-    assert.ok(probeAt < approveAt, 'the probe runs before the approval is recorded');
-    assert.match(DEPLOY, /--url "\$NODE_SN1_DEPLOY_URL"/, 'the probe covers SN1');
-    assert.match(DEPLOY, /--url "\$NODE_SN2_DEPLOY_URL"/, 'the probe covers SN2');
-    assert.match(DEPLOY, /--url "\$NODE_SN3_DEPLOY_URL"/, 'the probe covers SN3');
-});
-
-test('workflows: deployment records the environment approval before rolling out', () => {
-    const approveAt = DEPLOY.indexOf('deploy-control.js approve');
-    const rolloutAt = DEPLOY.indexOf('node scripts/deploy-rollout.js');
-    assert.ok(approveAt > 0, 'the deploy workflow records the verified approval');
-    assert.ok(rolloutAt > approveAt, 'the approval is recorded before any node is touched');
-    assert.match(DEPLOY, /--deploy-run-id "\$\{\{ github\.run_id \}\}"/,
-        'the approval is read back for this very run');
-    assert.equal(/--approver/.test(DEPLOY), false, 'the workflow never names an approver itself');
-});
-
-test('workflows: deployment requires the protected production environment', () => {
-    assert.match(DEPLOY, /environment:\s*\n\s*name:\s*production/,
-        'the job must reference the production environment so required reviewers gate it');
-});
-
-test('workflows: the deploy workflow refuses a missing confirmation and a non-owner actor', () => {
-    assert.match(DEPLOY, /CONFIRM.*=.*"deploy"/s);
-    assert.match(DEPLOY, /admin\|maintain/, 'only admin/maintain collaborators may deploy');
-    assert.match(DEPLOY, /collaborators\/\$ACTOR\/permission/);
-});
-
-test('workflows: the deploy workflow verifies the prepared release, the tag and main', () => {
-    assert.match(DEPLOY, /release-manifest\.json/);
-    assert.match(DEPLOY, /m\.commitSha !== process\.env\.COMMIT_SHA/);
-    assert.match(DEPLOY, /m\.status !== "READY"/);
-    assert.match(DEPLOY, /git\/ref\/tags\/release-\$RELEASE_ID/);
-    assert.match(DEPLOY, /git\/ref\/heads\/main/);
-    assert.match(DEPLOY, /OUTDATED/);
-    assert.match(DEPLOY, /RUN_SHA.*=.*COMMIT_SHA|RUN_SHA" = "\$COMMIT_SHA/s);
-});
-
-test('workflows: the deploy workflow never takes the SHA from the triggering ref', () => {
-    // `github.sha` in a workflow_dispatch run is the default-branch head, not
-    // the approved release — using it would deploy a newer commit by accident.
-    assert.equal(/ref:\s*\$\{\{\s*github\.sha\s*\}\}/.test(DEPLOY), false);
-    assert.match(DEPLOY, /ref:\s*\$\{\{\s*inputs\.commit_sha\s*\}\}/);
-});
-
-test('workflows: the rollout is a single serialised job in stage order', () => {
-    assert.match(DEPLOY, /concurrency:\s*\n\s*group:\s*production-deploy\s*\n\s*cancel-in-progress:\s*false/);
+test('unified: the rollout is one serialised stage-ordered job', () => {
     assert.match(DEPLOY, /node scripts\/deploy-rollout\.js/);
     assert.match(DEPLOY, /DEPLOYMENT_STAGE_ORDER/);
-    const jobs = childKeys(DEPLOY, 'jobs');
-    assert.deepEqual(jobs, ['deploy'], 'one job keeps exactly one approval gate per run');
+    assert.match(DEPLOY, /--skip-deployed/, 'a retried rollout skips nodes already on the release');
+    const rollout = fs.readFileSync(path.join(ROOT, 'scripts', 'deploy-rollout.js'), 'utf8');
+    assert.match(rollout, /for \(const node of nodes\)/, 'nodes are visited one at a time');
+    assert.match(rollout, /return stop\(node\.nodeId/, 'every failure stops the rollout');
+    assert.equal((rollout.match(/return \{ ok: false/g) || []).length, 0,
+        'every failure path goes through stop(), which also stops the fleet');
 });
 
-test('workflows: preparation records a release id, tag and manifest', () => {
-    assert.match(PREPARE, /node scripts\/release-manifest\.js/);
-    assert.match(PREPARE, /git tag -f "\$\{\{ steps\.manifest\.outputs\.tag \}\}"/);
-    assert.match(PREPARE, /name: release-manifest/);
-    assert.match(PREPARE, /retention-days: 90/);
-    assert.match(PREPARE, /preparation FAILED/);
-    assert.match(PREPARE, /node scripts\/validate-deployment-config\.js/);
+test('unified: the deployment summary reports the approver and the lock', () => {
+    assert.match(DEPLOY, /Approved by: \$\{APPROVER:-unknown\}/);
+    assert.match(DEPLOY, /deploy-control\.js status/);
+    assert.match(DEPLOY, /--summary/);
+    assert.match(DEPLOY, /Re-run the failed jobs of this run to retry/);
 });
 
-test('workflows: least-privilege permissions', () => {
-    assert.match(DEPLOY, /permissions:\s*\n\s*contents:\s*read/);
-    assert.match(PREPARE, /permissions:\s*\n\s*contents:\s*write/);
-    assert.equal(/contents:\s*write/.test(DEPLOY), false, 'the deploy workflow must not write to the repo');
-});
+// ── Token handling ─────────────────────────────────────────────────────────
 
-test('workflows: no secret is exposed at workflow level', () => {
-    for (const [name, yaml] of [['deploy', DEPLOY], ['prepare', PREPARE]]) {
-        const lines = yaml.split('\n');
-        const topEnv = lines.findIndex(line => /^env:/.test(line));
-        assert.equal(topEnv, -1, `${name} workflow must not define a top-level env block with secrets`);
+test('unified: a blank token variable cannot mask a configured one', () => {
+    // `secrets.A || secrets.B` treats an unset secret as '' and falls through,
+    // and the node-side resolver trims before deciding (firstNonBlank).
+    for (const [name, section] of [['RELEASE', RELEASE], ['DEPLOYMENT', DEPLOY]]) {
+        assert.match(section, /DEPLOYMENT_VERIFICATION_TOKEN \|\| secrets\.GITHUB_TOKEN/,
+            `${name} must fall back to GITHUB_TOKEN when the PAT is not configured`);
     }
+    const { firstNonBlank } = require('../utils/deployment/config');
+    assert.equal(firstNonBlank('   ', '\n', 'real-token'), 'real-token');
+    assert.equal(firstNonBlank('', null, undefined), null);
 });
 
-test('workflows: the deployment docs and env example describe the same flow', () => {
-    const docs = fs.readFileSync(path.join(__dirname, '..', 'docs', 'DEPLOYMENT.md'), 'utf8');
-    const envExample = fs.readFileSync(path.join(__dirname, '..', '.env.example'), 'utf8');
+test('unified: 401, 403 and 404 are told apart', () => {
+    const { githubStatusHint } = require('../utils/deployment/releaseVerifier');
+    assert.match(githubStatusHint(401), /invalid, expired or revoked/);
+    assert.match(githubStatusHint(403), /lacks contents:read/);
+    assert.match(githubStatusHint(404), /private repository/);
+    assert.equal(githubStatusHint(500), null);
+});
+
+test('unified: no token is ever written to an artifact or the summary', () => {
+    for (const step of ['Upload the release manifest', 'Upload the test log', 'Publish the deployment request']) {
+        const block = stepBlock(WORKFLOW, step);
+        assert.ok(block.length > 0, `${step} exists`);
+        assert.equal(/secrets\./.test(block), false, `${step} must not handle secrets`);
+        assert.equal(/TOKEN/.test(block), false, `${step} must not print a token`);
+    }
+    assert.equal(/echo\s+\$?\w*TOKEN/i.test(WORKFLOW), false, 'the workflow never echoes a token');
+});
+
+// ── Least privilege and packaging ──────────────────────────────────────────
+
+test('unified: least-privilege permissions per section', () => {
+    assert.match(RELEASE, /permissions:\s*\n\s*contents:\s*write/, 'RELEASE pushes the tag');
+    assert.match(DEPLOY, /permissions:\s*\n\s*contents:\s*read/, 'DEPLOYMENT must not write to the repo');
+    assert.equal(/contents:\s*write/.test(DEPLOY), false);
+});
+
+test('unified: no secret is exposed at workflow level', () => {
+    const topEnv = WORKFLOW.split('\n').findIndex(line => /^env:/.test(line));
+    assert.equal(topEnv, -1, 'the workflow must not define a top-level env block');
+});
+
+test('unified: the deployment docs describe the unified flow', () => {
+    const docs = fs.readFileSync(path.join(ROOT, 'docs', 'DEPLOYMENT.md'), 'utf8');
+    const envExample = fs.readFileSync(path.join(ROOT, '.env.example'), 'utf8');
     for (const needle of ['DEPLOYMENT_ENABLED', 'DEPLOYMENT_WEBHOOK_SECRET', 'DEPLOYMENT_RESTART_COMMAND']) {
         assert.ok(docs.includes(needle), `docs/DEPLOYMENT.md must document ${needle}`);
         assert.ok(envExample.includes(needle), `.env.example must document ${needle}`);
     }
     assert.match(docs, /Wispbyte/);
     assert.match(docs, /approval/i);
+    assert.match(docs, /release-deploy\.yml/, 'the docs name the unified workflow');
+    assert.equal(/release-prepare\.yml/.test(docs), false, 'the docs must not describe the retired workflow');
 });
 
-test('workflows: the authored copies exist and the installer keeps them in sync', () => {
+test('unified: the authored copy exists and the installer keeps it in sync', () => {
     for (const name of FILES) {
         assert.ok(fs.existsSync(path.join(SOURCE_WORKFLOWS, name)), `deploy/workflows/${name} is missing`);
     }
-    // Only assert the installed state when the files have actually been copied
-    // in; a fresh checkout that has not run the installer yet is still valid.
     if (WORKFLOWS === INSTALLED_WORKFLOWS) {
         const result = install({ check: true, log: () => {} });
         assert.equal(result.ok, true, JSON.stringify(result.pending));
     }
 });
 
-test('workflows: every workflow file is valid UTF-8 text with an on: and jobs: block', () => {
+test('unified: every workflow file is valid UTF-8 text with an on: and jobs: block', () => {
     for (const file of fs.readdirSync(WORKFLOWS)) {
         const yaml = fs.readFileSync(path.join(WORKFLOWS, file), 'utf8');
         const keys = topLevelKeys(yaml);

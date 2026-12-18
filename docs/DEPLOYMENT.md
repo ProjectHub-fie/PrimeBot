@@ -7,16 +7,25 @@ roll back a deployment.
 The short version:
 
 ```
-AI agent opens PR ──▶ you review + merge to main ──▶ Release Prepare (tests, tag, manifest)
+AI agent opens PR ──▶ you review + merge to main ──▶ you run "Release & Deploy"
                                                         │
+                              ┌─────────────────────────┴──────────────────────┐
+                              │ SECTION 1 · RELEASE (automatic)                │
+                              │ test, validate, tag, register, verify          │
+                              └─────────────────────────┬──────────────────────┘
                                                         ▼
-                              you run "Deploy Production" and approve the
-                              `production` environment ──▶ SN1 ──▶ SN2 ──▶ SN3
+                              approve the `production` environment
+                              ┌─────────────────────────┴──────────────────────┐
+                              │ SECTION 2 · DEPLOYMENT (after approval)        │
+                              │ SN1 ──▶ SN2 ──▶ SN3, stop at the first failure │
+                              └────────────────────────────────────────────────┘
 ```
 
-A merge to `main` **never** deploys. It only produces a tested, tagged,
-identifiable release. Deploying requires two human actions: starting the
-workflow and approving the protected environment.
+A merge to `main` **never** releases or deploys anything: the workflow has no
+`push` trigger. One manual dispatch prepares and verifies the release, and the
+`production` environment approval is the only authorization for the rollout.
+Nothing is copied between the sections — the release id, tag, commit SHA and
+run id travel as job outputs.
 
 ---
 
@@ -24,8 +33,8 @@ workflow and approving the protected environment.
 
 | Piece | Location | Purpose |
 | --- | --- | --- |
-| `release-prepare.yml` | GitHub Actions, on push to `main` | Installs, validates config, runs the full suite, writes the manifest, tags `release-<id>`. No deployment secret. |
-| `deploy-production.yml` | GitHub Actions, `workflow_dispatch` only | Approval gate (`production` environment), release verification, rolling rollout. |
+| `release-deploy.yml` | GitHub Actions, `workflow_dispatch` only | Two sections. **RELEASE** installs, validates, tests, writes the manifest, tags `release-<id>`, registers and verifies the release; it holds no node URL and no deploy secret. **DEPLOYMENT** waits behind the `production` environment, records the approver, re-verifies the release and rolls out. |
+| `primebot-tests.yml` | GitHub Actions, `workflow_dispatch` | Test-runner mirror the ProjectHub dashboard dispatches. It registers nothing and deploys nothing. |
 | `utils/deployment/*` | Bot process | Receiver (per node), coordinator state machine, persistent lock, shard pre-flight, audit, owner notifications. |
 | `bot_deployment_*` tables | SEASON database | Release records, rollout state, per-node status, lock, nonce replay protection, audit trail. |
 | Deployment panel | `/stats` (dashboard) | Read-only view of the rollout. No deploy button by design. |
@@ -42,9 +51,10 @@ A release only becomes deployable when the fleet's registry knows about it, so
 the pipeline has four steps and each one is enforced in code:
 
 ```
-push to main
-  └─ Release Prepare ......... test, tag, register the release (READY)
-       └─ Deploy Production ... human runs it
+you run "Release & Deploy" on main
+  └─ SECTION 1 · RELEASE ..... test, tag, register, verify (READY)
+       │  release id + tag + SHA + run id ──▶ job outputs
+       └─ SECTION 2 · DEPLOYMENT ... waits at the `production` gate
             └─ production review approves the run
                  └─ receiver reads that approval back from GitHub
                       └─ SN1 → SN2 → SN3
@@ -52,22 +62,27 @@ push to main
 
 | Step | Who writes it | Where |
 | --- | --- | --- |
-| Prepare + register | `release-prepare.yml` → `POST /deploy/prepare` | `bot_deployment_release` (`status=READY`, exact SHA, run id, manifest) |
-| Register (fallback) | `deploy-production.yml` → `POST /deploy/prepare` | same row, idempotent |
-| Approve | `deploy-production.yml` → `POST /deploy/approve` | `bot_deployment_state` (`approved_by`, `approved_at`) |
+| Prepare + register | RELEASE → `POST /deploy/prepare` | `bot_deployment_release` (`status=READY`, exact SHA, run id, manifest) |
+| Confirm READY | RELEASE → `GET /deploy/release` | read-only; asserts `status=READY` and the SHA |
+| Register again (idempotent) | DEPLOYMENT → `POST /deploy/prepare` | same row; the receiver re-verifies tag and run |
+| Approve | DEPLOYMENT → `POST /deploy/approve` | `bot_deployment_state` (`approved_by`, `approved_at`) |
 | Roll out | `deploy-rollout.js` → `POST /deploy` | per-node rows + lock |
 
-Registration happens twice by design, and both calls are the same verified,
-idempotent operation. `release-prepare.yml` runs **without** a GitHub
-environment, so it can only see repository variables and secrets — the node URLs
-are `production` environment secrets and resolve to an empty string there. It
-therefore reads `vars.DEPLOY_CONTROL_URL` and treats registration as best effort:
-with the variable unset it warns and the release still finishes. `Deploy
-Production` runs inside the `production` environment, sees the URL secrets, and
-registers the release before it asks for approval. A missing variable can
-therefore delay registration but can never fail a release, and can never make an
-untested release deployable — the receiver verifies the tag and the preparation
-run on every registration regardless of which workflow calls it.
+RELEASE registers **strictly**: a release that is not registered is not
+deployable, so a missing `vars.DEPLOY_CONTROL_URL` fails the release instead of
+producing a tag nobody can use. It holds no node URL and no
+`DEPLOYMENT_WEBHOOK_SECRET` — those are `production` environment secrets, and
+only the DEPLOYMENT job runs inside that environment. DEPLOYMENT registers the
+same release again before asking the fleet to record the approval; both calls are
+the same verified, idempotent operation, and the receiver verifies the tag and
+the run on every registration regardless of which section calls it.
+
+A retried run is safe: the release id is derived from the commit and the run
+number (`<sha12>-r<run_number>`), so re-registering the same run cannot create a
+second release record, READY is sticky, and `deploy-rollout.js --skip-deployed`
+leaves nodes that already report the approved SHA alone. The persistent lock and
+the coordinator's `deployment_in_progress` guard reject a second rollout that
+would interleave with an active one.
 
 Registration is verified, not trusted: before a release is stored as `READY` the
 receiver confirms with GitHub that `release-<id>` points at the requested commit
@@ -76,7 +91,7 @@ verified the same way: the receiver reads the `production` environment review of
 the deployment run and records the account GitHub saw approve. A signed request
 alone can neither bless untested code nor invent an approval.
 
-Both calls are idempotent — re-running Release Prepare updates the same row, and
+Both calls are idempotent — re-running RELEASE updates the same row, and
 `READY` is sticky, so a later retry that fails cannot retract a release that
 already passed. A preparation that fails is recorded as `FAILED` and can never be
 promoted to `READY` by a later request.
@@ -159,7 +174,8 @@ DEPLOYMENT_REPO_DIR=/home/container # the checkout the receiver updates
 DEPLOYMENT_RESTART_COMMAND=<command that restarts this app>
 DEPLOYMENT_GITHUB_TOKEN=<read-only token for release verification>
 DEPLOYMENT_VERIFY_APPROVAL=true     # read the `production` review back from GitHub
-DEPLOYMENT_DEPLOY_WORKFLOW=deploy-production.yml
+DEPLOYMENT_RELEASE_WORKFLOW=release-deploy.yml   # both checks read this one file
+DEPLOYMENT_DEPLOY_WORKFLOW=release-deploy.yml
 ```
 
 The verification token needs **`actions: read`** (workflow runs and their review
@@ -171,24 +187,24 @@ GitHub side, one repository variable and the existing secrets:
 
 ```text
 vars.DEPLOY_CONTROL_URL           # e.g. http://78.154.103.13:13632  (any node's receiver)
-secrets.DEPLOYMENT_WEBHOOK_SECRET # deploy + approve (Deploy Production only)
-secrets.DEPLOYMENT_CONTROL_SECRET # register only (Release Prepare)
+secrets.DEPLOYMENT_WEBHOOK_SECRET # deploy + approve + abort (DEPLOYMENT section only)
+secrets.DEPLOYMENT_CONTROL_SECRET # register + read status (RELEASE section)
 secrets.NODE_SN1_DEPLOY_URL / NODE_SN2_DEPLOY_URL / NODE_SN3_DEPLOY_URL
 ```
 
 The two secrets are deliberately different capabilities. `DEPLOYMENT_CONTROL_SECRET`
-can only register a release, and registration is verified against GitHub, so the
-workflow that runs on every push to main cannot ask a node to deploy. If
+can only register a release and read its status, and registration is verified
+against GitHub, so the RELEASE section cannot ask a node to deploy. If
 `DEPLOYMENT_CONTROL_SECRET` is unset the receiver falls back to the webhook
-secret, which keeps a single-secret setup working — at the cost of Release
-Prepare holding the deploy credential.
+secret, which keeps a single-secret setup working — at the cost of RELEASE
+holding the deploy credential.
 
 `DEPLOY_CONTROL_URL` is a repository **variable**, not a secret: it is the
-receiver's public address and it must be visible to Release Prepare, which has no
-environment. Setting it lets Release Prepare register a release immediately and
-point at a node other than SN1. Leaving it unset is supported — Release Prepare
-warns and skips registration, and Deploy Production registers the release from
-the `production` environment before the approval step.
+receiver's public address and it must be visible to the RELEASE section, which
+has no environment. It is **required**: RELEASE registers the release and then
+confirms it is `READY`, and a release that is not registered cannot be deployed.
+DEPLOYMENT falls back to `secrets.NODE_SN1_DEPLOY_URL` when the variable is
+unset, so an existing installation keeps working.
 
 Without `DEPLOYMENT_ENABLED=true` the receiver never starts, no port is opened
 and nothing about the bot changes. `DEPLOYMENT_NODE_ID` defaults to `NODE_ROLE`.
@@ -202,35 +218,46 @@ inert unless enabled.
 
 ## 4. Deploying a release
 
-1. Merge the PR. **Release Prepare** runs the full suite and prints:
+1. Merge the PR. Nothing runs: the workflow has no `push` trigger.
+
+2. GitHub → **Actions → Release & Deploy → Run workflow** (on `main`). That is
+   the only manual step. SECTION 1 (RELEASE) then runs unattended:
+   checkout → `npm ci` → config validation → full suite → manifest → tag →
+   register → verify. It ends by publishing the deployment request:
 
    ```
-   - Release: `66bef13e3d9f-r42`
-   - Commit: `66bef13e3d9f…`
-   - Status: **READY**
+   ## Deployment request
+
+   | Release ID       | `66bef13e3d9f-r42`                              |
+   | Release tag      | `release-66bef13e3d9f-r42`                      |
+   | Commit SHA       | `66bef13e3d9f…`                                 |
+   | Preparation run  | [123456789](…/actions/runs/123456789)           |
+   | Verification     | ✅ GitHub API (tag + run + main head) and fleet |
+   | Target nodes     | SN1, SN2, SN3                                   |
    ```
 
-2. GitHub → **Actions → Deploy Production → Run workflow**:
-   - `release_id` — from the summary above
-   - `commit_sha` — the full SHA from the summary
-   - `prepare_run_id` — the Release Prepare run id
-   - `confirm` — type `deploy`
-
-3. Approve the `production` environment when GitHub asks. One approval covers
-   the whole run (the workflow has exactly one job, so there is exactly one gate).
+3. Approve the `production` environment. SECTION 2 (DEPLOYMENT) is already
+   waiting at that gate — there is no second dispatch, and the release id, tag,
+   SHA and run id were handed over as job outputs, so nothing is retyped.
+   Approving is the only authorization for a rollout.
 
 4. Watch the rollout. The job verifies, in order:
-   - the actor has `admin`/`maintain` permission;
-   - the prepare run succeeded **for this exact SHA**;
-   - the manifest's release id, SHA and test result agree;
-   - the tag `release-<id>` points at this SHA;
+   - the handoff values arrived from RELEASE and match this run;
+   - the approving account (read from GitHub's review history for this run) has
+     `admin`/`maintain` permission;
+   - the run succeeded **for this exact SHA** and the tag `release-<id>` points
+     at it;
    - `main` is still at this SHA (otherwise the release is `OUTDATED` and the
      run fails — approval must never ship a newer or older commit by accident);
+   - the hosts answer the control endpoints;
+   - the release is registered and the approval is recorded in the fleet;
    - then SN1 → SN2 → SN3, each waiting until the restarted process reports the
      approved SHA.
 
-If a node fails, the rollout stops: later nodes keep running the previous
-release, so the fleet is never left half-upgraded.
+If a node fails, the rollout stops and tells the fleet to stop
+(`POST /deploy/abort`), so the state becomes `FAILED` and the lock is released
+immediately instead of expiring. Later nodes keep running the previous release,
+so the fleet is never left half-upgraded.
 
 ---
 
@@ -289,8 +316,11 @@ changes.
 1. Open `/stats` → Deployment panel: the failed node shows `FAILED` with the
    reason, and the lock is released.
 2. Fix the cause (usually a missing restart command or a dirty checkout).
-3. Re-run **Deploy Production** with the same release id. The coordinator resumes
-   the same release; nodes already `DEPLOYED` are skipped.
+3. Re-run the failed jobs of the same **Release & Deploy** run. The approval is
+   already on the run, the release id is derived from the commit and the run
+   number (so no second release record is created), and `--skip-deployed` leaves
+   nodes already on the approved SHA alone. The coordinator resumes the same
+   release from the first stage that is not `DEPLOYED`.
 
 **A node is running the wrong commit (`STALE`)**
 
@@ -314,8 +344,10 @@ through the same approval flow.
 
 **The lock is stuck**
 
-The lock expires after `DEPLOYMENT_LOCK_TTL_MS` (15 minutes) and may then be
-taken over. The panel shows `Lock: <owner> · expired` when that is the case.
+A failed stage releases the lock through `POST /deploy/abort`, so this is only
+reachable when the runner died mid-stage. The lock then expires after
+`DEPLOYMENT_LOCK_TTL_MS` (15 minutes) and may be taken over. The panel shows
+`Lock: <owner> · expired` when that is the case.
 
 ---
 
@@ -359,11 +391,10 @@ taken over. The panel shows `Lock: <owner> · expired` when that is the case.
 
 | Added | Purpose |
 | --- | --- |
-| `deploy/workflows/release-prepare.yml` → `.github/workflows/` | Test, tag, manifest on merge. |
-| `deploy/workflows/deploy-production.yml` → `.github/workflows/` | Manual, environment-protected rollout. |
-| `scripts/install-workflows.js` | Copies the two workflows into `.github/workflows/` (idempotent, `--check` for CI). |
+| `deploy/workflows/release-deploy.yml` → `.github/workflows/` | The unified RELEASE + DEPLOYMENT workflow. |
+| `scripts/install-workflows.js` | Copies the workflow into `.github/workflows/` (idempotent, `--check` for CI). |
 | `utils/deployment/{config,auth,store,coordinator,git,releaseVerifier,receiver,shardSafety,notify,index}.js` | Receiver, state machine, lock, verification, pre-flight, notifications. |
-| `scripts/{release-manifest,deploy-rollout,validate-deployment-config}.js` | Manifest, rolling rollout driver, config guards. |
+| `scripts/{release-manifest,release-verify,release-approval,deploy-rollout,deploy-control,validate-deployment-config}.js` | Manifest, GitHub verification, approver lookup, rolling rollout driver, control client, config guards. |
 | `migrations/0042_deployment_control.sql` | Deployment tables (also self-created at first use). |
 | `dashboard/deploymentView.js`, `/api/deployment`, `/stats` panel | Read-only deployment visibility. |
 | `DEPLOYMENT_*` env vars | Documented in `.env.example`. |
@@ -377,14 +408,14 @@ workflow, and every behaviour on a host without `DEPLOYMENT_ENABLED`.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `release_tag_unavailable:404` | Preparation did not push the tag | Re-run Release Prepare; check `contents: write`. |
-| `release_not_prepared` | The release was never registered — Release Prepare predates registration, or both registration attempts failed | Re-run Release Prepare for that commit; check `DEPLOY_CONTROL_URL` and the control secret. |
-| `DEPLOY_CONTROL_URL is not set` (warning in Release Prepare) | The repository variable is not configured | Optional: set `vars.DEPLOY_CONTROL_URL`. Deploy Production registers the release anyway. |
+| `release_tag_unavailable:404` | The tag was not pushed, or the token cannot see the private repo | Re-run RELEASE; check `contents: write` and the token (401 = invalid, 403 = missing scopes, 404 = no access). |
+| `release_not_prepared` | The release was never registered | Re-run RELEASE for that commit; check `DEPLOY_CONTROL_URL` and the control secret. |
+| `DEPLOY_CONTROL_URL (repository variable) is not set` (error in RELEASE) | The repository variable is not configured | Set `vars.DEPLOY_CONTROL_URL` — RELEASE must register and confirm READY before anything can be approved. |
 | `not_found` (404) from a control endpoint | The host runs a build from before `/deploy/prepare` and `/deploy/approve` existed, so its receiver has no such route | Update each host once — `git pull` to `main` and restart — then re-run. `node scripts/deploy-control.js probe --url <node>` reports this per host. |
-| `approval_required` | No verified approval recorded for this release | Run **Deploy Production** and have the `production` environment approved; the workflow records it. |
+| `approval_required` | No verified approval recorded for this release | Approve the `production` environment on the run; DEPLOYMENT records it. |
 | `approval_not_verified` | GitHub has no approval for that deployment run, or the token lacks `actions: read` | Approve the `production` environment for THIS run; check `DEPLOYMENT_GITHUB_TOKEN`. |
 | `release_not_verified` | Prepare run not successful, or run/SHA mismatch | Deploy the release id from the successful run's summary. |
-| `deployment_lock_held` | Another rollout is running or a stale lock exists | Wait for expiry (`DEPLOYMENT_LOCK_TTL_MS`), then re-run. |
+| `deployment_lock_held` | Another rollout is running, or a runner died mid-stage and the lock has not expired | Wait for expiry (`DEPLOYMENT_LOCK_TTL_MS`) or let the failed stage's `/deploy/abort` release it, then re-run. |
 | `dirty_checkout` | Local edits on the host | Commit/stash them, or set `DEPLOYMENT_ALLOW_DIRTY=true` deliberately. |
 | `restart_command_unconfigured` | No `DEPLOYMENT_RESTART_COMMAND` | Restart the host manually; the panel shows `RESTART_REQUIRED`. |
 | `stale_node` | Node reported a different SHA | Restart the host and re-run. |

@@ -8,8 +8,13 @@
  *   - the node order is unique, known and no larger than the shard count;
  *   - the shard count can actually be spread over those nodes;
  *   - the startup command is untouched (`node start-bot.js` → `index.js`);
- *   - the deployment workflow is manual-only and behind the production
- *     environment, and the preparation workflow has no deployment secret.
+ *   - the unified workflow has ONE manual trigger, a RELEASE job that cannot
+ *     reach a node and a DEPLOYMENT job that is the only one behind the
+ *     `production` environment gate;
+ *   - RELEASE hands its release id / tag / SHA / run id to DEPLOYMENT through
+ *     job outputs, so nothing is copied by hand and no second dispatch exists;
+ *   - DEPLOYMENT registers, records the approval and only then rolls out;
+ *   - no superseded workflow can still register a release or start a rollout.
  *
  * Exit code 1 on any problem, with one line per problem.
  */
@@ -24,9 +29,14 @@ const INSTALLED_WORKFLOWS = path.join(ROOT, '.github', 'workflows');
 // `workflow` scope cannot push into .github/workflows/) and copied in by
 // scripts/install-workflows.js. Validate whichever copy is authoritative here.
 const SOURCE_WORKFLOWS = path.join(ROOT, 'deploy', 'workflows');
-const WORKFLOWS = fs.existsSync(path.join(INSTALLED_WORKFLOWS, 'deploy-production.yml'))
+const UNIFIED = 'release-deploy.yml';
+const WORKFLOWS = fs.existsSync(path.join(INSTALLED_WORKFLOWS, UNIFIED))
     ? INSTALLED_WORKFLOWS
     : SOURCE_WORKFLOWS;
+// Superseded by the unified workflow. If one is still installed it can register
+// a release or start a rollout on its own — the exact duplication this change
+// removes — so their presence is a hard failure.
+const RETIRED = ['release-prepare.yml', 'deploy-production.yml'];
 
 function read(file) {
     return fs.readFileSync(path.join(ROOT, file), 'utf8');
@@ -64,72 +74,103 @@ function validateStartupCommand() {
 
 function validateWorkflows() {
     const problems = [];
-    const deployPath = path.join(WORKFLOWS, 'deploy-production.yml');
-    const preparePath = path.join(WORKFLOWS, 'release-prepare.yml');
-    if (!fs.existsSync(deployPath)) {
-        problems.push('deploy-production.yml is missing');
+    const unifiedPath = path.join(WORKFLOWS, UNIFIED);
+    if (!fs.existsSync(unifiedPath)) {
+        problems.push(`${UNIFIED} is missing`);
         return problems;
     }
-    if (!fs.existsSync(preparePath)) problems.push('release-prepare.yml is missing');
+    const unified = fs.readFileSync(unifiedPath, 'utf8');
 
-    const deploy = fs.readFileSync(deployPath, 'utf8');
-    if (!/^\s{2}workflow_dispatch:/m.test(deploy)) problems.push('deploy-production.yml is not workflow_dispatch');
-    if (/^\s{2}(push|pull_request|pull_request_target|workflow_run):/m.test(deploy)) {
-        problems.push('deploy-production.yml must not trigger on push/pull_request/workflow_run');
+    for (const name of RETIRED) {
+        if (fs.existsSync(path.join(WORKFLOWS, name))) {
+            problems.push(`${name} still exists — it duplicates the unified workflow; delete it`);
+        }
     }
-    if (!/environment:\s*\n\s*name:\s*production/.test(deploy)) {
-        problems.push('deploy-production.yml does not use the "production" environment (approval gate)');
+
+    // Exactly one trigger, and it is manual: a merge must never deploy.
+    if (!/^\s{2}workflow_dispatch:/m.test(unified)) problems.push(`${UNIFIED} is not workflow_dispatch`);
+    if (/^\s{2}(push|pull_request|pull_request_target|workflow_run|schedule):/m.test(unified)) {
+        problems.push(`${UNIFIED} must not trigger on push/pull_request/workflow_run/schedule`);
     }
-    if (/DEPLOYMENT_WEBHOOK_SECRET:\s*\$\{\{\s*inputs\./.test(deploy)) {
-        problems.push('deploy-production.yml must read the secret from secrets, never from inputs');
+
+    // Two sections, one job each.
+    for (const job of ['release:', 'deploy:']) {
+        if (!new RegExp(`^\\s{2}${job}`, 'm').test(unified)) problems.push(`${UNIFIED} is missing the ${job.slice(0, -1)} job`);
     }
-    if (!/DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\|\|\s*secrets\.NODE_SN1_DEPLOY_URL\s*\}\}/.test(deploy)) {
-        problems.push('deploy-production.yml must resolve the control URL from the variable or the production secret');
+
+    // Only the DEPLOYMENT job is behind the approval gate.
+    const deployAt = unified.search(/^\s{2}deploy:/m);
+    const releaseAt = unified.search(/^\s{2}release:/m);
+    const envAt = unified.search(/environment:\s*\n\s*name:\s*production/);
+    if (envAt < 0) problems.push(`${UNIFIED} does not use the "production" environment (approval gate)`);
+    else if (releaseAt > -1 && envAt > -1 && envAt < deployAt) {
+        problems.push(`${UNIFIED} must not put the release job behind the production environment`);
     }
-    if (/deploy-control\.js prepare --optional/.test(deploy)) {
-        problems.push('deploy-production.yml must register strictly, never optionally');
+    if (releaseAt > deployAt) problems.push(`${UNIFIED} must run RELEASE before DEPLOYMENT`);
+
+    // The handoff: deployment reads the release from job outputs, never inputs.
+    if (!/needs:\s*release/.test(unified)) problems.push(`${UNIFIED}: DEPLOYMENT must need the RELEASE job`);
+    for (const field of ['release_id', 'tag', 'commit_sha', 'workflow_run_id', 'verified']) {
+        if (!new RegExp(`needs\\.release\\.outputs\\.${field}`).test(unified)) {
+            problems.push(`${UNIFIED}: DEPLOYMENT must read ${field} from needs.release.outputs`);
+        }
     }
-    const registerAt = deploy.indexOf('deploy-control.js prepare');
-    const approveAt = deploy.indexOf('deploy-control.js approve');
-    const rolloutAt = deploy.indexOf('deploy-rollout.js');
+    if (/inputs\.(release_id|commit_sha|prepare_run_id)/.test(unified)) {
+        problems.push(`${UNIFIED} must not ask a human to retype a release id, SHA or run id`);
+    }
+    // Scope the check to the dispatch inputs block: the DEPLOYMENT job legitimately
+    // declares `commit_sha` as a job output.
+    const dispatchAt = unified.search(/^ {2}workflow_dispatch:/m);
+    if (dispatchAt > -1) {
+        const rest = unified.slice(dispatchAt);
+        const endAt = rest.search(/^\S/m);
+        const inputsBlock = endAt === -1 ? rest : rest.slice(0, endAt);
+        if (/(release_id|commit_sha|prepare_run_id|release_sha):/.test(inputsBlock)) {
+            problems.push(`${UNIFIED} must not declare release id / SHA / run id as dispatch inputs`);
+        }
+    }
+
+    // A verified release is the only thing that reaches the gate.
+    if (!/if:\s*needs\.release\.outputs\.verified\s*==\s*'true'/.test(unified)) {
+        problems.push(`${UNIFIED}: DEPLOYMENT must be skipped unless RELEASE verified the release`);
+    }
+
+    // Release must verify through the API and the registry, not just tag.
+    if (!/release-verify\.js/.test(unified)) problems.push(`${UNIFIED}: RELEASE must verify through the GitHub API`);
+    if (!/deploy-control\.js status/.test(unified)) problems.push(`${UNIFIED}: RELEASE must confirm READY from the registry`);
+    if (/deploy-control\.js prepare --optional/.test(unified.replace(/--status failed[\s\S]{0,200}/g, ''))) {
+        // The failed-preparation record is allowed to be optional; the real
+        // registration is not.
+        const strict = unified.split('Record a failed preparation')[0];
+        if (/deploy-control\.js prepare --optional/.test(strict)) {
+            problems.push(`${UNIFIED}: RELEASE must register the release strictly, never optionally`);
+        }
+    }
+
+    // Order inside DEPLOYMENT: register → approve → rollout.
+    const registerAt = unified.indexOf('deploy-control.js prepare', deployAt);
+    const approveAt = unified.indexOf('deploy-control.js approve', deployAt);
+    const rolloutAt = unified.indexOf('deploy-rollout.js', deployAt);
     if (!(registerAt > 0 && approveAt > registerAt && rolloutAt > approveAt)) {
-        problems.push('deploy-production.yml must register the release, then record the approval, then roll out');
+        problems.push(`${UNIFIED}: DEPLOYMENT must register the release, then record the approval, then roll out`);
     }
 
-    if (fs.existsSync(path.join(SOURCE_WORKFLOWS, 'deploy-production.yml'))
-        && fs.existsSync(path.join(INSTALLED_WORKFLOWS, 'deploy-production.yml'))) {
-        // Both copies present: they must not drift apart.
-        for (const name of ['deploy-production.yml', 'release-prepare.yml']) {
-            const source = fs.readFileSync(path.join(SOURCE_WORKFLOWS, name), 'utf8');
-            const installed = fs.readFileSync(path.join(INSTALLED_WORKFLOWS, name), 'utf8');
-            if (source !== installed) {
-                problems.push(`${name} differs between deploy/workflows and .github/workflows — run scripts/install-workflows.js`);
-            }
-        }
+    // No secret may be read from an input, and the deploy secret must never
+    // reach the release job.
+    if (/DEPLOYMENT_WEBHOOK_SECRET:\s*\$\{\{\s*inputs\./.test(unified)) {
+        problems.push(`${UNIFIED} must read the deploy secret from secrets, never from inputs`);
+    }
+    const releaseSection = unified.slice(releaseAt, deployAt);
+    if (/NODE_SN\d_DEPLOY_URL|DEPLOYMENT_WEBHOOK_SECRET/.test(releaseSection)) {
+        problems.push(`${UNIFIED}: the RELEASE job must not see the node URLs or the deploy secret`);
     }
 
-    if (fs.existsSync(preparePath)) {
-        const prepare = fs.readFileSync(preparePath, 'utf8');
-        if (/^\s{4}environment:/m.test(prepare)) {
-            problems.push('release-prepare.yml must not reference an environment (it must never deploy)');
-        }
-        if (/deploy-rollout\.js/.test(prepare)) {
-            problems.push('release-prepare.yml must not run the rollout script');
-        }
-        if (/DEPLOYMENT_WEBHOOK_SECRET/.test(prepare)) {
-            problems.push('release-prepare.yml must not have access to the deployment secret');
-        }
-        // The node URLs are `production` environment secrets, so they resolve to
-        // an empty string in a workflow without that environment. Depending on
-        // one there makes every release fail on an unrelated configuration gap.
-        if (/NODE_SN\d_DEPLOY_URL/.test(prepare)) {
-            problems.push('release-prepare.yml must not reference the production node URLs (they are environment secrets)');
-        }
-        if (!/deploy-control\.js prepare --optional/.test(prepare)) {
-            problems.push('release-prepare.yml must register optionally, so a missing control URL cannot fail a release');
-        }
-        if (!/DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\}\}/.test(prepare)) {
-            problems.push('release-prepare.yml must read the control URL from the DEPLOY_CONTROL_URL repository variable');
+    if (fs.existsSync(path.join(SOURCE_WORKFLOWS, UNIFIED))
+        && fs.existsSync(path.join(INSTALLED_WORKFLOWS, UNIFIED))) {
+        const source = fs.readFileSync(path.join(SOURCE_WORKFLOWS, UNIFIED), 'utf8');
+        const installed = fs.readFileSync(path.join(INSTALLED_WORKFLOWS, UNIFIED), 'utf8');
+        if (source !== installed) {
+            problems.push(`${UNIFIED} differs between deploy/workflows and .github/workflows — run scripts/install-workflows.js`);
         }
     }
     return problems;

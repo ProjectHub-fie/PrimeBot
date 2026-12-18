@@ -272,7 +272,7 @@ function statsPage({ user } = {}) {
           <tbody id="deploy-nodes-body"></tbody>
         </table>
       </div>
-      <p class="deploy-note">Read-only. Deployments start from GitHub Actions → <strong>Deploy Production</strong>, after the <code>production</code> environment is approved.</p>
+      <p class="deploy-note">Read-only. Deployments start from GitHub Actions → <strong>Release &amp; Deploy</strong>, after the <code>production</code> environment is approved.</p>
     </div>
 
     <div id="stats-status" class="status-board" aria-busy="true">

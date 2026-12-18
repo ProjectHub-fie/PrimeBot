@@ -497,7 +497,7 @@ test('the CLI skips registration when no control URL is configured', async () =>
 
     assert.equal(out.code, 0, 'a missing control URL must not fail the release');
     assert.match(out.stderr, /DEPLOY_CONTROL_URL is not set/);
-    assert.match(out.stderr, /Deploy Production will register it/);
+    assert.match(out.stderr, /release not registered; it cannot be deployed until it is/);
 });
 
 test('the CLI still refuses to register without a URL unless asked to be optional', async () => {

@@ -22,7 +22,7 @@ const crypto = require('crypto');
 const { signRequest, verifyRequest, redact } = require('./auth');
 const { describeGithubVerification } = require('./config');
 const { normalizeSha, getBuildInfo } = require('../../shared/buildInfo');
-const { NODE_STATUS } = require('./coordinator');
+const { NODE_STATUS, ACTIVE_STATUSES } = require('./coordinator');
 
 const MAX_BODY_BYTES = 16 * 1024;
 
@@ -159,7 +159,7 @@ function createDeploymentReceiver({
     }
 
     /**
-     * Register the outcome of a Release Prepare run in the shared registry.
+     * Register the outcome of a RELEASE run in the shared registry.
      *
      * A READY registration is accepted only after GitHub confirms the release
      * tag points at this commit and that this very run concluded successfully
@@ -427,6 +427,104 @@ function createDeploymentReceiver({
         return undefined;
     }
 
+    /**
+     * Read-only view of a registered release.
+     *
+     * Section 1 of the release workflow confirms from here that the release it
+     * just registered is READY and bound to the commit it prepared — a tag in
+     * GitHub is not enough, because registration is what makes a release
+     * deployable. The deployment job reads the same view after the rollout to
+     * show the final state and whether the persistent lock was released.
+     *
+     * Signed with the control secret, consumes a nonce like every other
+     * control call, and returns no secrets: release metadata, rollout state and
+     * lock ownership only.
+     */
+    async function handleReleaseView(req, res, query) {
+        const auth = await authorize(req, res, config.controlSecret || config.secret);
+        if (!auth.ok) return undefined;
+        const releaseId = String(query.get('releaseId') || '').trim();
+        if (!releaseId) return json(res, 400, { ok: false, error: 'release_id_required' });
+
+        const release = await store.getRelease(releaseId);
+        if (!release) return json(res, 404, { ok: false, error: 'release_not_prepared' });
+
+        const state = await store.getState();
+        const lock = await store.getLock();
+        const nodes = await store.listNodes(releaseId);
+        return json(res, 200, {
+            ok: true,
+            nodeId,
+            releaseId: release.releaseId,
+            commitSha: release.commitSha,
+            status: release.status,
+            testsPassed: release.testsPassed !== false,
+            workflowRunId: release.workflowRunId || null,
+            preparedAt: release.preparedAt || null,
+            rollout: {
+                status: state.status,
+                stage: state.stage,
+                releaseId: state.releaseId,
+                approvedBy: state.approvedBy || null,
+                approvedAt: state.approvedAt || null,
+                failure: state.failure || null,
+            },
+            lock: lock ? {
+                held: !lock.expired,
+                owner: lock.owner,
+                stage: lock.stage,
+                releaseId: lock.releaseId,
+                expiresAt: lock.expiresAt,
+                expired: lock.expired,
+            } : null,
+            nodes: (nodes || []).map(n => ({
+                nodeId: n.nodeId, status: n.status, stage: n.stage,
+                runningSha: n.runningSha || null, error: n.error || null,
+            })),
+        });
+    }
+
+    /**
+     * Stop an in-flight rollout.
+     *
+     * Called by the rollout driver when it gives up on a stage: the node that
+     * timed out may never come back to report for itself, and leaving the fleet
+     * in DEPLOYING would hold the persistent lock until its TTL expires. The
+     * coordinator records the failure, releases the lock and decides whether a
+     * rollback is possible — after which the run can simply be retried.
+     */
+    async function handleAbort(req, res) {
+        const auth = await authorize(req, res);
+        if (!auth.ok) return undefined;
+        const { payload } = auth;
+
+        const releaseId = String(payload.releaseId || '').trim();
+        const commitSha = normalizeSha(payload.commitSha);
+        if (!releaseId || !commitSha || commitSha.length !== 40) {
+            return json(res, 400, { ok: false, error: 'invalid_payload' });
+        }
+        const release = await store.getRelease(releaseId);
+        if (!release) return json(res, 404, { ok: false, error: 'release_not_prepared' });
+        if (normalizeSha(release.commitSha) !== commitSha) {
+            return json(res, 409, { ok: false, error: 'sha_mismatch', expected: release.commitSha });
+        }
+        const state = await store.getState();
+        if (state.releaseId !== releaseId || !ACTIVE_STATUSES.has(state.status)) {
+            // Aborting a finished rollout would rewrite a truthful result.
+            return json(res, 409, { ok: false, error: 'rollout_not_active', status: state.status });
+        }
+
+        const reason = String(payload.reason || 'rollout_aborted').slice(0, 200);
+        const next = await coordinator.failRollout({
+            releaseId, nodeId: payload.nodeId || null, reason,
+        });
+        log('warn', `rollout aborted for ${releaseId}: ${reason}`);
+        return json(res, 200, {
+            ok: true, nodeId, releaseId, commitSha,
+            status: next.status, failure: next.failure,
+        });
+    }
+
     async function handleStatus(req, res) {
         const body = await readBody(req).catch(() => '');
         const auth = authenticate(req, body);
@@ -465,13 +563,18 @@ function createDeploymentReceiver({
     }
 
     const server = http.createServer((req, res) => {
-        const url = String(req.url || '/').split('?')[0];
+        const parsed = new URL(String(req.url || '/'), 'http://receiver');
+        const url = parsed.pathname;
         const handler = req.method === 'POST' && url === '/deploy'
             ? handleDeploy
             : req.method === 'POST' && url === '/deploy/prepare'
                 ? handlePrepare
                 : req.method === 'POST' && url === '/deploy/approve'
                     ? handleApprove
+            : req.method === 'POST' && url === '/deploy/abort'
+                ? handleAbort
+            : req.method === 'GET' && url === '/deploy/release'
+                ? (rq, rs) => handleReleaseView(rq, rs, parsed.searchParams)
             : req.method === 'GET' && url === '/deploy/status'
                 ? handleStatus
                 : req.method === 'GET' && url === '/health'

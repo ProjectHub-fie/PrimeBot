@@ -28,16 +28,23 @@ Three nodes (SN1/SN2/SN3) serve 12 shards **simultaneously**; ownership lives in
 Releases are **prepared automatically** and **deployed manually**. Full operator
 guide: `docs/DEPLOYMENT.md`.
 
-- **Two workflows, one gate.** `.github/workflows/release-prepare.yml` runs on
-  every push to `main`: `npm ci`, `scripts/validate-deployment-config.js`,
-  `npm test`, then `scripts/release-manifest.js` writes a manifest (release id
-  `<sha12>-r<run_number>`, exact SHA, workflow run id, preparation time, test
-  totals), pushes the tag `release-<id>` and uploads the `release-manifest`
-  artifact. It holds **no deployment secret and no environment**, so a merge can
-  never deploy. `.github/workflows/deploy-production.yml` is `workflow_dispatch`
-  **only** (no `push`/`pull_request`/`workflow_run`/`schedule`) and its single
-  job sits behind `environment: production` (required reviewers). That is the
-  approval gate — `tests/deploymentWorkflow.test.js` asserts all of it.
+- **One workflow, two sections.** `.github/workflows/release-deploy.yml` is
+  `workflow_dispatch` **only** (no `push`/`pull_request`/`workflow_run`/
+  `schedule`). Job `release` (SECTION 1) runs `npm ci`,
+  `scripts/validate-deployment-config.js`, `npm test`, writes the manifest
+  (`<sha12>-r<run_number>`), pushes `release-<id>`, registers the release
+  strictly (`deploy-control.js prepare`), then verifies it twice: through the
+  GitHub API (`scripts/release-verify.js` → tag + run conclusion + main head)
+  and through the fleet registry (`deploy-control.js status --expect-ready`).
+  It holds no node URL and no `DEPLOYMENT_WEBHOOK_SECRET`. Job `deploy`
+  (SECTION 2) `needs: release`, reads `needs.release.outputs.*` (release id,
+  tag, SHA, run id — never `inputs`, never a second dispatch) and sits behind
+  `environment: production` (required reviewers). That is the approval gate —
+  `tests/deploymentWorkflow.test.js` asserts all of it.
+- **The superseded pair is deleted.** `release-prepare.yml` and
+  `deploy-production.yml` must not come back: either one can register a release
+  or start a rollout on its own, which is the duplication this consolidation
+  removed. `scripts/validate-deployment-config.js` fails if they exist.
 - **One job, one approval.** The deploy workflow is deliberately a single job:
   GitHub evaluates environment protection per job, so a second job referencing
   `production` would prompt for approval twice.
@@ -3302,3 +3309,13 @@ guess an emoji id** and never substitute an unrelated Unicode emoji.
   visible but greyed (`.nc-bar-zero`).
 - `status.js` degrades to "Chart module unavailable" if `window.PrimeBotNodeChart`
   is missing, so a failed script load cannot blank the board.
+- `render()` feeds `paintChart` a per-component `{ 'YYYY-MM-DD': [incident] }` map
+  built by `incidentsByDayMap()`; the tooltip's `Incidents: n` comes from it. A
+  missing helper there throws inside `render()`, and `init()`'s catch turns any
+  throw into the "Monitoring data is unavailable" state — the whole board, not
+  one card. Fixtures in tests must include incidents, otherwise that loop body
+  never runs (this is how a deleted helper shipped once).
+- Anonymous callers get `sanitizeNode()`'s allowlist, not the full node. The
+  live rows therefore read the **public** shape: `heartbeat.ageMs` (not
+  `lastHeartbeatAgeMs`), plus `guildCount` / `cpuPercent` / `ramMB`, which the
+  allowlist carries because they are load, not identity.
