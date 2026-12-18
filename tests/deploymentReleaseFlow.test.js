@@ -564,7 +564,7 @@ test('registration on a host without the endpoint names the real cause', async (
         }).then(r => ({ code: 0, ...r }), err => ({ code: err.code, stdout: err.stdout, stderr: err.stderr }));
 
         assert.notEqual(out.code, 0);
-        assert.match(out.stderr, /registration rejected \(404\): not_found/);
+        assert.match(out.stderr, /not_found/);
         assert.match(out.stderr, /running a build older than this workflow/);
         assert.match(out.stderr, /git pull to main \+ restart/);
     } finally { await stale.close(); }

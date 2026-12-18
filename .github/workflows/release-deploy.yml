@@ -100,6 +100,47 @@ jobs:
           [ "$SHA" = "$EXPECTED_SHA" ] || { echo "::error::checked out $SHA, expected $EXPECTED_SHA"; exit 1; }
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve the deployment control URL
+        # RELEASE runs OUTSIDE the `production` environment, so the node URL
+        # secrets are not visible here. The control URL must be a repository
+        # VARIABLE. It may hold one node's receiver or all three comma-separated
+        # (they share one registry; the client tries them in order). Validate
+        # before anything is tagged: a misconfigured release must fail before it
+        # creates a tag nobody can deploy, and the error must say exactly what
+        # to set.
+        id: control
+        env:
+          CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL }}
+        run: |
+          set -euo pipefail
+          CANDIDATES="$(printf '%s' "${CONTROL_URL:-}" | tr -d '[:space:]')"
+          # Drop empty entries (a trailing comma or a blank list item).
+          CANDIDATES="$(printf '%s' "$CANDIDATES" | tr ',' '\n' | sed '/^$/d' | paste -sd, -)"
+          if [ -z "$CANDIDATES" ]; then
+            echo "::error::DEPLOY_CONTROL_URL (repository variable) is not set — a release must be registered before it can be approved"
+            cat >&2 <<'EOF'
+          Set DEPLOY_CONTROL_URL to the base URL of a node's deployment receiver.
+          Use the SAME value as the SN1 receiver URL secret in the production
+          environment (Settings -> Environments -> production -> Secrets), or a
+          comma-separated list of all three (they share one release registry):
+            gh variable set DEPLOY_CONTROL_URL --repo <owner>/<repo> --body "https://<sn1-host>:8790"
+          The receiver listens on DEPLOYMENT_PORT (default 8790) and exposes:
+            POST /deploy/prepare   register a release (HMAC-signed, DEPLOYMENT_CONTROL_SECRET)
+            GET  /deploy/release   read a release back (read-only)
+          Verify it before re-running:
+            node scripts/deploy-control.js probe --url "$DEPLOY_CONTROL_URL"
+          EOF
+            exit 1
+          fi
+          for url in ${CANDIDATES//,/ }; do
+            case "$url" in
+              http://*|https://*) ;;
+              *) echo "::error::DEPLOY_CONTROL_URL must start with http:// or https:// (got a value that does not)"; exit 1 ;;
+            esac
+          done
+          echo "urls=$CANDIDATES" >> "$GITHUB_OUTPUT"
+          echo "deployment control API: $CANDIDATES"
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -164,17 +205,17 @@ jobs:
         # here — Section 1 confirms READY from the registry below.
         env:
           DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
-          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL }}
+          CONTROL_URLS: ${{ steps.control.outputs.urls }}
           RELEASE_ID: ${{ steps.manifest.outputs.release_id }}
           COMMIT_SHA: ${{ steps.commit.outputs.sha }}
         run: |
           set -euo pipefail
-          [ -n "$DEPLOY_CONTROL_URL" ] || {
-            echo "::error::DEPLOY_CONTROL_URL (repository variable) is not set — a release must be registered before it can be approved"
+          [ -n "$CONTROL_URLS" ] || {
+            echo "::error::the deployment control URL was not resolved — set the DEPLOY_CONTROL_URL repository variable"
             exit 1
           }
           node scripts/deploy-control.js prepare \
-            --url "$DEPLOY_CONTROL_URL" \
+            --url "$CONTROL_URLS" \
             --release-id "$RELEASE_ID" \
             --sha "$COMMIT_SHA" \
             --run-id "${{ github.run_id }}" \
@@ -205,13 +246,13 @@ jobs:
       - name: Confirm the fleet reports the release READY
         env:
           DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
-          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL }}
+          CONTROL_URLS: ${{ steps.control.outputs.urls }}
           RELEASE_ID: ${{ steps.manifest.outputs.release_id }}
           COMMIT_SHA: ${{ steps.commit.outputs.sha }}
         run: |
           set -euo pipefail
           node scripts/deploy-control.js status \
-            --url "$DEPLOY_CONTROL_URL" \
+            --url "$CONTROL_URLS" \
             --release-id "$RELEASE_ID" \
             --sha "$COMMIT_SHA" \
             --expect-ready
@@ -280,7 +321,7 @@ jobs:
         if: failure()
         env:
           DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
-          DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL }}
+          CONTROL_URLS: ${{ steps.control.outputs.urls }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           # No deployable manifest is uploaded for a failed preparation and the
@@ -288,12 +329,12 @@ jobs:
           # accident. The registry record is best effort and can never be READY.
           echo "> :x: RELEASE failed — this commit is not deployable and no deployment was requested." >> "$GITHUB_STEP_SUMMARY"
           echo "::error::release preparation failed; no verified release was produced"
-          if [ -z "${DEPLOY_CONTROL_URL:-}" ] || [ -z "${DEPLOYMENT_CONTROL_SECRET:-}" ]; then
+          if [ -z "${CONTROL_URLS:-}" ] || [ -z "${DEPLOYMENT_CONTROL_SECRET:-}" ]; then
             echo "::warning::registry not configured; the failure is only visible in this run"
             exit 0
           fi
           node scripts/deploy-control.js prepare --optional --status failed \
-            --url "$DEPLOY_CONTROL_URL" \
+            --url "$CONTROL_URLS" \
             --release-id "$(printf '%s' "$COMMIT_SHA" | cut -c1-12)-r${{ github.run_number }}" \
             --sha "$COMMIT_SHA" \
             --run-id "${{ github.run_id }}" \
@@ -426,6 +467,8 @@ jobs:
       - name: Ensure the release is registered and READY
         # Idempotent: Section 1 already registered it, and the receiver
         # re-verifies the tag and the run, so a retry cannot skip verification.
+        # No --manifest here: RUNNER_TEMP from RELEASE does not exist in this
+        # job, and the stored manifest is preserved by the receiver.
         env:
           DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
           DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL || secrets.NODE_SN1_DEPLOY_URL }}
@@ -433,14 +476,13 @@ jobs:
           COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
         run: |
           set -euo pipefail
-          [ -n "$DEPLOY_CONTROL_URL" ] || { echo "::error::set DEPLOY_CONTROL_URL (variable) or NODE_SN1_DEPLOY_URL (production secret)"; exit 1; }
+          [ -n "$DEPLOY_CONTROL_URL" ] || { echo "::error::set DEPLOY_CONTROL_URL (repository variable, visible to RELEASE) or NODE_SN1_DEPLOY_URL (production environment secret)"; exit 1; }
           node scripts/deploy-control.js prepare \
             --url "$DEPLOY_CONTROL_URL" \
             --release-id "$RELEASE_ID" \
             --sha "$COMMIT_SHA" \
             --run-id "${{ github.run_id }}" \
-            --prepared-by "${{ github.actor }}" \
-            --manifest "$RUNNER_TEMP/release/release-manifest.json"
+            --prepared-by "${{ github.actor }}"
 
       - name: Record the environment approval in the fleet
         # The receiver reads this run's review history from GitHub and records

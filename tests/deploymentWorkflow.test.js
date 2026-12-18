@@ -154,13 +154,41 @@ test('unified: RELEASE registers the release strictly and confirms READY from th
         'RELEASE registers strictly — a release that is not registered is not deployable');
     assert.ok(statusAt > registerAt, 'RELEASE confirms READY only after registering');
     assert.match(RELEASE, /--expect-ready/, 'READY is asserted, not assumed');
-    assert.match(RELEASE, /DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\}\}/,
-        'the control URL comes from an explicit repository variable');
+});
+
+test('unified: RELEASE resolves the control URL once, before it tags anything', () => {
+    const resolveAt = RELEASE.indexOf('Resolve the deployment control URL');
+    const tagAt = RELEASE.indexOf('git tag -f');
+    assert.ok(resolveAt > 0, 'RELEASE resolves the control URL explicitly');
+    assert.ok(resolveAt < tagAt, 'a missing control URL must fail before a tag is created');
+    assert.match(RELEASE, /CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\}\}/,
+        'the control URL comes from the DEPLOY_CONTROL_URL repository variable');
+
+    const block = stepBlock(RELEASE, 'Resolve the deployment control URL');
+    assert.match(block, /id:\s*control/, 'the resolved URL is exported as a step output');
+    assert.match(block, /echo "urls=\$CANDIDATES" >> "\$GITHUB_OUTPUT"/);
+    assert.match(block, /must start with http:\/\/ or https:\/\//, 'an invalid URL is rejected');
+    assert.match(block, /production\s+environment/, 'the error says where the value comes from');
+    assert.match(block, /\/deploy\/prepare/, 'the error names the registration endpoint');
+    assert.match(block, /gh variable set DEPLOY_CONTROL_URL/, 'the error gives the exact command');
+    assert.equal(/NODE_SN\d_DEPLOY_URL/.test(block), false,
+        'RELEASE must not read a node URL secret (it is environment-scoped)');
+
+    // Both the registration and the READY check must use the SAME resolved
+    // value. Reading vars.DEPLOY_CONTROL_URL again in only one step is how a
+    // release could register and then fail to read itself back.
+    const register = stepBlock(RELEASE, 'Register the release with the fleet');
+    const status = stepBlock(RELEASE, 'Confirm the fleet reports the release READY');
+    for (const [name, block] of [['register', register], ['status', status]]) {
+        assert.match(block, /CONTROL_URLS:\s*\$\{\{\s*steps\.control\.outputs\.urls\s*\}\}/,
+            `${name} uses the resolved control URL`);
+        assert.match(block, /--url "\$CONTROL_URLS"/, `${name} passes the resolved URL`);
+    }
 });
 
 test('unified: RELEASE never references a node URL or the deploy secret', () => {
     assert.equal(/NODE_SN\d_DEPLOY_URL/.test(RELEASE), false,
-        'the release section must not be able to reach a node');
+        'the release section must not read a node URL secret');
     assert.equal(/secrets\.NODE_SN/.test(RELEASE), false, 'no node secrets in the release section');
     assert.equal(/DEPLOYMENT_WEBHOOK_SECRET/.test(RELEASE), false,
         'the release section must not hold the deployment secret');
@@ -267,6 +295,17 @@ test('unified: DEPLOYMENT registers, then approves, then rolls out', () => {
         'registration is strict in the deployment section too');
     assert.ok(registerAt < approveAt, 'registration precedes the approval it enables');
     assert.ok(approveAt < rolloutAt, 'the approval precedes any node');
+});
+
+test('unified: DEPLOYMENT re-registers without depending on RELEASE artefacts', () => {
+    const register = stepBlock(DEPLOY, 'Ensure the release is registered and READY');
+    assert.ok(register.length > 0, 'the idempotent re-registration step exists');
+    // RUNNER_TEMP is per job: the manifest written by RELEASE is not on this
+    // runner, so passing its path would fail after the approval gate.
+    assert.equal(/\n\s*--manifest\s/.test(register), false,
+        'the deployment job cannot read the RELEASE manifest path');
+    assert.match(register, /DEPLOY_CONTROL_URL:\s*\$\{\{\s*vars\.DEPLOY_CONTROL_URL\s*\|\|\s*secrets\.NODE_SN1_DEPLOY_URL\s*\}\}/,
+        'the deployment job falls back to the production-scoped SN1 URL');
 });
 
 test('unified: the rollout is one serialised stage-ordered job', () => {

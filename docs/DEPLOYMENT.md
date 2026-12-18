@@ -70,12 +70,13 @@ you run "Release & Deploy" on main
 
 RELEASE registers **strictly**: a release that is not registered is not
 deployable, so a missing `vars.DEPLOY_CONTROL_URL` fails the release instead of
-producing a tag nobody can use. It holds no node URL and no
-`DEPLOYMENT_WEBHOOK_SECRET` — those are `production` environment secrets, and
-only the DEPLOYMENT job runs inside that environment. DEPLOYMENT registers the
-same release again before asking the fleet to record the approval; both calls are
-the same verified, idempotent operation, and the receiver verifies the tag and
-the run on every registration regardless of which section calls it.
+producing a tag nobody can use. It never holds `DEPLOYMENT_WEBHOOK_SECRET` — the
+credential that can actually deploy — and it can only call `POST /deploy/prepare`
+with the control secret; the approval and rollout paths exist only in the
+DEPLOYMENT job, which runs inside the `production` environment. DEPLOYMENT
+registers the same release again before asking the fleet to record the approval;
+both calls are the same verified, idempotent operation, and the receiver verifies
+the tag and the run on every registration regardless of which section calls it.
 
 A retried run is safe: the release id is derived from the commit and the run
 number (`<sha12>-r<run_number>`), so re-registering the same run cannot create a
@@ -142,9 +143,25 @@ fails if the two locations ever drift apart.
 
 | Variable | Example | Meaning |
 | --- | --- | --- |
+| `DEPLOY_CONTROL_URL` | `https://sn1.example.com:8790` | **Required.** Base URL of a node's deployment receiver, or all three comma-separated. Normally the same base URL as the `NODE_SN1_DEPLOY_URL` secret. |
 | `DEPLOYMENT_STAGE_ORDER` | `sn1,sn2,sn3` | Rollout order. Never parallel. |
 | `SHARD_COUNT` | `12` | Total gateway shards (must be ≥ node count). |
 | `PRODUCTION_URL` | `https://…` | Cosmetic link for the environment. |
+
+Set the control URL once:
+
+```bash
+gh variable set DEPLOY_CONTROL_URL --repo ProjectHub-fie/PrimeBot \
+  --body "https://<sn1-host>:8790"
+```
+
+The value is the **same base URL as `NODE_SN1_DEPLOY_URL`** (any node works —
+all three share the PostgreSQL release registry). It may also be a
+comma-separated list of all three; the client tries them in order and uses the
+first that answers, so one host being down does not block a release. It is a
+variable, not a secret, because RELEASE runs outside the `production`
+environment and therefore cannot read an environment-scoped
+`NODE_SN1_DEPLOY_URL`; a workflow cannot invent the host address.
 
 ### 3.3 Secrets
 
@@ -186,7 +203,7 @@ the request body.
 GitHub side, one repository variable and the existing secrets:
 
 ```text
-vars.DEPLOY_CONTROL_URL           # e.g. http://78.154.103.13:13632  (any node's receiver)
+vars.DEPLOY_CONTROL_URL           # REQUIRED: same base URL as NODE_SN1_DEPLOY_URL
 secrets.DEPLOYMENT_WEBHOOK_SECRET # deploy + approve + abort (DEPLOYMENT section only)
 secrets.DEPLOYMENT_CONTROL_SECRET # register + read status (RELEASE section)
 secrets.NODE_SN1_DEPLOY_URL / NODE_SN2_DEPLOY_URL / NODE_SN3_DEPLOY_URL
@@ -203,8 +220,51 @@ holding the deploy credential.
 receiver's public address and it must be visible to the RELEASE section, which
 has no environment. It is **required**: RELEASE registers the release and then
 confirms it is `READY`, and a release that is not registered cannot be deployed.
-DEPLOYMENT falls back to `secrets.NODE_SN1_DEPLOY_URL` when the variable is
-unset, so an existing installation keeps working.
+It may name one node's receiver or all three comma-separated; the client tries
+them in order and the first that answers registers the release. The
+`NODE_SNx_DEPLOY_URL` secrets cannot stand in for it: they are scoped to the
+`production` environment, which RELEASE never enters. If the variable is unset,
+RELEASE fails **before it creates the tag**, with the exact `gh variable set`
+command.
+
+#### Where the control API lives
+
+The central release registry is **not** a separate service and **not** the
+dashboard. It is the deployment receiver inside the bot process on every node
+(`utils/deployment/receiver.js`, started by `index.js` when
+`DEPLOYMENT_ENABLED=true`), backed by the shared PostgreSQL deployment tables
+(`bot_deployment_release`, `bot_deployment_state`, `bot_deployment_node`,
+`bot_deployment_lock`, `bot_deployment_nonce`). The dashboard's
+`/api/deployment` is read-only and cannot register a release.
+
+| Endpoint | Method | Auth | Purpose |
+| --- | --- | --- | --- |
+| `/deploy/prepare` | POST | HMAC-SHA256, `DEPLOYMENT_CONTROL_SECRET` | Register/refresh a release (`READY` only after GitHub verifies the tag and run) |
+| `/deploy/release?releaseId=…` | GET | HMAC-SHA256, `DEPLOYMENT_CONTROL_SECRET` | Read a release back (read-only) |
+| `/deploy/approve` | POST | HMAC-SHA256, `DEPLOYMENT_WEBHOOK_SECRET` | Record the verified `production` approval |
+| `/deploy` | POST | HMAC-SHA256, `DEPLOYMENT_WEBHOOK_SECRET` | Start the rollout |
+| `/health` | GET | HMAC-SHA256 | Running SHA / node id |
+
+Registration payload:
+
+```json
+{
+  "releaseId": "<sha12>-r<run_number>",
+  "commitSha": "<40-hex>",
+  "workflowRunId": 123456789,
+  "workflowUrl": "https://github.com/.../actions/runs/123456789",
+  "preparedBy": "github-actor",
+  "testsPassed": true,
+  "status": "READY",
+  "manifest": { "…": "optional" }
+}
+```
+
+The receiver answers `401` for a bad signature, `404 not_found` when the host
+predates the control endpoints, `404 release_not_prepared` when reading an
+unknown release, and `409` (`release_not_verified`, `sha_mismatch`,
+`release_not_ready`, `replayed_request`) when the request is well-formed but not
+acceptable.
 
 Without `DEPLOYMENT_ENABLED=true` the receiver never starts, no port is opened
 and nothing about the bot changes. `DEPLOYMENT_NODE_ID` defaults to `NODE_ROLE`.
@@ -410,7 +470,8 @@ workflow, and every behaviour on a host without `DEPLOYMENT_ENABLED`.
 | --- | --- | --- |
 | `release_tag_unavailable:404` | The tag was not pushed, or the token cannot see the private repo | Re-run RELEASE; check `contents: write` and the token (401 = invalid, 403 = missing scopes, 404 = no access). |
 | `release_not_prepared` | The release was never registered | Re-run RELEASE for that commit; check `DEPLOY_CONTROL_URL` and the control secret. |
-| `DEPLOY_CONTROL_URL (repository variable) is not set` (error in RELEASE) | The repository variable is not configured | Set `vars.DEPLOY_CONTROL_URL` — RELEASE must register and confirm READY before anything can be approved. |
+| `DEPLOY_CONTROL_URL (repository variable) is not set` (error in RELEASE) | The repository variable is not configured. RELEASE runs outside `production`, so it cannot read the environment-scoped `NODE_SN1_DEPLOY_URL`; nothing can guess the host address. | Set it to the same base URL as `NODE_SN1_DEPLOY_URL` (any node's receiver): `gh variable set DEPLOY_CONTROL_URL --repo <owner>/<repo> --body "https://<sn1-host>:8790"`, then re-run. Verify with `node scripts/deploy-control.js probe --url "$DEPLOY_CONTROL_URL"`. |
+| `--url must start with http:// or https://` (RELEASE) | The variable is set but is not a URL (a bare host or a typo). | Set the full base URL including the scheme and the receiver port. |
 | `not_found` (404) from a control endpoint | The host runs a build from before `/deploy/prepare` and `/deploy/approve` existed, so its receiver has no such route | Update each host once — `git pull` to `main` and restart — then re-run. `node scripts/deploy-control.js probe --url <node>` reports this per host. |
 | `approval_required` | No verified approval recorded for this release | Approve the `production` environment on the run; DEPLOYMENT records it. |
 | `approval_not_verified` | GitHub has no approval for that deployment run, or the token lacks `actions: read` | Approve the `production` environment for THIS run; check `DEPLOYMENT_GITHUB_TOKEN`. |

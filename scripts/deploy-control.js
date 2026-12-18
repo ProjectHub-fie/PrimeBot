@@ -55,6 +55,26 @@ function controlUrl(raw) {
 }
 
 /**
+ * One or more control hosts. The value may be a comma-separated list (or a
+ * repeated `--url`), because every node's receiver shares the same PostgreSQL
+ * registry: if the first host is down, the next can still register the release.
+ * A repository variable holding the three node URLs is therefore usable as-is.
+ */
+function controlUrls(raw) {
+    const list = [].concat(raw || [])
+        .flatMap(value => String(value).split(','))
+        .map(value => value.trim())
+        .filter(Boolean);
+    if (list.length === 0) fail('--url (or DEPLOY_CONTROL_URL) is required');
+    const urls = [];
+    for (const value of list) {
+        const url = controlUrl(value);
+        if (!urls.includes(url)) urls.push(url);
+    }
+    return urls;
+}
+
+/**
  * A warning that renders as an Actions annotation on a runner and as plain text
  * anywhere else. Registration is skippable; approval and deployment are not.
  */
@@ -83,7 +103,7 @@ function explainRejection(result) {
     return detail;
 }
 
-async function post(path, payload, secret) {
+async function post(path, payload, secret, { soft = false } = {}) {
     const body = JSON.stringify(payload);
     // A null secret sends an unsigned request: used by `probe`, which only asks
     // whether the route exists and must not consume a nonce or write anything.
@@ -97,7 +117,11 @@ async function post(path, payload, secret) {
             signal: AbortSignal.timeout(TIMEOUT_MS),
         });
     } catch (err) {
-        fail(`request failed: ${redact(err.message, secret)}`);
+        const message = redact(err.message, secret);
+        // `soft` lets a multi-host call fall through to the next receiver
+        // instead of exiting on the first unreachable host.
+        if (soft) return { status: 0, ok: false, networkError: message };
+        fail(`request failed: ${message}`);
     }
     const text = await res.text();
     let parsed = null;
@@ -109,7 +133,7 @@ async function post(path, payload, secret) {
  * Signed GET. The HMAC covers timestamp, nonce and body — a GET has no body,
  * so the nonce is what makes it single-use, exactly like the POST calls.
  */
-async function get(path, secret) {
+async function get(path, secret, { soft = false } = {}) {
     const headers = secret ? signRequest({ secret, body: '' }).headers : {};
     let res;
     try {
@@ -119,7 +143,9 @@ async function get(path, secret) {
             signal: AbortSignal.timeout(TIMEOUT_MS),
         });
     } catch (err) {
-        fail(`request failed: ${redact(err.message, secret)}`);
+        const message = redact(err.message, secret);
+        if (soft) return { status: 0, ok: false, networkError: message };
+        fail(`request failed: ${message}`);
     }
     const text = await res.text();
     let parsed = null;
@@ -147,16 +173,15 @@ async function main() {
         // approved. The probe is deliberately unsigned: an endpoint that exists
         // answers 401 missing_auth_headers, one that does not answers 404
         // not_found. Nothing is registered either way.
-        const urls = [].concat(args.url || process.env.DEPLOY_CONTROL_URL || []).filter(Boolean);
-        if (urls.length === 0) fail('--url (or DEPLOY_CONTROL_URL) is required');
+        const urls = controlUrls(args.url || process.env.DEPLOY_CONTROL_URL);
         const stale = [];
-        for (const raw of urls) {
-            const base = controlUrl(raw);
-            let result;
-            try {
-                result = await post(`${base}/deploy/prepare`, {}, null);
-            } catch (err) {
-                fail(`${base} is unreachable: ${err.message}`);
+        const unreachable = [];
+        for (const base of urls) {
+            const result = await post(`${base}/deploy/prepare`, {}, null, { soft: true });
+            if (result.networkError) {
+                console.error(`${base}: unreachable (${result.networkError})`);
+                unreachable.push(base);
+                continue;
             }
             const error = result.body && result.body.error;
             if (result.status === 401 && error === 'missing_auth_headers') {
@@ -174,6 +199,9 @@ async function main() {
             fail(`${stale.length} host(s) must be updated before a deployment can be controlled: ${stale.join(', ')}\n`
                 + '  Update each host once (git pull to main + restart), then re-run.');
         }
+        if (unreachable.length === urls.length) {
+            fail(`no control host is reachable: ${unreachable.join(', ')}`);
+        }
         return;
     }
 
@@ -186,14 +214,15 @@ async function main() {
         // successful path is strict: a release that is not registered cannot
         // be deployed.
         const optional = args.optional === true || String(process.env.DEPLOY_CONTROL_OPTIONAL || '') === 'true';
-        const rawUrl = String(args.url || process.env.DEPLOY_CONTROL_URL || '').trim();
-        const missing = !rawUrl ? 'DEPLOY_CONTROL_URL' : (!secretReady ? secretName : null);
+        const rawUrl = args.url || process.env.DEPLOY_CONTROL_URL || '';
+        const hasUrl = [].concat(rawUrl).some(value => String(value).split(',').some(part => part.trim()));
+        const missing = !hasUrl ? 'DEPLOY_CONTROL_URL' : (!secretReady ? secretName : null);
         if (missing) {
             if (!optional) fail(`${missing} is missing — pass --url and a secret of at least 16 characters`);
             warn(`${missing} is not set — release not registered; it cannot be deployed until it is`);
             return;
         }
-        const base = controlUrl(rawUrl);
+        const bases = controlUrls(rawUrl);
         const failed = String(args.status || '').toLowerCase() === 'failed';
         let manifest = null;
         if (args.manifest && args.manifest !== true) {
@@ -211,9 +240,33 @@ async function main() {
             status: failed ? 'FAILED' : 'READY',
             manifest,
         };
-        const result = await post(`${base}/deploy/prepare`, payload, secret);
-        if (!result.ok) fail(`registration rejected (${result.status}): ${explainRejection(result)}`);
-        console.log(`registered ${releaseId} as ${result.body.status} for ${sha}`);
+        // Every node shares the registry, so the first host that answers is
+        // authoritative. A host that is unreachable, or that predates the
+        // control endpoints, is skipped in favour of the next one; a request
+        // the receiver actively rejects (401/409/400) stops the run.
+        const failures = [];
+        let registered = null;
+        for (const base of bases) {
+            const result = await post(`${base}/deploy/prepare`, payload, secret, { soft: true });
+            if (result.networkError) {
+                failures.push(`${base}: ${result.networkError}`);
+                continue;
+            }
+            if (result.ok) {
+                registered = { base, result };
+                break;
+            }
+            if (result.status === 404 && result.body && result.body.error === 'not_found') {
+                failures.push(`${base}: ${explainRejection(result)}`);
+                continue;
+            }
+            fail(`registration rejected (${result.status}): ${explainRejection(result)}`);
+        }
+        if (!registered) {
+            fail(`no control host accepted the registration:\n  ${failures.join('\n  ')}`);
+        }
+        const { base, result } = registered;
+        console.log(`registered ${releaseId} as ${result.body.status} for ${sha} via ${base}`);
         if (result.body.status !== 'READY' && !failed) fail(`release ${releaseId} is ${result.body.status}, not READY`);
         return;
     }
@@ -239,9 +292,24 @@ async function main() {
         // READY for the exact commit, and the deployment summary shows the
         // rollout state and whether the persistent lock was released.
         if (!secretReady) fail(`${secretName} is missing or shorter than 16 characters`);
-        const base = controlUrl(args.url || process.env.DEPLOY_CONTROL_URL);
+        const bases = controlUrls(args.url || process.env.DEPLOY_CONTROL_URL);
         const query = `?releaseId=${encodeURIComponent(releaseId)}`;
-        const result = await get(`${base}/deploy/release${query}`, secret);
+        const failures = [];
+        let result = null;
+        for (const base of bases) {
+            const attempt = await get(`${base}/deploy/release${query}`, secret, { soft: true });
+            if (attempt.networkError) {
+                failures.push(`${base}: ${attempt.networkError}`);
+                continue;
+            }
+            if (attempt.status === 404 && attempt.body && attempt.body.error === 'not_found') {
+                failures.push(`${base}: ${explainRejection(attempt)}`);
+                continue;
+            }
+            result = attempt;
+            break;
+        }
+        if (!result) fail(`status unavailable on every control host:\n  ${failures.join('\n  ')}`);
         if (!result.ok) fail(`status rejected (${result.status}): ${explainRejection(result)}`);
 
         const body = result.body || {};

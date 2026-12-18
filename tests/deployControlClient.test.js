@@ -1,0 +1,208 @@
+// Failure modes of the deployment-control client used by the RELEASE and
+// DEPLOYMENT sections.
+//
+// These drive the real scripts/deploy-control.js against a stub receiver, so
+// the exact exit code and the message an operator sees are pinned. A missing or
+// malformed control URL must fail loudly (a release that is not registered
+// cannot be approved), and a rejected registration must never look like a
+// success.
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+
+const run = promisify(execFile);
+const CONTROL = path.join(__dirname, '..', 'scripts', 'deploy-control.js');
+const SECRET = 's'.repeat(40);
+const RELEASE = 'abcdef123456-r7';
+const SHA = 'a'.repeat(40);
+
+async function stub(handler) {
+    const server = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+            const body = Buffer.concat(chunks).toString('utf8');
+            const { status, payload } = handler({ method: req.method, url: req.url, body, headers: req.headers });
+            res.writeHead(status, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(payload));
+        });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return {
+        url: `http://127.0.0.1:${server.address().port}`,
+        close: () => new Promise((resolve) => server.close(resolve)),
+    };
+}
+
+function cli(args, env = {}) {
+    return run(process.execPath, [CONTROL, ...args], {
+        env: { PATH: process.env.PATH, DEPLOYMENT_CONTROL_SECRET: SECRET, ...env },
+    }).then(
+        (out) => ({ code: 0, stdout: out.stdout, stderr: out.stderr }),
+        (err) => ({ code: err.code, stdout: err.stdout || '', stderr: err.stderr || '' }),
+    );
+}
+
+const PREPARE = ['prepare', '--release-id', RELEASE, '--sha', SHA, '--run-id', '4242'];
+
+test('a missing control URL fails registration instead of silently skipping it', async () => {
+    const out = await cli(PREPARE);
+    assert.notEqual(out.code, 0);
+    assert.match(out.stderr, /DEPLOY_CONTROL_URL is missing/);
+});
+
+test('an invalid control URL is rejected before any request is sent', async () => {
+    const out = await cli([...PREPARE, '--url', 'sn1.example.com:8790']);
+    assert.notEqual(out.code, 0);
+    assert.match(out.stderr, /--url must start with http:\/\/ or https:\/\//);
+});
+
+test('an authentication failure is reported as a rejection, not a success', async () => {
+    const receiver = await stub(() => ({ status: 401, payload: { ok: false, error: 'bad_signature' } }));
+    try {
+        const out = await cli([...PREPARE, '--url', receiver.url]);
+        assert.notEqual(out.code, 0);
+        assert.match(out.stderr, /registration rejected \(401\): bad_signature/);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('an HTTP 404 names the host running a build without the control API', async () => {
+    const receiver = await stub(() => ({ status: 404, payload: { ok: false, error: 'not_found' } }));
+    try {
+        const out = await cli([...PREPARE, '--url', receiver.url]);
+        assert.notEqual(out.code, 0);
+        assert.match(out.stderr, /not_found/);
+        assert.match(out.stderr, /running a build older than this workflow/);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('an HTTP 409 explains why the release was refused', async () => {
+    const receiver = await stub(() => ({
+        status: 409,
+        payload: { ok: false, error: 'release_not_verified', reason: 'workflow_run_not_successful:failure' },
+    }));
+    try {
+        const out = await cli([...PREPARE, '--url', receiver.url]);
+        assert.notEqual(out.code, 0);
+        assert.match(out.stderr, /registration rejected \(409\): release_not_verified/);
+        assert.match(out.stderr, /workflow_run_not_successful:failure/);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('a successful registration exits zero and reports the stored status', async () => {
+    let seen = null;
+    const receiver = await stub((req) => {
+        seen = req;
+        return { status: 200, payload: { ok: true, releaseId: RELEASE, status: 'READY', commitSha: SHA } };
+    });
+    try {
+        const out = await cli([...PREPARE, '--url', receiver.url]);
+        assert.equal(out.code, 0, out.stderr);
+        assert.match(out.stdout, /registered .* as READY/);
+        assert.equal(seen.method, 'POST');
+        assert.equal(seen.url, '/deploy/prepare');
+        assert.match(seen.headers['x-primebot-signature'] || '', /^[0-9a-f]{64}$/);
+        assert.equal(typeof seen.headers['x-primebot-nonce'], 'string');
+        assert.match(seen.headers['x-primebot-timestamp'] || '', /^\d+$/);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('a 200 that is not READY still fails the release', async () => {
+    const receiver = await stub(() => ({ status: 200, payload: { ok: true, releaseId: RELEASE, status: 'FAILED' } }));
+    try {
+        const out = await cli([...PREPARE, '--url', receiver.url]);
+        assert.notEqual(out.code, 0);
+        assert.match(out.stderr, /is FAILED, not READY/);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('the control secret is never printed, even on a rejection', async () => {
+    const receiver = await stub(() => ({ status: 401, payload: { ok: false, error: 'bad_signature' } }));
+    try {
+        const out = await cli([...PREPARE, '--url', receiver.url]);
+        assert.equal(out.stderr.includes(SECRET), false);
+        assert.equal(out.stdout.includes(SECRET), false);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('the read-only status call requires a URL too', async () => {
+    const out = await cli(['status', '--release-id', RELEASE, '--sha', SHA]);
+    assert.notEqual(out.code, 0);
+    assert.match(out.stderr, /--url \(or DEPLOY_CONTROL_URL\) is required/);
+});
+
+// ── three hosts, one registry ──────────────────────────────────────────────
+
+test('a comma-separated host list registers on the first host that answers', async () => {
+    const receiver = await stub(() => ({ status: 200, payload: { ok: true, status: 'READY' } }));
+    try {
+        const out = await cli([...PREPARE, '--url', `http://127.0.0.1:1,${receiver.url}`]);
+        assert.equal(out.code, 0, out.stderr);
+        assert.match(out.stdout, new RegExp(`via ${receiver.url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('an unreachable host falls through to the next one', async () => {
+    const receiver = await stub(() => ({ status: 200, payload: { ok: true, status: 'READY' } }));
+    try {
+        const out = await cli([...PREPARE, '--url', 'http://127.0.0.1:1', '--url', receiver.url]);
+        assert.equal(out.code, 0, out.stderr);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('a stale host (404 not_found) falls through to the next one', async () => {
+    const stale = await stub(() => ({ status: 404, payload: { ok: false, error: 'not_found' } }));
+    const fresh = await stub(() => ({ status: 200, payload: { ok: true, status: 'READY' } }));
+    try {
+        const out = await cli([...PREPARE, '--url', `${stale.url},${fresh.url}`]);
+        assert.equal(out.code, 0, out.stderr);
+        assert.match(out.stdout, /as READY/);
+    } finally {
+        await stale.close();
+        await fresh.close();
+    }
+});
+
+test('every host being unreachable is a hard failure, never a silent skip', async () => {
+    const out = await cli([...PREPARE, '--url', 'http://127.0.0.1:1,http://127.0.0.1:2']);
+    assert.notEqual(out.code, 0);
+    assert.match(out.stderr, /no control host accepted the registration/);
+    assert.match(out.stderr, /127\.0\.0\.1:1/);
+    assert.match(out.stderr, /127\.0\.0\.1:2/);
+});
+
+test('a real rejection from one host is not retried on another', async () => {
+    const rejecting = await stub(() => ({
+        status: 409,
+        payload: { ok: false, error: 'release_not_verified', reason: 'workflow_run_not_successful:failure' },
+    }));
+    const fresh = await stub(() => ({ status: 200, payload: { ok: true, status: 'READY' } }));
+    try {
+        const out = await cli([...PREPARE, '--url', `${rejecting.url},${fresh.url}`]);
+        assert.notEqual(out.code, 0);
+        assert.match(out.stderr, /registration rejected \(409\)/);
+    } finally {
+        await rejecting.close();
+        await fresh.close();
+    }
+});
