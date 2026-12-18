@@ -38,7 +38,7 @@ async function playHelpAnimation(replyTarget) {
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('help')
-        .setDescription('Shows a categorized list of all available commands')
+        .setDescription('Browse commands by category, or search by name or alias')
         .setDefaultMemberPermissions('0')
         .addStringOption(option =>
             option.setName('category')

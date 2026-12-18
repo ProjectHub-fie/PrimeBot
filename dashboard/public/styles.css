@@ -4414,6 +4414,74 @@ select:focus {
 .status-foot-chip.node-role.role-active { color: #23a55a; border-color: rgba(35,165,90,0.4); }
 .status-foot-chip.node-role.role-standby { color: #5865f2; border-color: rgba(88,101,242,0.4); }
 
+/* 30-day node chart (SN1 · SN2 · SN3) on /stats.
+   Each node owns a row and one shared date axis sits underneath, so node names,
+   dates and values never compete for the same space. Every bar and every tick
+   lives in a 30-column grid, which keeps a bar exactly under its date at any
+   width — no canvas scaling, no overlap, no horizontal overflow. */
+.node-chart-band { margin-top: 18px; }
+.node-chart { min-width: 0; overflow: hidden; }
+.nc-chart { margin: 0; min-width: 0; }
+.nc-head {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  gap: 8px 18px; margin-bottom: 14px;
+}
+.nc-title {
+  font-size: 0.74rem; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--text-dim);
+}
+.nc-title em {
+  font-style: normal; font-weight: 500; letter-spacing: 0; text-transform: none;
+  opacity: 0.65; margin-left: 8px;
+}
+.nc-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.nc-legend-item {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 0.74rem; color: var(--text-dim);
+}
+.nc-swatch { width: 9px; height: 9px; border-radius: 3px; display: inline-block; flex: 0 0 auto; }
+.nc-plot { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 8px; min-width: 0; }
+.nc-rows { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.nc-row { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.nc-row-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.nc-node {
+  font-family: 'Sora', sans-serif; font-size: 0.82rem; font-weight: 700; letter-spacing: 0.02em;
+  color: var(--text);
+}
+.nc-tier {
+  font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--text-dim); white-space: nowrap;
+}
+.nc-bars {
+  display: grid; align-items: end; gap: 1px; height: 46px; min-width: 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+.nc-cell { display: flex; align-items: flex-end; height: 100%; min-width: 0; }
+.nc-bar {
+  width: 100%; min-height: 2px; border-radius: 2px 2px 0 0;
+  transition: filter 120ms ease;
+}
+.nc-bar:hover, .nc-bar:focus-visible { filter: brightness(1.18); }
+.nc-axis { display: grid; min-width: 0; margin-top: 4px; }
+.nc-tick {
+  font-size: 0.68rem; color: var(--text-dim); white-space: nowrap;
+  justify-self: center; padding: 0 2px;
+}
+.nc-tick:first-child { justify-self: start; }
+.nc-tick:last-child { justify-self: end; }
+.nc-empty {
+  padding: 26px 18px; text-align: center; color: var(--text-dim); font-size: 0.85rem;
+  border: 1px dashed var(--border); border-radius: var(--radius);
+}
+
+@media (max-width: 640px) {
+  .nc-bars { height: 36px; gap: 1px; }
+  .nc-rows { gap: 10px; }
+  .nc-tick { font-size: 0.64rem; }
+  .nc-legend { gap: 4px 10px; }
+  .nc-legend-item { font-size: 0.7rem; }
+}
+
 .status-tooltip {
   position: fixed; z-index: 1600; pointer-events: none; max-width: 300px;
   background: rgba(12,13,20,0.95); border: 1px solid var(--border-strong); border-radius: 10px;

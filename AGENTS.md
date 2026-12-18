@@ -3219,3 +3219,49 @@ guess an emoji id** and never substitute an unrelated Unicode emoji.
   DPR cap, hidden-tab and reduced-motion behaviour, and the layout guardrails
   (`pointer-events: none`, `z-index: 1` under the chrome, no `document.body`
   writes).
+## Help menu search + /stats 30-day node chart
+
+### Help search (`utils/helpSearch.js` + `utils/prefixHelp.js`)
+
+- The index is built from the **shared `CATALOG`** in `utils/prefixHelp.js` —
+  never add a second command list. `tests/helpSearch.test.js` asserts every
+  indexed entry exists in `CATALOG` under its own category.
+- Search rides in the existing category select as the first option
+  (`SEARCH_OPTION_VALUE = 'search'`); categories keep their order after it. The
+  option carries a label + emoji but **no description** (the help-menu tests
+  forbid descriptions there).
+- Matching is relevance-scored: exact → prefix → word → contains. **Queries
+  shorter than 3 characters never use containment**, otherwise `rm` matches
+  `farm` and `np` matches `trainpet`.
+- Permission/beta/hidden filtering lives in `canSeeCommand()`; `searchHelp()` is
+  async only because `betaAccess` comes from `betaManager`. Unknown permissions
+  fail open (the detail page states the requirement); `Administrator` passes all.
+- State is **stateless**: query + scope ride in base64url customIds
+  (`help_search:<scope>:<q>`, `help_scope:<cat>:<q>`), so concurrent searches in
+  different channels cannot collide and nothing is stored server-side.
+- A results page caps at 25 options (Discord's select limit) even when the total
+  is higher; `total` is the honest count.
+
+### /stats 30-day chart (`dashboard/public/js/nodeChart.js`)
+
+- **One row per node, one shared date axis.** Bars and ticks both live in a
+  30-column CSS grid and every tick is pinned with `grid-column: index+1`;
+  auto-placement packs labels into consecutive columns and makes the dates
+  overlap. Layout is grid-only (no canvas, no viewBox) so a bar can never drift
+  from its date.
+- Axis density comes from `tickStep(width)`; the last day is always labelled and
+  a label that would sit within `ceil(step/2)` days of it is dropped.
+- Dates are UTC buckets (`timeZone: 'UTC'`), so a day never shifts; the axis
+  shows `Feb 5`, the tooltip shows `Thu, Feb 5, 2026`.
+- The chart adds **layout only**: colour and tooltip text come from the board's
+  `barState` / `barTitle` via `window.__primebotStatus`, so "healthy" has exactly
+  one definition. Don't re-implement the classifier in the chart.
+- Data comes from the public, narrow `GET /api/status/history/nodes?days=30`
+  (`statusView.getNodeSeries`) — one request for all three nodes, label + series
+  + `uptime30` only (no pulse timelines, restarts or node identifiers), cached
+  60s client-side because daily buckets change once a day.
+- Bars join the existing `.status-tooltip`; a `click` handler pins it for touch
+  clients and dismisses it on a tap outside the chart.
+- `tests/statusNodeChart.test.js` runs the real module in a vm and the real
+  `getNodeSeries` against a stubbed `monitorDb`; it also asserts the wiring
+  (script order, endpoint shape, `min-width: 0` on every grid level).
