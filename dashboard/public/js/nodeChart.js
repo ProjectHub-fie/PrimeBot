@@ -127,6 +127,13 @@
                 key: node.key,
                 label,
                 tier: node.tier || meta.tier || '',
+                // Live node stats come from the board (it owns the classifier and
+                // the chip wording); the chart only lays them out.
+                status: node.status && node.status.label ? node.status.label : '',
+                statusCls: node.status && node.status.cls ? node.status.cls : 'no-data',
+                chips: node.chips || '',
+                uptime: node.uptime || '',
+                lastCheck: node.lastCheck || '',
                 summary: rowSummary(series),
                 bars: series.map(day => ({
                     day: day.day,
@@ -158,16 +165,32 @@
     }
 
     function renderRow(row, dayCount) {
+        const state = row.status
+            ? `<span class="status-dot dot-${esc(row.statusCls)}" aria-hidden="true"></span>`
+                + `<span class="status-pill pill-${esc(row.statusCls)}">${esc(row.status)}</span>`
+            : '';
+        const uptime = row.uptime
+            ? `<span class="nc-uptime"><strong>${esc(row.uptime)}</strong><em>30-day uptime</em></span>`
+            : '';
+        // The whole head is the button the old node cards were: same detail view,
+        // same keyboard affordance.
+        const head = `<button type="button" class="nc-row-head" data-component="${esc(row.key)}"`
+            + ` aria-label="View ${esc(row.label)} history">`
+            + `<span class="nc-node">${esc(row.label)}</span>`
+            + (row.tier ? `<span class="nc-tier">${esc(row.tier)}</span>` : '')
+            + state
+            + (row.lastCheck ? `<span class="nc-last">${esc(row.lastCheck)}</span>` : '')
+            + uptime
+            + '</button>';
+        const chips = row.chips ? `<div class="nc-chips">${row.chips}</div>` : '';
+        const bars = dayCount
+            ? `<div class="nc-bars" style="grid-template-columns:repeat(${Math.max(1, dayCount)},minmax(0,1fr))">`
+                + row.bars.map(renderBar).join('') + '</div>'
+            : '<div class="nc-bars nc-bars-empty"><span>Loading 30-day history…</span></div>';
         return `<div class="nc-row" data-node="${esc(row.key)}" role="group"`
-            + ` aria-label="${esc(`${row.label}${row.tier ? `, ${row.tier}` : ''}: ${row.summary}`)}">
-            <div class="nc-row-head">
-              <span class="nc-node">${esc(row.label)}</span>
-              ${row.tier ? `<span class="nc-tier">${esc(row.tier)}</span>` : ''}
-            </div>
-            <div class="nc-bars" style="grid-template-columns:repeat(${Math.max(1, dayCount)},minmax(0,1fr))">
-              ${row.bars.map(renderBar).join('')}
-            </div>
-          </div>`;
+            + ` aria-label="${esc(`${row.label}${row.tier ? `, ${row.tier}` : ''}${row.status ? `, ${row.status}` : ''}: ${row.summary}`)}">`
+            + head + chips + bars
+            + '</div>';
     }
 
     function renderAxis(model) {
@@ -184,7 +207,9 @@
     /** Full chart markup. */
     function renderHTML(model) {
         const rows = (model && model.rows) || [];
-        if (!rows.length || !model.dayCount) {
+        // Live stats are useful before (and without) history, so rows render
+        // even when no day has been bucketed yet; only the axis is skipped.
+        if (!rows.length) {
             return '<div class="nc-empty">No 30-day history yet — uptime appears once monitoring has recorded a day.</div>';
         }
         // The legend explains the bar colours (state), not the nodes — each node
@@ -198,7 +223,7 @@
             </figcaption>
             <div class="nc-plot">
               <div class="nc-rows">${rows.map(row => renderRow(row, model.dayCount)).join('')}</div>
-              ${renderAxis(model)}
+              ${model.dayCount ? renderAxis(model) : ''}
             </div>
           </figure>`;
     }

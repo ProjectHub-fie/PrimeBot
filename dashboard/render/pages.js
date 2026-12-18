@@ -275,16 +275,6 @@ function statsPage({ user } = {}) {
       <p class="deploy-note">Read-only. Deployments start from GitHub Actions → <strong>Deploy Production</strong>, after the <code>production</code> environment is approved.</p>
     </div>
 
-    <div class="stats-band node-chart-band" id="node-chart-band" aria-live="polite">
-      <div class="stats-band-head">
-        <span class="stats-band-title">30-day uptime</span>
-        <span class="stats-band-sub" id="node-chart-sub">SN1 · SN2 · SN3 — one row per node</span>
-      </div>
-      <div class="node-chart" id="node-chart">
-        <div class="nc-empty">Loading 30-day history…</div>
-      </div>
-    </div>
-
     <div id="stats-status" class="status-board" aria-busy="true">
       ${statsSkeletonHTML()}
     </div>`;
