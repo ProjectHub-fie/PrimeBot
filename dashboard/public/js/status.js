@@ -474,6 +474,18 @@
           </div>`;
     }
 
+    // Incident list for one component → `{ 'YYYY-MM-DD': [incident, …] }`, the
+    // shape paintChart looks up per bar.
+    function incidentsByDayMap(incidents) {
+        const map = {};
+        for (const inc of incidents || []) {
+            const day = String(inc.startedAt || '').slice(0, 10);
+            if (!day) continue;
+            (map[day] = map[day] || []).push(inc);
+        }
+        return map;
+    }
+
     function paintChart(host, items, incidentsByDay, { dayValue, max, stateOf, titleFor } = {}) {
         const chart = window.PrimeBotNodeChart;
         if (!chart) return;
@@ -561,6 +573,13 @@
 
     // ── value charts: one bar per category, same geometry as the day strips ──
 
+    function heartbeatAgeMs(node) {
+        if (!node) return null;
+        if (node.lastHeartbeatAgeMs != null) return Number(node.lastHeartbeatAgeMs);
+        if (node.heartbeat && node.heartbeat.ageMs != null) return Number(node.heartbeat.ageMs);
+        return null;
+    }
+
     const NODE_METRIC_ROWS = [
         {
             key: 'uptime', label: 'Uptime', caption: '30-day', unit: '%',
@@ -610,15 +629,18 @@
         },
         {
             key: 'heartbeat', label: 'Heartbeat', caption: 'age', unit: 's',
-            value: n => (n.node && n.node.lastHeartbeatAgeMs != null ? Number(n.node.lastHeartbeatAgeMs) / 1000 : null),
-            display: n => (n.node && n.node.lastHeartbeatAgeMs != null
-                ? `${Math.max(0, Math.round(Number(n.node.lastHeartbeatAgeMs) / 1000))}s` : '—'),
-            tip: (n) => `${NODE_LABELS[n.key]} · heartbeat: ${n.node && n.node.lastHeartbeatAgeMs != null
-                ? `${Math.round(Number(n.node.lastHeartbeatAgeMs) / 1000)}s ago` : 'no data'}`,
+            // Anonymous callers get the public `heartbeat.ageMs`; the flat field
+            // is the authenticated view of the same number.
+            value: n => (heartbeatAgeMs(n.node) == null ? null : heartbeatAgeMs(n.node) / 1000),
+            display: n => (heartbeatAgeMs(n.node) == null
+                ? '—' : `${Math.max(0, Math.round(heartbeatAgeMs(n.node) / 1000))}s`),
+            tip: n => `${NODE_LABELS[n.key]} · heartbeat: ${heartbeatAgeMs(n.node) == null
+                ? 'no data' : `${Math.round(heartbeatAgeMs(n.node) / 1000)}s ago`}`,
             // A late pulse is degraded, never a hard outage: the node may be fine.
             state: n => {
-                if (!n.node || n.node.lastHeartbeatAgeMs == null) return 'no-data';
-                return Number(n.node.lastHeartbeatAgeMs) > 90000 ? 'degraded' : 'ok';
+                const age = heartbeatAgeMs(n.node);
+                if (age == null) return 'no-data';
+                return age > 90000 ? 'degraded' : 'ok';
             },
         },
     ];

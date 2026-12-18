@@ -644,3 +644,161 @@ test('the board and the chart module compose, and repaint stays idempotent', asy
     assert.match(chart.axisHTML(model), /nc-axis/, 'axis markup');
     assert.equal(chart.axisHTML({ dayCount: 0 }), '', 'no axis before history');
 });
+
+// ── Incidents on the board: the tooltip needs them, and a missing helper
+//    must not take the whole page down ────────────────────────────────────────
+test('a summary with incidents still paints the board', async () => {
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const chartSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'nodeChart.js'), 'utf8');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'status.js'), 'utf8');
+    const elements = new Map();
+    function makeEl(id) {
+        return {
+            id, innerHTML: '', dataset: {}, style: {}, className: '',
+            classList: { add() {}, remove() {}, contains() { return false; } },
+            addEventListener() {},
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            setAttribute() {}, getAttribute() { return null; },
+            clientWidth: 1200,
+        };
+    }
+    const doc = {
+        readyState: 'complete',
+        hidden: false,
+        addEventListener() {},
+        querySelector(sel) {
+            if (!elements.has(sel)) elements.set(sel, makeEl(sel));
+            return elements.get(sel);
+        },
+        querySelectorAll() { return []; },
+    };
+    const series = Array.from({ length: 30 }, (_, i) => ({
+        day: `2026-04-${String(i + 1).padStart(2, '0')}`, hasData: true, dataStatus: 'complete',
+        uptime: 100, downtimeMs: 0, degradedMs: 0, maintenanceMs: 0, monitoredMs: 86400000, coverage: 1,
+    }));
+    // An incident on a day the component also has a bar for: the board groups
+    // incidents per component-day to fill in the tooltip's "Incidents: n".
+    const incident = {
+        id: 'inc-1', component: 'sn1', startedAt: '2026-04-05T10:00:00.000Z',
+        resolvedAt: '2026-04-05T10:12:00.000Z', status: 'resolved',
+    };
+    const summary = {
+        overall: { key: 'operational', label: 'All Systems Operational' },
+        openIncidents: 1,
+        lastCheckedAt: new Date().toISOString(),
+        fleet: { online: 3, healthy: 3, active: 1, standby: 2, offline: 0, temporary: 0, total: 3 },
+        components: [
+            { key: 'bot', label: 'PrimeBot Bot', status: 'operational', uptime30: { pct: 100 }, series },
+            {
+                key: 'sn1', label: 'Shard Node 1', status: 'operational', uptime30: { pct: 99.5 }, series,
+                node: {
+                    role: 'sn1', tier: 'Primary', isActive: true, online: true, healthy: true,
+                    gateway: { ready: true }, shards: { assigned: 12, ready: 12 }, shardIds: [0, 1],
+                    guildCount: 1240, ramMB: 512, cpuPercent: 12.6, lastHeartbeatAgeMs: 4000,
+                },
+            },
+        ],
+        activeIncidents: [incident],
+        resolvedIncidents: [incident],
+        measurement: { intervalMs: 60000 },
+    };
+    const ctx = {
+        window: {}, document: doc,
+        fetch: async () => ({ ok: true, json: async () => summary }),
+        setTimeout, clearTimeout, console, Date, Math, JSON, Number, Array, Object, String,
+        location: { href: '' },
+    };
+    ctx.window.document = doc;
+    ctx.window.fetch = ctx.fetch;
+    vm.createContext(ctx);
+    vm.runInContext(chartSrc, ctx);
+    vm.runInContext(src, ctx);
+
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const html = elements.get('#status-result').innerHTML;
+    assert.ok(!/Monitoring data is unavailable/.test(html), 'the board must not fall back to the error state');
+    assert.match(html, /data-component="sn1"/, 'the node row still renders');
+    assert.ok(ctx.window.__primebotStatus, 'the tooltip hook the chart reads is exposed');
+    assert.equal(typeof ctx.window.__primebotStatus.barTitle, 'function', 'barTitle is the single source of tooltip text');
+});
+
+// ── The public (anonymous) payload: load stats reach the rows, and the
+//    heartbeat age comes from the sanitized `heartbeat.ageMs` ────────────────
+test('the public node payload fills the live rows', async () => {
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const chartSrc = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'nodeChart.js'), 'utf8');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'public', 'js', 'status.js'), 'utf8');
+    const elements = new Map();
+    function makeEl(id) {
+        return {
+            id, innerHTML: '', dataset: {}, style: {}, className: '',
+            classList: { add() {}, remove() {}, contains() { return false; } },
+            addEventListener() {},
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            setAttribute() {}, getAttribute() { return null; },
+            clientWidth: 1200,
+        };
+    }
+    const doc = {
+        readyState: 'complete', hidden: false, addEventListener() {},
+        querySelector(sel) {
+            if (!elements.has(sel)) elements.set(sel, makeEl(sel));
+            return elements.get(sel);
+        },
+        querySelectorAll() { return []; },
+    };
+    const series = Array.from({ length: 30 }, (_, i) => ({
+        day: `2026-05-${String(i + 1).padStart(2, '0')}`, hasData: true, dataStatus: 'complete',
+        uptime: 100, downtimeMs: 0, degradedMs: 0, maintenanceMs: 0, monitoredMs: 86400000, coverage: 1,
+    }));
+    // Exactly what sanitizeNode() hands an anonymous visitor: no
+    // lastHeartbeatAgeMs, no identities — the age rides inside `heartbeat`.
+    const summary = {
+        overall: { key: 'operational', label: 'All Systems Operational' },
+        openIncidents: 0,
+        lastCheckedAt: new Date().toISOString(),
+        fleet: { online: 1, healthy: 1, active: 1, standby: 0, offline: 0, temporary: 0, total: 1 },
+        components: [{
+            key: 'sn1', label: 'Shard Node 1', status: 'operational', uptime30: { pct: 99.5 }, series,
+            node: {
+                role: 'sn1', isActive: true, online: true, healthy: true,
+                gateway: { connected: true, ready: true },
+                shards: { assigned: 12, ready: 12, active: 12, status: 'all' },
+                shardIds: [0, 1], heartbeat: { fresh: true, stale: false, ageMs: 8000, intervalMs: 30000 },
+                guildCount: 1247, cpuPercent: 13.2, ramMB: 512,
+            },
+        }],
+        activeIncidents: [], resolvedIncidents: [],
+        measurement: { intervalMs: 60000 },
+    };
+    const ctx = {
+        window: {}, document: doc,
+        fetch: async () => ({ ok: true, json: async () => summary }),
+        setTimeout, clearTimeout, console, Date, Math, JSON, Number, Array, Object, String,
+        location: { href: '' },
+    };
+    ctx.window.document = doc;
+    ctx.window.fetch = ctx.fetch;
+    vm.createContext(ctx);
+    vm.runInContext(chartSrc, ctx);
+    vm.runInContext(src, ctx);
+
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const metrics = elements.get('#status-result').innerHTML;
+    assert.match(metrics, /nc-value[^>]*>1247</, 'server count survives sanitizing');
+    assert.match(metrics, /nc-value[^>]*>13%</, 'CPU survives sanitizing');
+    assert.match(metrics, /nc-value[^>]*>512 MB</, 'memory survives sanitizing');
+    assert.match(metrics, /nc-value[^>]*>8s</, 'heartbeat age falls back to heartbeat.ageMs');
+
+    // The allowlist is what makes that possible — keep the load fields in it.
+    const server = fs.readFileSync(path.join(__dirname, '..', 'dashboard', 'server.js'), 'utf8');
+    const start = server.indexOf('function sanitizeNode');
+    const block = server.slice(start, server.indexOf('\n}', start));
+    for (const field of ['guildCount', 'cpuPercent', 'ramMB']) {
+        assert.match(block, new RegExp(`${field}:`), `sanitizeNode keeps ${field}`);
+    }
+});

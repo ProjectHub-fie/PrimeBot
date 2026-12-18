@@ -3302,3 +3302,13 @@ guess an emoji id** and never substitute an unrelated Unicode emoji.
   visible but greyed (`.nc-bar-zero`).
 - `status.js` degrades to "Chart module unavailable" if `window.PrimeBotNodeChart`
   is missing, so a failed script load cannot blank the board.
+- `render()` feeds `paintChart` a per-component `{ 'YYYY-MM-DD': [incident] }` map
+  built by `incidentsByDayMap()`; the tooltip's `Incidents: n` comes from it. A
+  missing helper there throws inside `render()`, and `init()`'s catch turns any
+  throw into the "Monitoring data is unavailable" state — the whole board, not
+  one card. Fixtures in tests must include incidents, otherwise that loop body
+  never runs (this is how a deleted helper shipped once).
+- Anonymous callers get `sanitizeNode()`'s allowlist, not the full node. The
+  live rows therefore read the **public** shape: `heartbeat.ageMs` (not
+  `lastHeartbeatAgeMs`), plus `guildCount` / `cpuPercent` / `ramMB`, which the
+  allowlist carries because they are load, not identity.
