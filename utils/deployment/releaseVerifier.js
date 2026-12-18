@@ -61,6 +61,30 @@ async function githubJson(path, token, { timeoutMs = 10_000, diag = null, check 
     }
 }
 
+/**
+ * Turn an HTTP status from api.github.com into the action that fixes it.
+ *
+ * The three failures look identical in a log line ("release_not_verified") but
+ * have nothing in common: a 401 means the token is not valid at all, a 403
+ * means it is valid but lacks `contents:read` / `actions:read` (or SSO is not
+ * authorized), and a 404 means the token cannot see the repository — which is
+ * what a private repo looks like to a token without access, and also what a
+ * genuinely missing tag looks like. Naming the difference is the difference
+ * between a two-minute fix and a debugging session.
+ */
+function githubStatusHint(status) {
+    switch (Number(status)) {
+        case 401:
+            return 'GitHub rejected the token (401): it is invalid, expired or revoked — replace it';
+        case 403:
+            return 'GitHub refused the token (403): it lacks contents:read + actions:read, or SSO is not authorized';
+        case 404:
+            return 'GitHub returned 404: the tag or run does not exist, or the token cannot see this private repository';
+        default:
+            return null;
+    }
+}
+
 function tagName(releaseId) {
     return `release-${releaseId}`;
 }
@@ -89,7 +113,7 @@ async function verifyReleaseTag({ repo, token, releaseId, commitSha, api = githu
 
 /** The preparation workflow run must be successful and belong to this commit. */
 async function verifyReleaseRun({
-    repo, token, workflowRunId, commitSha, workflowFile = 'release-prepare.yml', api = githubJson, diag = null,
+    repo, token, workflowRunId, commitSha, workflowFile = 'release-deploy.yml', api = githubJson, diag = null,
 }) {
     const sha = normalizeSha(commitSha);
     if (!token) {
@@ -127,7 +151,7 @@ async function verifyReleaseRun({
  * claiming one, and the recorded actor is the account GitHub saw approve.
  */
 async function verifyDeployApproval({
-    repo, token, deployRunId, commitSha, workflowFile = 'deploy-production.yml', api = githubJson, diag = null,
+    repo, token, deployRunId, commitSha, workflowFile = 'release-deploy.yml', api = githubJson, diag = null,
 }) {
     const sha = normalizeSha(commitSha);
     if (!token) {
@@ -200,5 +224,5 @@ function pick(run) {
 
 module.exports = {
     verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval,
-    githubJson, pick, tagName,
+    githubJson, githubStatusHint, pick, tagName,
 };

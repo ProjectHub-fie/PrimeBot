@@ -62,7 +62,7 @@ test('the token source names the variable, never the value', () => {
 test('a blank repository or workflow override falls back to the default', () => {
     const config = configWith({ DEPLOYMENT_GITHUB_REPO: '   ', DEPLOYMENT_RELEASE_WORKFLOW: ' ' });
     assert.equal(config.githubRepo, 'ProjectHub-fie/PrimeBot', 'a blank repo must not become ""');
-    assert.equal(config.releaseWorkflow, 'release-prepare.yml');
+    assert.equal(config.releaseWorkflow, 'release-deploy.yml');
 });
 
 test('a configured repository override is still honoured', () => {

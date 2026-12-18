@@ -2,7 +2,7 @@
 /**
  * Deployment control client for the GitHub workflows.
  *
- * Release Prepare registers the release it just produced, and Deploy Production
+ * The RELEASE section registers the release it just produced, and DEPLOYMENT
  * records the `production` environment approval, so the shared registry knows
  * about a release before any node is asked to deploy it. Both calls are
  * HMAC-signed with the same secret the receiver uses; the receiver verifies the
@@ -13,6 +13,8 @@
  *       --sha <40-hex> --run-id <prepare run> [--manifest <file>] [--status failed]
  *   node scripts/deploy-control.js approve --url <control> --release-id <id> \
  *       --sha <40-hex> --deploy-run-id <this run>
+ *   node scripts/deploy-control.js status --url <control> --release-id <id> \
+ *       --sha <40-hex> [--expect-ready] [--summary]
  */
 
 const fs = require('fs');
@@ -76,7 +78,7 @@ function explainRejection(result) {
             + `\n  Update each host once (git pull to main + restart), then re-run.`;
     }
     if (result.status === 404 && error === 'release_not_prepared') {
-        return `${detail}\n  The release was never registered on the fleet; run Release Prepare for this commit.`;
+        return `${detail}\n  The release was never registered on the fleet; run Release & Deploy for this commit.`;
     }
     return detail;
 }
@@ -103,16 +105,41 @@ async function post(path, payload, secret) {
     return { status: res.status, ok: res.ok, body: parsed, text: redact(text, secret) };
 }
 
+/**
+ * Signed GET. The HMAC covers timestamp, nonce and body — a GET has no body,
+ * so the nonce is what makes it single-use, exactly like the POST calls.
+ */
+async function get(path, secret) {
+    const headers = secret ? signRequest({ secret, body: '' }).headers : {};
+    let res;
+    try {
+        res = await fetch(path, {
+            method: 'GET',
+            headers: { ...headers, accept: 'application/json' },
+            signal: AbortSignal.timeout(TIMEOUT_MS),
+        });
+    } catch (err) {
+        fail(`request failed: ${redact(err.message, secret)}`);
+    }
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep the raw text */ }
+    return { status: res.status, ok: res.ok, body: parsed, text: redact(text, secret) };
+}
+
 async function main() {
     const [command, ...rest] = process.argv.slice(2);
     const args = parseArgs(rest);
     // Registration and deployment are separate capabilities with separate
     // secrets; `prepare` prefers the control secret and `approve` requires the
-    // deploy secret, so Release Prepare never holds the deploy credential.
+    // deploy secret, so the RELEASE section never holds the deploy credential.
     const deploySecret = String(process.env.DEPLOYMENT_WEBHOOK_SECRET || '');
     const controlSecret = String(process.env.DEPLOYMENT_CONTROL_SECRET || '') || deploySecret;
-    const secret = command === 'prepare' ? controlSecret : deploySecret;
-    const secretName = command === 'prepare' ? 'DEPLOYMENT_CONTROL_SECRET' : 'DEPLOYMENT_WEBHOOK_SECRET';
+    // Registration and the read-only status view are control operations;
+    // approving and deploying are not.
+    const isControl = command === 'prepare' || command === 'status';
+    const secret = isControl ? controlSecret : deploySecret;
+    const secretName = isControl ? 'DEPLOYMENT_CONTROL_SECRET' : 'DEPLOYMENT_WEBHOOK_SECRET';
     const secretReady = secret.length >= 16;
 
     if (command === 'probe') {
@@ -154,15 +181,16 @@ async function main() {
     const sha = requireArg(args, 'sha').toLowerCase();
 
     if (command === 'prepare') {
-        // `--optional` is for Release Prepare: it must finish even when the
-        // control URL is not configured, because the deployment workflow
-        // registers the release later with the production secrets in scope.
+        // `--optional` is only used to record a failed preparation, which must
+        // not itself fail the run when the registry is not configured. The
+        // successful path is strict: a release that is not registered cannot
+        // be deployed.
         const optional = args.optional === true || String(process.env.DEPLOY_CONTROL_OPTIONAL || '') === 'true';
         const rawUrl = String(args.url || process.env.DEPLOY_CONTROL_URL || '').trim();
         const missing = !rawUrl ? 'DEPLOY_CONTROL_URL' : (!secretReady ? secretName : null);
         if (missing) {
             if (!optional) fail(`${missing} is missing — pass --url and a secret of at least 16 characters`);
-            warn(`${missing} is not set — release not registered here; Deploy Production will register it`);
+            warn(`${missing} is not set — release not registered; it cannot be deployed until it is`);
             return;
         }
         const base = controlUrl(rawUrl);
@@ -206,7 +234,52 @@ async function main() {
         return;
     }
 
-    fail(`unknown command "${command || ''}" — use "prepare", "approve" or "probe"`);
+    if (command === 'status') {
+        // Read-only: Section 1 confirms the release it just registered is
+        // READY for the exact commit, and the deployment summary shows the
+        // rollout state and whether the persistent lock was released.
+        if (!secretReady) fail(`${secretName} is missing or shorter than 16 characters`);
+        const base = controlUrl(args.url || process.env.DEPLOY_CONTROL_URL);
+        const query = `?releaseId=${encodeURIComponent(releaseId)}`;
+        const result = await get(`${base}/deploy/release${query}`, secret);
+        if (!result.ok) fail(`status rejected (${result.status}): ${explainRejection(result)}`);
+
+        const body = result.body || {};
+        const shaMatches = String(body.commitSha || '').toLowerCase() === sha;
+        const ready = body.status === 'READY' && body.testsPassed !== false;
+        const lock = body.lock;
+
+        if (args.summary) {
+            console.log('');
+            console.log('### Fleet state');
+            console.log('');
+            console.log(`- Release: \`${body.releaseId}\` · status **${body.status}** · commit \`${body.commitSha}\``);
+            if (body.rollout) {
+                console.log(`- Rollout: **${body.rollout.status}**${body.rollout.stage ? ` at stage \`${body.rollout.stage}\`` : ''}`
+                    + `${body.rollout.approvedBy ? ` · approved by ${body.rollout.approvedBy}` : ''}`
+                    + `${body.rollout.failure ? ` · ${body.rollout.failure}` : ''}`);
+            }
+            console.log(`- Deployment lock: ${lock && lock.held
+                ? `held by ${lock.owner} (stage ${lock.stage}, expires ${lock.expiresAt})`
+                : 'released'}`);
+            for (const node of body.nodes || []) {
+                console.log(`- ${node.nodeId.toUpperCase()}: **${node.status}**`
+                    + `${node.runningSha ? ` · running \`${String(node.runningSha).slice(0, 12)}\`` : ''}`
+                    + `${node.error ? ` · ${node.error}` : ''}`);
+            }
+            return;
+        }
+
+        console.log(`release ${body.releaseId}: ${body.status}`
+            + `${body.testsPassed === false ? ' (tests failed)' : ''} for ${body.commitSha}`);
+        if (lock) console.log(`lock: ${lock.held ? `held by ${lock.owner} at stage ${lock.stage}` : 'released'}`);
+
+        if (!shaMatches) fail(`registry reports ${body.commitSha}, expected ${sha}`);
+        if (args['expect-ready'] && !ready) fail(`release ${releaseId} is ${body.status}, not READY`);
+        return;
+    }
+
+    fail(`unknown command "${command || ''}" — use "prepare", "approve", "status" or "probe"`);
 }
 
 if (require.main === module) {

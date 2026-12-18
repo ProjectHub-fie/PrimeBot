@@ -38,7 +38,7 @@ function buildReleaseId({ commitSha, runNumber, runId }) {
 
 function buildManifest({
     commitSha, runId = null, runNumber = null, repository = 'ProjectHub-fie/PrimeBot',
-    workflow = 'release-prepare.yml', testsPassed = 0, testsFailed = 0, skipped = 0,
+    workflow = 'release-deploy.yml', testsPassed = 0, testsFailed = 0, skipped = 0,
     nodeOrder = DEFAULT_NODE_ORDER, shardCount = DEFAULT_SHARD_COUNT, preparedAt = new Date().toISOString(),
     status = 'READY', releaseId = null,
 }) {

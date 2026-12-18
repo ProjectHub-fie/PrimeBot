@@ -19,7 +19,7 @@ const path = require('path');
 const ROOT = path.join(__dirname, '..');
 const SOURCE = path.join(ROOT, 'deploy', 'workflows');
 const TARGET = path.join(ROOT, '.github', 'workflows');
-const FILES = ['release-prepare.yml', 'deploy-production.yml'];
+const FILES = ['release-deploy.yml'];
 
 function readIfExists(file) {
     return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
