@@ -177,6 +177,15 @@ function describeFleet({
             shardCount: shardIds.length,
             shardReady,
             shardTotal,
+            // WHICH shards are READY, when the node published it. Without this a
+            // consumer can only report "2/3 ready" and cannot say whether a
+            // specific guild's shard is up.
+            shardReadyIds: Array.isArray(node?.shardReadyIds)
+                ? node.shardReadyIds.map(Number).filter(Number.isInteger).sort((a, b) => a - b)
+                : null,
+            // The effective failover timing the node is running (null on a
+            // pre-upgrade row). The dashboard reports these runtime values.
+            timing: node?.timing || null,
             guildCount: node?.guildCount == null ? null : Number(node.guildCount),
             memberCount: node?.memberCount == null ? null : Number(node.memberCount),
             uptimeSeconds: node?.uptimeSeconds == null ? null : Number(node.uptimeSeconds),
@@ -301,6 +310,10 @@ function describeFleet({
             && totals.clustersOffline === 0
             && totals.clustersUnknown === 0
             && totals.clustersActive > 0,
+        // The first node that published its effective timing (all nodes run the
+        // same config; a disagreement is itself worth showing). Null on a
+        // pre-upgrade fleet.
+        timing: clusters.find(c => c.timing)?.timing || null,
         staleAfterMs,
         generatedAt: new Date(now).toISOString(),
     };

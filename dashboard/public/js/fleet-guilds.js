@@ -1,0 +1,163 @@
+/**
+ * Cluster guild status band on /stats.
+ *
+ * Answers "are the guilds a node OWNS actually being served?" — which node
+ * health alone cannot. Reads the public `/api/status/fleet` payload (aggregate
+ * counts only, no guild ids) and renders one row per cluster. The effective
+ * failover timing comes from the same payload, so the table can never show
+ * documented values while the nodes run something else.
+ *
+ * A local fetch is used (not common.js `api()`) so an anonymous visitor is
+ * never bounced to /login by the shared 401 handler.
+ */
+(function () {
+    'use strict';
+
+    const REFRESH_MS = 60_000;
+
+    function el(id) { return document.getElementById(id); }
+
+    function fmt(n) {
+        return typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : '—';
+    }
+
+    function ageLabel(ms) {
+        if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—';
+        const s = Math.max(0, Math.round(ms / 1000));
+        if (s < 60) return `${s}s ago`;
+        const m = Math.round(s / 60);
+        if (m < 60) return `${m}m ago`;
+        return `${Math.round(m / 60)}h ago`;
+    }
+
+    function seconds(ms) {
+        if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—';
+        const s = ms / 1000;
+        return Number.isInteger(s) ? `${s}s` : `${s.toFixed(1)}s`;
+    }
+
+    const HEALTH_LABEL = {
+        online: 'Online',
+        stale: 'Stale',
+        offline: 'Offline',
+        never: 'No data',
+        recovering: 'Recovering',
+    };
+
+    const FAILOVER_LABEL = {
+        serving: 'Serving',
+        degraded: 'Degraded',
+        recovering: 'Recovering',
+        standby: 'Standby',
+        offline: 'Offline',
+        unknown: 'Unknown',
+    };
+
+    function cell(text, className) {
+        const td = document.createElement('td');
+        td.textContent = String(text);
+        if (className) td.className = className;
+        return td;
+    }
+
+    function renderNodes(nodes) {
+        const body = el('fleet-guilds-body');
+        if (!body) return;
+        body.textContent = '';
+        if (!Array.isArray(nodes) || nodes.length === 0) {
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 11;
+            td.className = 'fleet-guilds-empty';
+            td.textContent = 'No cluster data yet.';
+            tr.appendChild(td);
+            body.appendChild(tr);
+            return;
+        }
+        for (const node of nodes) {
+            const tr = document.createElement('tr');
+            const health = node.health || 'never';
+            tr.className = `fleet-guilds-row fg-${health}`;
+            tr.appendChild(cell(node.label || node.role || '—'));
+            tr.appendChild(cell(HEALTH_LABEL[health] || health, `fg-health fg-health-${health}`));
+            tr.appendChild(cell((node.ownedShards || []).join(', ') || '—'));
+            tr.appendChild(cell(fmt(node.healthyShards ? node.healthyShards.length : null)));
+            tr.appendChild(cell(fmt(node.unhealthyShards ? node.unhealthyShards.length : null)));
+            tr.appendChild(cell(fmt(node.guildsAssigned)));
+            tr.appendChild(cell(fmt(node.guildsOnline)));
+            tr.appendChild(cell(fmt(node.guildsOffline)));
+            tr.appendChild(cell(fmt(node.incorrectClassifications), 'fg-incorrect'));
+            tr.appendChild(cell(ageLabel(node.lastHeartbeatAgeMs)));
+            tr.appendChild(cell(FAILOVER_LABEL[node.failoverStatus] || node.failoverStatus || '—'));
+            body.appendChild(tr);
+        }
+    }
+
+    function renderTiming(timing) {
+        const note = el('fleet-timing-note');
+        if (!note) return;
+        if (!timing) {
+            note.textContent = 'Failover timing is not published by the nodes yet.';
+            return;
+        }
+        const parts = [
+            `heartbeat ${seconds(timing.heartbeatMs)}`,
+            `failure timeout ${seconds(timing.failureTimeoutMs)} (${timing.missedHeartbeats || '—'} beats)`,
+            `lease ${seconds(timing.leaseMs)}`,
+            `renew every ${seconds(timing.leaseRenewIntervalMs)}`,
+            `claimable after ${seconds(timing.reclaimAfterMs)}`,
+            `worst case ${seconds(timing.worstCaseFailoverMs)}`,
+            `recovery stability ${seconds(timing.recoveryStabilityMs)}`,
+        ];
+        note.textContent = `Effective runtime timing — ${parts.join(' · ')}.`;
+    }
+
+    function render(payload) {
+        const sub = el('fleet-guilds-sub');
+        renderNodes(payload.nodes);
+        renderTiming(payload.timing);
+        if (sub) {
+            const totals = payload.totals || {};
+            if (payload.guildListAvailable === false) {
+                sub.textContent = 'Guild counts unavailable (Discord REST list could not be read).';
+            } else {
+                sub.textContent = `${fmt(totals.guilds)} guilds · ${fmt(totals.online)} online · ${fmt(totals.offline)} offline · ${fmt(totals.unknown)} unknown`;
+            }
+        }
+    }
+
+    async function load() {
+        try {
+            const res = await fetch('/api/status/fleet', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const payload = await res.json();
+            render(payload);
+        } catch (err) {
+            const sub = el('fleet-guilds-sub');
+            if (sub) sub.textContent = 'Cluster guild status is temporarily unavailable.';
+        }
+    }
+
+    let timer = null;
+    function schedule() {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+            if (document.hidden) { schedule(); return; }
+            load().finally(schedule);
+        }, REFRESH_MS);
+    }
+
+    function start() {
+        if (!el('fleet-guilds-body')) return;
+        load().finally(schedule);
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) load();
+        });
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', start);
+    } else {
+        start();
+    }
+})();

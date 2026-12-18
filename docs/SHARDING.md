@@ -88,22 +88,26 @@ graceful shutdown ──▶ release every shard (peers claim immediately)
 
 | Variable | Value | Meaning |
 |---|---:|---|
-| `SHARD_HEARTBEAT_INTERVAL_MS` | 15000 | heartbeat + ownership renew cadence |
-| `SHARD_FAILURE_TIMEOUT_MS` | 45000 | 3 missed beats → node declared unhealthy |
+| `FAILOVER_HEARTBEAT_INTERVAL_MS` | 30000 | the node heartbeat (`bot_node_status`) — this is the real beat |
+| `SHARD_HEARTBEAT_INTERVAL_MS` | 15000 | standby re-claim cadence (not the telemetry beat) |
+| `SHARD_FAILURE_TIMEOUT_MS` | 60000 | two 30s heartbeats → node declared unhealthy |
 | `SHARD_LEASE_MS` | 60000 | a shard lease lapses after this → claimable |
-| `SHARD_RECONCILE_INTERVAL_MS` | 10000 | claim/fence/release cadence |
+| `SHARD_RECONCILE_INTERVAL_MS` | 10000 | claim/fence/release + lease renew cadence |
 | `SHARD_RECOVERY_STABILITY_MS` | 60000 | healthy time before a node may reclaim |
 | `SHARD_RECOVERY_BATCH` | 2 | handovers per reconcile tick |
 | `SHARD_GATEWAY_LOST_TIMEOUT_MS` | 90000 | owned shards with no READY gateway are released |
 
 `SHARD_FAILURE_TIMEOUT_MS` is **not** raised to `SHARD_LEASE_MS` any more. They
 answer different questions, and `config.timing.reclaimAfterMs` (the lease) is
-what the logs quote. A value below two heartbeats is raised to that floor and a
-warning is emitted; a failure timeout longer than the lease produces a warning
-too, because reassignment then waits for the timeout.
+what the logs quote. The failure timeout is floored at **two published
+heartbeats** (`FAILOVER_HEARTBEAT_INTERVAL_MS`) and a warning is emitted when it
+is raised; a failure timeout longer than the lease produces a warning too,
+because reassignment then waits for the timeout.
 
-**With these values a dead node's shards are served by the survivors about 60 s
-after its last heartbeat** (detected at 45 s, claimable at 60 s).
+**With these values a dead node's shards are served by the survivors about
+60–70 s after its last heartbeat** (detected at 60 s, claimable at 60 s, claimed
+on the next 10 s reconcile tick). The dashboard reads the same values from
+`GET /api/status/fleet` → `timing`, never from this table.
 
 ## 3. Five states that are not the same thing
 
@@ -140,6 +144,36 @@ shardId = (guildId >> 22) % SHARD_COUNT
 
 An empty local guild cache proves nothing: a guild lives on one shard, and a
 node only sees the guilds of the shards it serves.
+
+### Guild status source (never node health alone)
+
+`utils/sharding/guildStatus.js` is the single classifier used by the dashboard
+and the API:
+
+- a guild is **online** only when its shard has an owner whose heartbeat is
+  fresh **and** that shard is READY on the owner;
+- an owner that is down takes its guilds **offline** (`owner_offline`) even if
+  its last published READY was true;
+- an owner that is fresh but whose shard is not READY gives **offline**
+  (`shard_not_ready`) — this is the "Discord shows the bot online, commands do
+  not answer" state;
+- anything the telemetry cannot answer (unowned shard, no `SHARD_COUNT`, a
+  legacy row with only a ready COUNT) is **unknown**, never offline and never
+  online.
+
+`GET /api/status/fleet` returns the per-node table (owned / healthy / unhealthy
+shards, assigned / online / offline guilds, last heartbeat, failover status) and
+the effective runtime `timing`. `GET /api/status/fleet/guilds` adds the
+per-guild rows for the caller's manageable guilds, including whether the
+dashboard's presence answer disagreed with the authoritative bot guild list.
+
+### Presence is a three-state answer
+
+The servers page asks ONE authoritative question (`GET /users/@me/guilds` with
+the bot token) and classifies each guild `present`, `absent` (only on a
+definitive 403/404) or `unknown` (429/5xx/timeout). A transient failure is never
+reported as "PrimeBot not yet added", and a 429/5xx is retried with Discord's
+own `retry_after` before giving up.
 
 ## 5. Logs
 

@@ -38,6 +38,7 @@ const { resolveDiscordToken } = require('../utils/tokenResolver');
 const { buildPresetPatch } = require('../utils/automodPresets');
 const { AUTOMOD_ACTIONS } = require('../utils/automodRules');
 const { getVersionPayload } = require('./deployVersion');
+const { buildNodeGuildReport, timingSummary } = require('../utils/sharding/guildStatus');
 
 // The dashboard's REST calls authenticate as `Bot ${process.env.DISCORD_TOKEN}`
 // (see dashboard/discord.js botHeaders). Resolve that through the same helper
@@ -64,6 +65,62 @@ if (process.env.DASHBOARD_BOT_TOKEN) {
 }
 
 const app = express();
+
+/**
+ * Resolve the bot's presence in one guild.
+ *
+ *   present  the bot is a member (authoritative list, or a successful probe)
+ *   absent   Discord definitively says 403/404
+ *   unknown  the probe/list failed in a way that says nothing (429/5xx/timeout)
+ *
+ * The old code collapsed all three into `false`, which is how a guild the bot
+ * was actively serving ended up in the dashboard's "PrimeBot not yet added"
+ * list whenever Discord rate-limited one probe.
+ */
+async function resolveBotPresence(discordApi, botGuildMap, guildId) {
+    if (botGuildMap instanceof Map) {
+        return botGuildMap.has(String(guildId)) ? 'present' : 'absent';
+    }
+    if (typeof discordApi.getBotGuild !== 'function') return 'unknown';
+    try {
+        await discordApi.getBotGuild(guildId);
+        return 'present';
+    } catch (err) {
+        const definitive = typeof discordApi.isDefinitiveAbsence === 'function'
+            ? discordApi.isDefinitiveAbsence(err)
+            : (Number(err && err.status) === 403 || Number(err && err.status) === 404);
+        return definitive ? 'absent' : 'unknown';
+    }
+}
+
+/**
+ * Turn the node/shard snapshot into the per-node guild table.
+ * `guildIds` must be the bot's ACTUAL membership list; when it is unavailable
+ * the caller passes an empty list and the guild counts stay 0 (never guessed).
+ */
+function buildFleetGuildReport(stats = {}, guildIds = [], opts = {}) {
+    const nodes = stats.nodes || stats.clusters || [];
+    const assignments = stats.assignments || [];
+    const shardCount = Number(stats.shardCount) || 0;
+    const timing = stats.timing || null;
+    const report = buildNodeGuildReport({
+        nodes,
+        assignments,
+        guilds: guildIds,
+        shardCount,
+        failureTimeoutMs: Number(stats.thresholdMs) || Number(timing && timing.failureTimeoutMs) || 60000,
+        recoveryStabilityMs: Number(timing && timing.recoveryStabilityMs) || 60000,
+        lease: stats.lease || null,
+        reported: opts.reported || null,
+        actualMemberIds: opts.actualMemberIds || null,
+    });
+    return {
+        ...report,
+        shardCount,
+        timing: timing ? timingSummary(timing) : null,
+    };
+}
+
 // Trust the TLS-terminating proxy in front of us so req.secure / req.ip
 // reflect the real client connection (HTTPS). Without this, express-session
 // sees plain HTTP and refuses to set Secure cookies — login silently fails.
@@ -563,6 +620,102 @@ app.get('/api/stats/bot', requireAuth, async (req, res) => {
     }
 });
 
+// ── API: per-node fleet + guild diagnostics ─────────────────────────────────
+//
+// The status page answers "is a node up?". This answers the next question:
+// "are the GUILDS that node owns actually being served?" Node health alone is
+// not evidence — a node can be online with 0/3 shards READY, and the guilds on
+// the unready shard get no responses even though Discord shows the bot online.
+//
+// Public: aggregate counts only (no guild ids). Per-guild rows are available to
+// an authenticated admin at /api/status/fleet/guilds.
+app.get('/api/status/fleet', async (req, res) => {
+    try {
+        const stats = await dashboardDb.getNodeStats();
+        const botGuilds = typeof discord.getBotGuilds === 'function'
+            ? await discord.getBotGuilds().catch(() => null)
+            : null;
+        const guildIds = Array.isArray(botGuilds) ? botGuilds.map(g => String(g.id)) : [];
+        const report = buildFleetGuildReport(stats, guildIds);
+        res.json({
+            shardCount: report.shardCount,
+            timing: report.timing,
+            nodes: report.nodes.map(n => ({
+                role: n.role,
+                label: n.label,
+                health: n.health,
+                online: n.online,
+                failoverStatus: n.failoverStatus,
+                recovering: n.recovering,
+                ownedShards: n.ownedShards,
+                healthyShards: n.healthyShards,
+                unhealthyShards: n.unhealthyShards,
+                unknownShards: n.unknownShards,
+                shardReady: n.shardReady,
+                shardTotal: n.shardTotal,
+                guildsAssigned: n.guildsAssigned,
+                guildsOnline: n.guildsOnline,
+                guildsOffline: n.guildsOffline,
+                guildsUnknown: n.guildsUnknown,
+                lastHeartbeatAgeMs: n.lastHeartbeatAgeMs,
+                lastHeartbeat: n.lastHeartbeat,
+                generation: n.generation,
+            })),
+            totals: report.totals,
+            guildListAvailable: Array.isArray(botGuilds),
+            generatedAt: new Date().toISOString(),
+        });
+    } catch (err) {
+        console.error('[API] /api/status/fleet error:', err.message);
+        res.status(500).json({ error: 'Failed to load fleet diagnostics.' });
+    }
+});
+
+// Authenticated per-guild audit for the caller's manageable guilds. Compares
+// the dashboard's presence answer (the authoritative bot guild list) with the
+// legacy per-guild probe, so a misclassification is measured, not guessed.
+app.get('/api/status/fleet/guilds', requireAuth, async (req, res) => {
+    try {
+        const stats = await dashboardDb.getNodeStats();
+        const botGuilds = typeof discord.getBotGuilds === 'function'
+            ? await discord.getBotGuilds().catch(() => null)
+            : null;
+        const actualIds = Array.isArray(botGuilds) ? botGuilds.map(g => String(g.id)) : [];
+        const manageable = Array.isArray(req.session && req.session.guilds)
+            ? req.session.guilds.filter(g => discord.canManageGuild(g.permissions)).slice(0, 50)
+            : [];
+        const report = buildFleetGuildReport(stats, actualIds.length ? actualIds : manageable.map(g => g.id), {
+            reported: null,
+            actualMemberIds: actualIds.length ? actualIds : null,
+        });
+        const byId = new Map(report.guilds.map(g => [g.guildId, g]));
+        const names = new Map((botGuilds || []).map(g => [String(g.id), g.name]));
+        res.json({
+            shardCount: report.shardCount,
+            timing: report.timing,
+            nodes: report.nodes,
+            totals: report.totals,
+            guilds: manageable.map(g => {
+                const row = byId.get(String(g.id));
+                return {
+                    id: String(g.id),
+                    name: names.get(String(g.id)) || g.name,
+                    shardId: row ? row.shardId : null,
+                    ownerRole: row ? row.ownerRole : null,
+                    status: row ? row.status : 'unknown',
+                    reason: row ? row.reason : 'unknown',
+                    actualMember: actualIds.length ? actualIds.includes(String(g.id)) : null,
+                };
+            }),
+            guildListAvailable: Array.isArray(botGuilds),
+            generatedAt: new Date().toISOString(),
+        });
+    } catch (err) {
+        console.error('[API] /api/status/fleet/guilds error:', err.message);
+        res.status(500).json({ error: 'Failed to load guild diagnostics.' });
+    }
+});
+
 // Shardnode + failover status for the Stats page. Reads the heartbeat/lease
 // tables the bot's nodeFailover module writes.
 app.get('/api/stats/nodes', requireAuth, async (req, res) => {
@@ -974,16 +1127,19 @@ app.get('/api/guilds', requireAuth, async (req, res) => {
             .getGuildConfigSummaries(manageable.slice(0, 50).map(g => g.id))
             .catch(() => new Map());
 
-        // For each manageable guild, check bot presence in parallel (with a cap).
+        // Presence comes from ONE authoritative list call, never from N
+        // per-guild probes whose transient failures used to read as "not in
+        // server". `null` means the list could not be read — that is UNKNOWN,
+        // not absent.
+        const botGuildMap = typeof discord.getBotGuildMap === 'function'
+            ? await discord.getBotGuildMap().catch(() => null)
+            : null;
+
+        // For each manageable guild, resolve presence (with a bounded fallback
+        // probe only when the list is unavailable).
         const result = await Promise.all(manageable.slice(0, 50).map(async (g) => {
-            let botInGuild = false;
             const summary = summaries.get(String(g.id)) || null;
-            try {
-                await discord.getBotGuild(g.id);
-                botInGuild = true;
-            } catch (err) {
-                botInGuild = false;
-            }
+            const botStatus = await resolveBotPresence(discord, botGuildMap, g.id);
             return {
                 id: g.id,
                 name: g.name,
@@ -991,7 +1147,8 @@ app.get('/api/guilds', requireAuth, async (req, res) => {
                 owner: g.owner,
                 approximate_member_count: g.approximate_member_count,
                 permissions: g.permissions,
-                botPresent: botInGuild,
+                botPresent: botStatus === 'present' ? true : (botStatus === 'absent' ? false : null),
+                botStatus,
                 welcomeEnabled: summary?.welcomeEnabled ?? false,
                 levelingEnabled: summary?.levelingEnabled ?? true,
                 prefix: summary?.prefix ?? constants.DEFAULT_PREFIX,
@@ -4003,15 +4160,15 @@ async function loadManageableGuilds(req) {
         .getGuildConfigSummaries(capped.map(g => g.id))
         .catch(() => new Map());
 
+    // Presence from ONE authoritative list call. A list failure is UNKNOWN,
+    // never "the bot is not in any of these guilds".
+    const botGuildMap = typeof discord.getBotGuildMap === 'function'
+        ? await discord.getBotGuildMap().catch(() => null)
+        : null;
+
     const result = await Promise.all(capped.map(async (g) => {
-        let botInGuild = false;
         const summary = summaries.get(String(g.id)) || null;
-        try {
-            await discord.getBotGuild(g.id);
-            botInGuild = true;
-        } catch (err) {
-            botInGuild = false;
-        }
+        const botStatus = await resolveBotPresence(discord, botGuildMap, g.id);
         return {
             id: g.id,
             name: g.name,
@@ -4019,7 +4176,8 @@ async function loadManageableGuilds(req) {
             owner: g.owner,
             approximate_member_count: g.approximate_member_count,
             permissions: g.permissions,
-            botPresent: botInGuild,
+            botPresent: botStatus === 'present' ? true : (botStatus === 'absent' ? false : null),
+            botStatus,
             welcomeEnabled: summary?.welcomeEnabled ?? false,
             levelingEnabled: summary?.levelingEnabled ?? true,
             prefix: summary?.prefix ?? constants.DEFAULT_PREFIX,

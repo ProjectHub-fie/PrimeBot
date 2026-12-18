@@ -58,6 +58,7 @@ function buildPulse(client, opts = {}) {
     let shardsReady = 0;
     let shardsActive = 0;
     const shardIds = [];
+    const shardReadyIds = [];
     const values = shards && typeof shards.values === 'function'
         ? shards.values()
         : (shards && typeof shards[Symbol.iterator] === 'function' ? shards : null);
@@ -66,12 +67,23 @@ function buildPulse(client, opts = {}) {
             const status = Number(shard && shard.status);
             const id = Number(shard && shard.id);
             if (Number.isInteger(id)) shardIds.push(id);
-            if (status === 0) shardsReady++;
+            if (status === 0) {
+                shardsReady++;
+                if (Number.isInteger(id)) shardReadyIds.push(id);
+            }
             // Ready / Connecting / Reconnecting / WaitingForGuilds / Identifying / Resuming
             if ([0, 1, 2, 6, 7, 8].includes(status)) shardsActive++;
         }
     }
     shardIds.sort((a, b) => a - b);
+    shardReadyIds.sort((a, b) => a - b);
+
+    let timing = null;
+    try {
+        const { resolveShardConfig } = require('./sharding/config');
+        const cfg = resolveShardConfig(process.env, { role: nodeIdentity.role });
+        if (cfg && cfg.enabled) timing = cfg.timing;
+    } catch (_) { /* timing is diagnostic only */ }
 
     return {
         nodeName: nodeIdentity.nodeId,
@@ -90,6 +102,8 @@ function buildPulse(client, opts = {}) {
         // Active-active: WHICH shards this node owns (the dashboard shows the
         // assignment per node), plus the guilds and CPU cost of serving them.
         shardIds,
+        shardReadyIds,
+        timing,
         guildCount: clientObj.guilds?.cache?.size ?? null,
         cpuPercent: typeof opts.cpuPercent === 'function' ? opts.cpuPercent() : null,
         pid: process.pid,
