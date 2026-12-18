@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 
 const {
     signRequest, verifyRequest, canonicalString, redact, safeEqualHex, NONCE_RE,
+    normalizeSecret, secretFingerprint,
 } = require('../utils/deployment/auth');
 
 const SECRET = 's'.repeat(32);
@@ -87,6 +88,35 @@ test('auth: malformed nonces are refused', () => {
     const result = verifyRequest({ secret: SECRET, body: BODY, ...signed });
     assert.equal(result.ok, false);
     assert.equal(result.reason, 'invalid_nonce');
+});
+
+test('auth: surrounding whitespace and newlines do not change the key', () => {
+    // A panel/GitHub value saved with a trailing newline must not become a
+    // different HMAC key from the other side. This was the shape of a real
+    // `401 bad_signature` even though both sides held the same secret text.
+    const signed = signRequest({ secret: `  ${SECRET}\n`, body: BODY });
+    assert.equal(verifyRequest({ secret: SECRET, body: BODY, ...signed }).ok, true);
+    assert.equal(verifyRequest({ secret: `${SECRET}\n`, body: BODY, ...signed }).ok, true);
+    assert.equal(normalizeSecret(`\t${SECRET}  `), SECRET);
+});
+
+test('auth: the signature is HMAC-SHA256 hex over timestamp\nnonce\nbody', () => {
+    const timestamp = 1700000000000;
+    const nonce = 'a'.repeat(32);
+    const signed = signRequest({ secret: SECRET, body: BODY, timestamp, nonce });
+    const expected = crypto.createHmac('sha256', SECRET)
+        .update(`${timestamp}\n${nonce}\n${BODY}`, 'utf8')
+        .digest('hex');
+    assert.equal(signed.signature, expected);
+    assert.match(signed.signature, /^[0-9a-f]{64}$/);
+});
+
+test('auth: the fingerprint is stable, short and never the secret', () => {
+    const fingerprint = secretFingerprint(SECRET);
+    assert.match(fingerprint, /^[0-9a-f]{8}$/);
+    assert.equal(secretFingerprint(` ${SECRET}\n`), fingerprint);
+    assert.equal(fingerprint.includes(SECRET), false);
+    assert.equal(secretFingerprint(''), null);
 });
 
 test('auth: signature comparison is length-safe', () => {

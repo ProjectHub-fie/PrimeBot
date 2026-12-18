@@ -59,6 +59,17 @@ guide: `docs/DEPLOYMENT.md`.
   `GET /deploy/release` (control secret), `POST /deploy/approve` and `POST /deploy`
   (webhook secret), backed by `bot_deployment_release` on the SEASON pool. The
   dashboard's `/api/deployment` is read-only.
+- **Registration uses `DEPLOYMENT_CONTROL_SECRET` on both sides.** The GitHub
+  repository secret `DEPLOYMENT_CONTROL_SECRET` and each node's environment
+  variable `DEPLOYMENT_CONTROL_SECRET` must hold the same value. If the node
+  variable is unset the receiver falls back to `DEPLOYMENT_WEBHOOK_SECRET`, so
+  the repository secret must then be that webhook value (single-secret mode).
+  `401 bad_signature` is a value mismatch, not a canonicalization bug: both
+  sides HMAC-SHA256 `timestamp\nnonce\nbody` and trim surrounding whitespace.
+  `node scripts/deploy-control.js check-secret --url …` does a signed read of a
+  nonexistent release (404 `release_not_prepared` = match, 401
+  `bad_signature` = mismatch); the receiver startup log prints the source and
+  an 8-char fingerprint, never the secret.
 - **DEPLOYMENT must not read RELEASE's `$RUNNER_TEMP`.** The idempotent
   re-registration after approval omits `--manifest`: the manifest file lives on
   the RELEASE runner, and the receiver preserves the stored manifest.

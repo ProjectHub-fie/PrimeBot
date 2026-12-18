@@ -11,6 +11,7 @@
  */
 
 const { resolveDeploymentConfig } = require('./config');
+const { secretFingerprint } = require('./auth');
 const { DeploymentCoordinator, DeploymentError, NODE_STATUS } = require('./coordinator');
 const { createDeploymentReceiver } = require('./receiver');
 const { preflightShardSafety } = require('./shardSafety');
@@ -45,6 +46,14 @@ async function startDeployment({ client = null, shardRuntime = null, config = re
         return null;
     }
     if (!config.enabled) return null;
+
+    const fingerprint = secretFingerprint(config.controlSecret);
+    const source = config.controlSecretSource || 'DEPLOYMENT_CONTROL_SECRET';
+    const logLine = typeof logger.log === 'function' ? logger.log.bind(logger) : () => {};
+    logLine(`[DEPLOY] receiver on ${config.bind}:${config.port} — control secret from ${source}${fingerprint ? ` (fingerprint ${fingerprint})` : ''}`);
+    if (source === 'DEPLOYMENT_WEBHOOK_SECRET') {
+        logger.warn('[DEPLOY] DEPLOYMENT_CONTROL_SECRET is unset — release registration falls back to DEPLOYMENT_WEBHOOK_SECRET. Set a separate control secret on this node and in GitHub to keep registration separate from deployment.');
+    }
 
     const coordinator = new DeploymentCoordinator({ store, config, logger });
     const receiver = createDeploymentReceiver({
