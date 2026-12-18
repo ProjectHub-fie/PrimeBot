@@ -143,6 +143,14 @@ test('unified: RELEASE refuses a manifest that is not READY', () => {
     assert.match(RELEASE, /m\.commitSha !== process\.env\.COMMIT_SHA/);
 });
 
+test('unified: the release manifest defaults to the fleet SHARD_COUNT of 12', () => {
+    // A stale default (8) makes the manifest disagree with the fleet and the
+    // receiver's shard-safety check refuses the rollout.
+    const manifest = stepBlock(RELEASE, 'Build the release manifest');
+    assert.match(manifest, /--shard-count "\$\{SHARD_COUNT:-12\}"/,
+        'a missing repository variable must not silently produce a different shard count');
+});
+
 test('unified: RELEASE registers the release strictly and confirms READY from the fleet', () => {
     const registerAt = RELEASE.indexOf('deploy-control.js prepare');
     const statusAt = RELEASE.indexOf('deploy-control.js status');

@@ -179,7 +179,7 @@ jobs:
             --tests-failed "$(grep -aE '^(#|ℹ) fail ' "$RUNNER_TEMP/release/tests.log" | awk '{print $NF}' | tail -1)" \
             --skipped "$(grep -aE '^(#|ℹ) skipped ' "$RUNNER_TEMP/release/tests.log" | awk '{print $NF}' | tail -1)" \
             --node-order "${DEPLOYMENT_STAGE_ORDER:-sn1,sn2,sn3}" \
-            --shard-count "${SHARD_COUNT:-8}" \
+            --shard-count "${SHARD_COUNT:-12}" \
             --mark ready
           # A manifest that says anything but READY must never reach a node.
           node -e '
