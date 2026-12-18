@@ -73,6 +73,33 @@ test('an authentication failure is reported as a rejection, not a success', asyn
     }
 });
 
+test('probe uses the unauthenticated identity endpoint, not an unsigned prepare', async () => {
+    const seen = [];
+    const receiver = await stub((req) => {
+        seen.push(`${req.method} ${req.url}`);
+        if (req.url === '/deploy/identity') {
+            return {
+                status: 200,
+                payload: {
+                    ok: true, nodeId: 'sn1', role: 'sn1',
+                    controlSecretSource: 'DEPLOYMENT_CONTROL_SECRET',
+                    controlSecretFingerprint: 'aaaaaaaa',
+                    webhookSecretFingerprint: 'bbbbbbbb',
+                },
+            };
+        }
+        return { status: 401, payload: { ok: false, error: 'missing_auth_headers' } };
+    });
+    try {
+        const out = await cli(['probe', '--url', receiver.url]);
+        assert.equal(out.code, 0, out.stderr);
+        assert.match(out.stdout, /control API present \(node=sn1 role=sn1 control=DEPLOYMENT_CONTROL_SECRET\)/);
+        assert.equal(seen.some((line) => line.includes('/deploy/prepare')), false);
+    } finally {
+        await receiver.close();
+    }
+});
+
 test('a bad signature names the matching variables and a fingerprint, never the secret', async () => {
     const receiver = await stub(() => ({ status: 401, payload: { ok: false, error: 'bad_signature' } }));
     try {
@@ -103,6 +130,30 @@ test('a trailing newline in the control secret is ignored on the client side', a
     try {
         const out = await cli([...PREPARE, '--url', receiver.url], { DEPLOYMENT_CONTROL_SECRET: `${SECRET}\n` });
         assert.equal(out.code, 0, out.stderr);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('identity prints the node source and fingerprints without the secret', async () => {
+    const receiver = await stub(() => ({
+        status: 200,
+        payload: {
+            ok: true, nodeId: 'sn1', role: 'sn1',
+            controlSecretSource: 'DEPLOYMENT_WEBHOOK_SECRET',
+            controlSecretFingerprint: 'aaaaaaaa',
+            webhookSecretFingerprint: 'aaaaaaaa',
+        },
+    }));
+    try {
+        const out = await cli(['identity', '--url', receiver.url]);
+        assert.equal(out.code, 0, out.stderr);
+        assert.match(out.stdout, /node=sn1/);
+        assert.match(out.stdout, /control=DEPLOYMENT_WEBHOOK_SECRET/);
+        assert.match(out.stdout, /controlFingerprint=aaaaaaaa/);
+        assert.match(out.stdout, /local DEPLOYMENT_CONTROL_SECRET fingerprint/);
+        assert.equal(out.stdout.includes(SECRET), false);
+        assert.equal(out.stderr.includes(SECRET), false);
     } finally {
         await receiver.close();
     }

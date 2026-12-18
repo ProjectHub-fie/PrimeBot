@@ -16,6 +16,7 @@
  *   node scripts/deploy-control.js status --url <control> --release-id <id> \
  *       --sha <40-hex> [--expect-ready] [--summary]
  *   node scripts/deploy-control.js check-secret --url <control>
+ *   node scripts/deploy-control.js identity --url <control>
  */
 
 const fs = require('fs');
@@ -188,6 +189,20 @@ async function main() {
         const stale = [];
         const unreachable = [];
         for (const base of urls) {
+            // Prefer the unauthenticated identity endpoint: it proves the
+            // control API is present without an unsigned POST that logs
+            // `missing_auth_headers` on every probe. Older builds do not have
+            // it, so fall back to the historical unsigned prepare probe.
+            const identity = await get(`${base}/deploy/identity`, null, { soft: true });
+            if (identity.networkError) {
+                console.error(`${base}: unreachable (${identity.networkError})`);
+                unreachable.push(base);
+                continue;
+            }
+            if (identity.status === 200 && identity.body && identity.body.ok) {
+                console.log(`${base}: control API present (node=${identity.body.nodeId || '?'} role=${identity.body.role || '?'} control=${identity.body.controlSecretSource || '?'})`);
+                continue;
+            }
             const result = await post(`${base}/deploy/prepare`, {}, null, { soft: true });
             if (result.networkError) {
                 console.error(`${base}: unreachable (${result.networkError})`);
@@ -196,7 +211,7 @@ async function main() {
             }
             const error = result.body && result.body.error;
             if (result.status === 401 && error === 'missing_auth_headers') {
-                console.log(`${base}: control API present`);
+                console.log(`${base}: control API present (legacy build — /deploy/identity not available)`);
                 continue;
             }
             if (result.status === 404 && error === 'not_found') {
@@ -213,6 +228,45 @@ async function main() {
         if (unreachable.length === urls.length) {
             fail(`no control host is reachable: ${unreachable.join(', ')}`);
         }
+        return;
+    }
+
+    if (command === 'identity') {
+        // Unauthenticated diagnostics: the node reports which variable supplied
+        // the control secret and truncated fingerprints, never the values.
+        const urls = controlUrls(args.url || process.env.DEPLOY_CONTROL_URL);
+        const localControl = secretFingerprint(controlSecret);
+        const localWebhook = secretFingerprint(deploySecret);
+        if (localControl) console.log(`local DEPLOYMENT_CONTROL_SECRET fingerprint: ${localControl}`);
+        if (localWebhook) console.log(`local DEPLOYMENT_WEBHOOK_SECRET fingerprint: ${localWebhook}`);
+        let reachable = 0;
+        for (const base of urls) {
+            let res;
+            try {
+                res = await fetch(`${base}/deploy/identity`, {
+                    method: 'GET',
+                    headers: { accept: 'application/json' },
+                    signal: AbortSignal.timeout(TIMEOUT_MS),
+                });
+            } catch (err) {
+                console.error(`${base}: unreachable (${redact(err.message, controlSecret)})`);
+                continue;
+            }
+            const text = await res.text();
+            let body = null;
+            try { body = JSON.parse(text); } catch { /* keep raw */ }
+            if (res.status === 404) {
+                console.error(`${base}: no /deploy/identity — the host runs a build older than this script`);
+                continue;
+            }
+            if (!res.ok || !body) {
+                console.error(`${base}: identity failed (${res.status})`);
+                continue;
+            }
+            reachable++;
+            console.log(`${base}: node=${body.nodeId || '?'} role=${body.role || '?'} control=${body.controlSecretSource || '?'} controlFingerprint=${body.controlSecretFingerprint || 'none'} webhookFingerprint=${body.webhookSecretFingerprint || 'none'}`);
+        }
+        if (reachable === 0) fail('no host answered /deploy/identity');
         return;
     }
 

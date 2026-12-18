@@ -451,7 +451,6 @@ module.exports = {
                         value: message.client, writable: true, configurable: true, enumerable: false,
                     });
                     simulatedMessage.content = simulatedContent;
-                    console.log(`[NO-PREFIX] Simulated content: "${simulatedContent}"`);
                     
                     // Process through the normal command switch so no-prefix users
                     // have the same command coverage as prefixed users. The
@@ -545,9 +544,6 @@ module.exports = {
                 .split(/ +/);
             const commandName = args.shift().toLowerCase();
             
-            // Debug output to help diagnose command issues
-            console.log(`[DEBUG] Command received: ${commandName}, Args: ${args.join(', ')}, From: ${message.author.tag}`);
-
             // Handle commands
             switch (commandName) {
                 // Music + Radio: the entire Linix music tree (prefix commands,

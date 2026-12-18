@@ -73,8 +73,17 @@ const LIVE_POLL_TABLES_SQL = `
         created_at TIMESTAMP DEFAULT NOW(),
         expires_at TIMESTAMP,
         message_id VARCHAR(50),
-        channel_id VARCHAR(50)
+        channel_id VARCHAR(50),
+        guild_id VARCHAR(50),
+        entry_emoji VARCHAR(120)
     );
+    -- CREATE TABLE IF NOT EXISTS never alters an existing table. The drizzle
+    -- schema gained guild_id/entry_emoji after the 0000 migration, so an older
+    -- live_polls table lacks them and every select() fails with
+    -- 'column "guild_id" does not exist'. Add them in place; existing rows keep
+    -- NULL and are preserved.
+    ALTER TABLE "live_polls" ADD COLUMN IF NOT EXISTS "guild_id" VARCHAR(50);
+    ALTER TABLE "live_polls" ADD COLUMN IF NOT EXISTS "entry_emoji" VARCHAR(120);
     CREATE TABLE IF NOT EXISTS "live_poll_options" (
         id SERIAL PRIMARY KEY,
         poll_id VARCHAR(100) NOT NULL,
@@ -91,6 +100,10 @@ const LIVE_POLL_TABLES_SQL = `
     );
     CREATE INDEX IF NOT EXISTS "live_poll_options_poll_id_idx" ON "live_poll_options" ("poll_id");
     CREATE INDEX IF NOT EXISTS "live_poll_votes_poll_id_idx" ON "live_poll_votes" ("poll_id");
+    -- The expiration sweep filters on both columns; without this it scans the
+    -- whole table every tick.
+    CREATE INDEX IF NOT EXISTS "live_polls_active_expires_idx"
+        ON "live_polls" ("is_active", "expires_at") WHERE "is_active" = true;
 `;
 
 async function ensureLivePollTables(poolInstance) {
@@ -721,21 +734,28 @@ class LivePollManager {
             const dbInstance = db || global.livePollDb || this.drizzleDb;
             const now = new Date();
 
-            // Add timeout wrapper for database operations
+            // Add timeout wrapper for database operations. Clear it once the
+            // race settles: an uncleared 10s timer per sweep is a slow leak and
+            // keeps the event loop busy for no reason.
+            let timeoutId;
             const timeoutPromise = new Promise((_, reject) => {
-                setTimeout(() => reject(new Error('Database operation timeout')), 10000); // 10 second timeout
+                timeoutId = setTimeout(() => reject(new Error('Database operation timeout')), 10000);
             });
 
-            // Find all active polls that have expired with timeout
-            const expiredPolls = await Promise.race([
-                dbInstance.select()
-                    .from(livePolls)
-                    .where(and(
-                        eq(livePolls.isActive, true),
-                        sql`${livePolls.expiresAt} IS NOT NULL AND ${livePolls.expiresAt} <= ${now}`
-                    )),
-                timeoutPromise
-            ]);
+            let expiredPolls;
+            try {
+                expiredPolls = await Promise.race([
+                    dbInstance.select()
+                        .from(livePolls)
+                        .where(and(
+                            eq(livePolls.isActive, true),
+                            sql`${livePolls.expiresAt} IS NOT NULL AND ${livePolls.expiresAt} <= ${now}`
+                        )),
+                    timeoutPromise
+                ]);
+            } finally {
+                clearTimeout(timeoutId);
+            }
 
             if (expiredPolls.length > 0) {
                 console.log(`[LIVE POLLS] Found ${expiredPolls.length} expired poll(s), closing.`);
@@ -816,3 +836,6 @@ class LivePollManager {
 }
 
 module.exports = LivePollManager;
+// Exported for the schema-drift regression test.
+module.exports.LIVE_POLL_TABLES_SQL = LIVE_POLL_TABLES_SQL;
+module.exports.ensureLivePollTables = ensureLivePollTables;

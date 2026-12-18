@@ -19,7 +19,7 @@
 
 const http = require('http');
 const crypto = require('crypto');
-const { signRequest, verifyRequest, redact } = require('./auth');
+const { signRequest, verifyRequest, redact, secretFingerprint } = require('./auth');
 const { describeGithubVerification } = require('./config');
 const { normalizeSha, getBuildInfo } = require('../../shared/buildInfo');
 const { NODE_STATUS, ACTIVE_STATUSES } = require('./coordinator');
@@ -546,6 +546,27 @@ function createDeploymentReceiver({
         });
     }
 
+    /**
+     * Unauthenticated identity/diagnostic endpoint. It returns only the node
+     * identity, which variable supplied the control secret and truncated
+     * SHA-256 fingerprints — never a secret. It exists so an operator can
+     * compare GitHub's secret fingerprint with the receiver's without signing
+     * a request (or leaking the value into a log). It is not an authorization
+     * decision and is never used by `authorize`.
+     */
+    async function handleIdentity(req, res) {
+        const source = config.controlSecretSource
+            || (config.controlSecret ? 'DEPLOYMENT_CONTROL_SECRET' : 'DEPLOYMENT_WEBHOOK_SECRET');
+        return json(res, 200, {
+            ok: true,
+            nodeId,
+            role: config.role,
+            controlSecretSource: source,
+            controlSecretFingerprint: secretFingerprint(config.controlSecret || config.secret),
+            webhookSecretFingerprint: secretFingerprint(config.secret),
+        });
+    }
+
     async function handleHealth(req, res) {
         const body = await readBody(req).catch(() => '');
         const auth = authenticate(req, body);
@@ -577,6 +598,8 @@ function createDeploymentReceiver({
                 ? (rq, rs) => handleReleaseView(rq, rs, parsed.searchParams)
             : req.method === 'GET' && url === '/deploy/status'
                 ? handleStatus
+            : req.method === 'GET' && url === '/deploy/identity'
+                ? handleIdentity
                 : req.method === 'GET' && url === '/health'
                     ? handleHealth
                     : null;
