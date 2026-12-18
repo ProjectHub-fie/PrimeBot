@@ -20,6 +20,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const { signRequest, verifyRequest, redact } = require('./auth');
+const { describeGithubVerification } = require('./config');
 const { normalizeSha, getBuildInfo } = require('../../shared/buildInfo');
 const { NODE_STATUS } = require('./coordinator');
 
@@ -83,6 +84,22 @@ function createDeploymentReceiver({
         const line = redact(message, config.secret);
         const payload = extra ? redact(JSON.stringify(extra), config.secret) : '';
         (logger[level] || logger.log)(`[DEPLOY] ${nodeId}: ${line}${payload ? ` ${payload}` : ''}`);
+    };
+
+    // Verification diagnostics carry no credentials: which check ran, whether a
+    // token was present at all, and the status GitHub answered with.
+    const githubDiag = (event = {}) => {
+        const check = event.check || 'call';
+        if (event.tokenConfigured === false) {
+            log('warn', `github verification ${check}: no token configured on this node`);
+            return;
+        }
+        if (event.ok) {
+            log('log', `github verification ${check}: ok (status ${event.status})`);
+            return;
+        }
+        const detail = event.status ? `status ${event.status}` : (event.error || 'no response');
+        log('warn', `github verification ${check}: failed (${detail})`);
     };
 
     function authenticate(req, body, secret = config.secret) {
@@ -174,6 +191,7 @@ function createDeploymentReceiver({
                 commitSha,
                 workflowRunId,
                 workflowFile: config.releaseWorkflow,
+                diag: githubDiag,
             });
             if (!verification.ok) {
                 log('warn', `refused to register ${releaseId}: ${verification.reason}`);
@@ -330,6 +348,7 @@ function createDeploymentReceiver({
                 commitSha,
                 workflowRunId: payload.workflowRunId || release.workflowRunId,
                 workflowFile: config.releaseWorkflow,
+                diag: githubDiag,
             });
             if (!verification.ok) {
                 log('warn', `rejected release ${releaseId}: ${verification.reason}`);
@@ -471,6 +490,7 @@ function createDeploymentReceiver({
             server.listen(config.port, config.bind, () => {
                 server.removeListener('error', reject);
                 log('log', `receiver listening on ${config.bind}:${config.port}`);
+                log(config.githubToken ? 'log' : 'warn', describeGithubVerification(config));
                 resolve(server);
             });
         });

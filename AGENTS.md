@@ -75,6 +75,16 @@ guide: `docs/DEPLOYMENT.md`.
   restart/pull API, so nothing was invented. The receiver needs
   `DEPLOYMENT_RESTART_COMMAND`; without it the node reports `RESTART_REQUIRED`
   (files staged, manual restart from the panel) instead of a false `DEPLOYED`.
+- **GitHub token for verification:** `config.githubToken` is
+  `DEPLOYMENT_GITHUB_TOKEN` → `GITHUB_TOKEN` → `GH_TOKEN`, resolved once at
+  startup by `resolveDeploymentConfig()` (so the host must be restarted after the
+  variable is added). Each candidate is **trimmed before the fallback runs** —
+  `a || b` is not enough, because a variable saved as a single space/newline is
+  truthy and would swallow the real token, which is exactly how a host with
+  `GITHUB_TOKEN` set kept answering `github_token_unconfigured`. A missing token
+  is logged at startup as `token MISSING (…)` and every check logs
+  `github verification <check>: ok|failed (status N)`; the token itself is never
+  logged, returned or included in an error.
 - **Dashboard is read-only.** `/api/deployment` is `requireAuth` +
   `canBypassFeatureGates` (owner) and there is no POST/PUT/PATCH/DELETE — a
   dashboard button would bypass the GitHub environment approval. The `/stats`
