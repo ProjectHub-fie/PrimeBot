@@ -78,6 +78,98 @@ test('a REST failure keeps the previous fleet value instead of reporting the sha
     assert.equal(after.guilds, 3, 'stale-but-known beats a wrong low number');
 });
 
+function stubHeartbeats(rows) {
+    const seasonPath = require.resolve('../server/seasonDb');
+    const previous = require.cache[seasonPath];
+    const state = { queries: 0 };
+    require.cache[seasonPath] = {
+        id: seasonPath,
+        filename: seasonPath,
+        loaded: true,
+        exports: { seasonPool: { query: async () => { state.queries += 1; return { rows }; } } },
+    };
+    state.restore = () => {
+        if (previous) require.cache[seasonPath] = previous;
+        else delete require.cache[seasonPath];
+    };
+    return state;
+}
+
+test('a sharded client falls back to the heartbeat ledger when REST fails', async () => {
+    const { getFleetCounts } = freshFleetStats();
+    const client = shardedClient({});
+    client.rest.get = async () => { throw new Error('429'); };
+    const hb = stubHeartbeats([
+        { role: 'sn1', guild_count: 20, member_count: 200, active: true, age_ms: 1000, interval_ms: 30000 },
+        { role: 'sn2', guild_count: 15, member_count: 150, active: true, age_ms: 2000, interval_ms: 30000 },
+        { role: 'sn3', guild_count: 1, member_count: 10, active: true, age_ms: 3000, interval_ms: 30000 },
+    ]);
+    try {
+        const counts = await getFleetCounts(client, { force: true });
+        assert.equal(counts.guilds, 36, 'sn3 must see the fleet sum, not its own share');
+        assert.equal(counts.members, 360);
+        assert.equal(counts.source, 'heartbeat');
+        assert.equal(hb.queries, 1);
+    } finally {
+        hb.restore();
+    }
+});
+
+test('the heartbeat fallback ignores stale and inactive rows', async () => {
+    const { getFleetCounts } = freshFleetStats();
+    const client = shardedClient({});
+    client.rest.get = async () => { throw new Error('429'); };
+    const hb = stubHeartbeats([
+        { role: 'sn1', guild_count: 20, member_count: 200, active: true, age_ms: 1000, interval_ms: 30000 },
+        { role: 'sn2', guild_count: 15, member_count: 150, active: true, age_ms: 100000, interval_ms: 30000 },
+        { role: 'sn3', guild_count: 31, member_count: 310, active: false, age_ms: 1000, interval_ms: 30000 },
+    ]);
+    try {
+        const counts = await getFleetCounts(client, { force: true });
+        assert.equal(counts.guilds, 20);
+        assert.equal(counts.source, 'heartbeat');
+    } finally {
+        hb.restore();
+    }
+});
+
+test('REST success never queries the heartbeat ledger', async () => {
+    const { getFleetCounts } = freshFleetStats();
+    const client = shardedClient({ 0: [guildRow('1', 1), guildRow('2', 1), guildRow('3', 1)] });
+    const hb = stubHeartbeats([
+        { role: 'sn1', guild_count: 999, member_count: 999, active: true, age_ms: 1, interval_ms: 30000 },
+    ]);
+    try {
+        const counts = await getFleetCounts(client, { force: true });
+        assert.equal(counts.guilds, 3);
+        assert.equal(counts.source, 'rest');
+        assert.equal(hb.queries, 0);
+    } finally {
+        hb.restore();
+    }
+});
+
+test('the ready wording never presents a shard share as the fleet total', () => {
+    const { describeReadyCounts } = freshFleetStats();
+    const sharded = { guilds: { cache: new Map([['a', {}], ['b', {}]]) }, options: { shards: [0], shardCount: 3 } };
+    const rest = describeReadyCounts(sharded, { guilds: 72, source: 'rest' });
+    assert.equal(rest.total, 72);
+    assert.match(rest.text, /72 servers across the fleet \(this node: 2\)/);
+    assert.equal(describeReadyCounts(sharded, { guilds: 72, source: 'heartbeat' }).total, 72);
+    const local = describeReadyCounts(sharded, { guilds: 2, source: 'cache' });
+    assert.equal(local.total, null);
+    assert.match(local.text, /2 servers on this node \(fleet total unavailable\)/);
+    const whole = { guilds: { cache: new Map([['a', {}]]) }, options: { shards: [0], shardCount: 1 } };
+    assert.match(describeReadyCounts(whole, { guilds: 1, source: 'cache' }).text, /Serving 1 servers\./);
+});
+
+test('the ready log uses the honest fleet wording', () => {
+    const src = fs.readFileSync(path.join(ROOT, 'events/ready.js'), 'utf8');
+    assert.match(src, /describeReadyCounts\(client, fleet\)/);
+    assert.match(src, /fleet total unavailable/);
+    assert.match(src, /getFleetCounts\(client, \{ force: true \}\)/);
+});
+
 test('every count surface uses the fleet helper', () => {
     const files = {
         'events/ready.js': [/getFleetGuildCount\(client\)/, /getFleetCounts\(client, \{ force: true \}\)/],

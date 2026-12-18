@@ -2648,7 +2648,13 @@ count must come from `utils/fleetStats.js`:
 
 - `getFleetCounts(client, { force })` — async, exact: the cache when the process
   serves every shard, else Discord REST `GET /users/@me/guilds?with_counts=true`
-  (paginated 200/page, 60s cache, 8s timeout).
+  (paginated 200/page, 60s cache, 8s timeout). If REST fails (all three nodes ask
+  at boot, so one can be rate-limited), it sums the fresh `active` rows of
+  `bot_node_status` (`guild_count` / `member_count`) — the same heartbeat ledger
+  the dashboard uses — and only then falls back to this node's share, marked
+  `source: 'cache'`. `describeReadyCounts()` keeps the ready log honest: a
+  `cache` source on a sharded node prints "on this node (fleet total
+  unavailable)", never "across the fleet".
 - `getFleetGuildCount()` / `getFleetMemberCount()` — **sync**, return the cached
   fleet value and refresh in the background, so a render path never blocks.
   They return `null` for a `null` client (pure render helpers/tests).

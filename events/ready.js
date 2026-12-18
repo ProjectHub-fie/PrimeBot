@@ -1,6 +1,6 @@
 const { ActivityType } = require("discord.js");
 const { logServerActivity } = require('../utils/logUtils');
-const { getFleetCounts, getFleetGuildCount, servesWholeFleet } = require('../utils/fleetStats');
+const { getFleetCounts, getFleetGuildCount, servesWholeFleet, describeReadyCounts } = require('../utils/fleetStats');
 
 module.exports = {
     name: "clientReady",
@@ -79,11 +79,11 @@ module.exports = {
         });
 
         // Set bot status
-        const updateStatus = () => {
+        const updateStatus = (counts = null) => {
             // Active-active sharding: this process holds only its own shards, so
-            // the presence must show the FLEET total (cached; refreshed from
-            // Discord in the background — see utils/fleetStats.js).
-            const serverCount = getFleetGuildCount(client);
+            // the presence must show the FLEET total (Discord REST, then the
+            // shared heartbeat ledger — see utils/fleetStats.js).
+            const serverCount = counts?.guilds ?? getFleetGuildCount(client) ?? client.guilds.cache.size;
             client.user.setPresence({
                 activities: [
                     {
@@ -95,7 +95,8 @@ module.exports = {
             });
         };
 
-        updateStatus();
+        const fleet = await getFleetCounts(client, { force: true }).catch(() => null);
+        updateStatus(fleet);
 
         // Flagship slash commands surfaced on the bot's profile / "Apps" command
         // list. These are the commands every PrimeBot user should see first
@@ -112,20 +113,27 @@ module.exports = {
         });
 
         // Update activity every 5 minutes
-        setInterval(updateStatus, 5 * 60 * 1000);
+        setInterval(() => {
+            getFleetCounts(client).then(counts => updateStatus(counts)).catch(() => updateStatus(null));
+        }, 5 * 60 * 1000);
 
-        // Fleet total first, this node's share second: a shard node's cache is
-        // only its own guilds, and the ready log is what operators read.
-        const fleet = await getFleetCounts(client, { force: true }).catch(() => null);
-        const fleetSize = fleet ? fleet.guilds : client.guilds.cache.size;
-        console.log(
-            servesWholeFleet(client)
-                ? `Bot is ready! Serving ${fleetSize} servers.`
-                : `Bot is ready! Serving ${fleetSize} servers across the fleet (this node: ${client.guilds.cache.size}).`,
-        );
-        
+        // Fleet total first, this node's share second. If neither Discord REST
+        // nor the heartbeat ledger supplied a fleet total, say the number is
+        // this node's share instead of presenting it as the fleet total.
+        const readyCounts = describeReadyCounts(client, fleet);
+        if (fleet && fleet.source === 'cache' && !servesWholeFleet(client)) {
+            console.warn(`[FLEET] fleet total unavailable (Discord REST and bot_node_status both failed) — reporting this node's ${client.guilds.cache.size} servers.`);
+        }
+        console.log(readyCounts.text);
+
         // Log server names for debugging
-        logServerActivity(`This node (${client.guilds.cache.size} of ${fleetSize}) is serving:`);
+        logServerActivity(
+            readyCounts.total == null
+                ? `This node is serving ${client.guilds.cache.size} servers (fleet total unavailable):`
+                : servesWholeFleet(client)
+                    ? `Serving ${readyCounts.total} servers:`
+                    : `This node (${client.guilds.cache.size} of ${readyCounts.total}) is serving:`,
+        );
         client.guilds.cache.forEach(guild => {
             logServerActivity(`- ${guild.name} (ID: ${guild.id}, Members: ${guild.memberCount})`);
         });

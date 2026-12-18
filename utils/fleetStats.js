@@ -12,8 +12,12 @@
  *   2. Discord REST `GET /users/@me/guilds?with_counts=true` — shard-independent
  *      and authoritative, paginated 200 at a time. Cached for
  *      `FLEET_COUNT_TTL_MS` so a render path never pays for it twice.
- *   3. The last known value, else this node's own cache size, so a REST hiccup
- *      degrades to a lower number instead of throwing.
+ *   3. The shared `bot_node_status` heartbeat ledger: every node publishes its
+ *      own `guild_count`, so summing the fresh rows gives the fleet total
+ *      without a Discord request. This is the fallback when REST is rate-limited
+ *      (all three nodes ask at boot) or unreachable.
+ *   4. The last known fleet value, else this node's own cache size. The latter
+ *      is marked `source: 'cache'` so a caller can tell it is NOT a fleet total.
  *
  * `getFleetGuildCount()` / `getFleetMemberCount()` are SYNCHRONOUS: they return
  * the cached fleet value immediately and refresh it in the background. Async
@@ -95,6 +99,35 @@ async function fetchFromRest(client) {
     }
 }
 
+async function fetchFromHeartbeats() {
+    try {
+        const { seasonPool } = require('../server/seasonDb');
+        if (!seasonPool || typeof seasonPool.query !== 'function') return null;
+        const { rows } = await seasonPool.query(`
+            SELECT role, guild_count, member_count, active,
+                   EXTRACT(EPOCH FROM (NOW() - last_heartbeat)) * 1000 AS age_ms,
+                   COALESCE(heartbeat_interval_ms, 30000) AS interval_ms
+            FROM bot_node_status
+        `);
+        const fresh = (rows || []).filter(row => {
+            if (row.active === false) return false;
+            const age = Number(row.age_ms);
+            const interval = Number(row.interval_ms) || 30000;
+            return Number.isFinite(age) && age <= interval * 2 + 15000;
+        });
+        if (!fresh.length) return null;
+        const guilds = fresh.reduce((sum, row) => sum + (Number(row.guild_count) || 0), 0);
+        if (!guilds) return null;
+        const knownMembers = fresh.filter(row => row.member_count != null);
+        const members = knownMembers.length
+            ? knownMembers.reduce((sum, row) => sum + (Number(row.member_count) || 0), 0)
+            : null;
+        return { guilds, members };
+    } catch (_) {
+        return null;
+    }
+}
+
 async function refresh(client, { force = false } = {}) {
     const entry = cacheFor(client);
     if (entry.pending) return entry.pending;
@@ -109,13 +142,19 @@ async function refresh(client, { force = false } = {}) {
             Object.assign(entry, { ...local, source: 'cache', at: Date.now() });
             return { guilds: entry.guilds, members: entry.members, source: entry.source };
         }
+        // Discord REST is authoritative but rate-limited; all three nodes ask
+        // at boot, so a 429/timeout on one node must not make it report its own
+        // shard share as the fleet total.
         const rest = await fetchFromRest(client);
         if (rest) {
             Object.assign(entry, { ...rest, source: 'rest', at: Date.now() });
         } else {
-            // Keep a previously known fleet value; otherwise report this node's
-            // share (honest but lower) and let the next call retry.
-            if (entry.guilds == null) {
+            const heartbeats = await fetchFromHeartbeats();
+            if (heartbeats) {
+                Object.assign(entry, { ...heartbeats, source: 'heartbeat', at: Date.now() });
+            } else if (entry.guilds == null || entry.source === 'cache') {
+                // No fleet source at all. Report this node's share but keep the
+                // `cache` source so callers never present it as a fleet total.
                 const local = localCounts(client);
                 Object.assign(entry, { ...local, source: 'cache', at: Date.now() });
             }
@@ -157,7 +196,7 @@ function getFleetMemberCount(client) {
 /**
  * Exact fleet counts. Use from async paths (ready log, command handlers) where a
  * fresh number matters more than latency.
- * @returns {Promise<{guilds:number, members:number|null, source:'cache'|'rest'}>}
+ * @returns {Promise<{guilds:number, members:number|null, source:'cache'|'rest'|'heartbeat'}>}
  */
 async function getFleetCounts(client, { force = false } = {}) {
     const result = await refresh(client, { force });
@@ -166,6 +205,23 @@ async function getFleetCounts(client, { force = false } = {}) {
         members: result.members ?? null,
         source: result.source || 'cache',
     };
+}
+
+/**
+ * Ready-log wording. A sharded node whose only count is its own cache must say
+ * so — "Serving 31 servers across the fleet" on sn3 is the bug this prevents.
+ * @returns {{total:number|null, local:number, text:string}}
+ */
+function describeReadyCounts(client, counts) {
+    const local = client?.guilds?.cache?.size ?? 0;
+    const whole = servesWholeFleet(client);
+    const total = counts?.guilds;
+    const known = whole || counts?.source === 'rest' || counts?.source === 'heartbeat';
+    if (!known || !Number.isFinite(total)) {
+        return { total: null, local, text: `Bot is ready! Serving ${local} servers on this node (fleet total unavailable).` };
+    }
+    if (whole) return { total, local, text: `Bot is ready! Serving ${total} servers.` };
+    return { total, local, text: `Bot is ready! Serving ${total} servers across the fleet (this node: ${local}).` };
 }
 
 /** Human label: "63" when the fleet is known, "63 (this node: 17)" when sharded. */
@@ -181,6 +237,7 @@ module.exports = {
     getFleetGuildCount,
     getFleetMemberCount,
     describeFleetSize,
+    describeReadyCounts,
     servesWholeFleet,
     FLEET_COUNT_TTL_MS,
 };
