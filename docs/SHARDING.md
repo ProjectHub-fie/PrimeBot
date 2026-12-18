@@ -1,7 +1,7 @@
 # Active-active sharding — failover, recovery and visibility
 
 PrimeBot runs **one bot** across **three simultaneously active nodes** (SN1, SN2,
-SN3) serving **12 Discord shards**. Every shard has exactly one owner at any
+SN3) serving **8 Discord shards**. Every shard has exactly one owner at any
 moment; ownership lives in the shared Postgres registry (`bot_shard_assignment`)
 and is enforced with an atomic claim + a fencing epoch.
 

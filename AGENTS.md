@@ -94,7 +94,7 @@ guide: `docs/DEPLOYMENT.md`.
 - **Shard safety:** `utils/deployment/shardSafety.js` refuses a restart when a
   shard is unowned or doubly owned, when the remaining healthy nodes lack
   capacity, or when no healthy survivor exists. 3 nodes ≠ 12 shards: node count
-  is `DEPLOYMENT_STAGE_ORDER`, shard count is `SHARD_COUNT=12`.
+  is `DEPLOYMENT_STAGE_ORDER`, shard count is `SHARD_COUNT=8`.
 - **Wispbyte:** its public site blocks automated access (403) and documents no
   restart/pull API, so nothing was invented. The receiver needs
   `DEPLOYMENT_RESTART_COMMAND`; without it the node reports `RESTART_REQUIRED`

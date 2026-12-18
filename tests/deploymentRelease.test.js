@@ -52,7 +52,7 @@ test('manifest: a short or missing SHA is refused', () => {
 test('manifest: the deployment section describes a rolling, stop-on-failure rollout', () => {
     const manifest = buildManifest({ commitSha: SHA, runNumber: 1 });
     assert.deepEqual(manifest.deployment.nodeOrder, ['sn1', 'sn2', 'sn3']);
-    assert.equal(manifest.deployment.shardCount, 12);
+    assert.equal(manifest.deployment.shardCount, 8);
     assert.equal(manifest.deployment.strategy, 'rolling');
     assert.equal(manifest.deployment.stopOnFailure, true);
 });

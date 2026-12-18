@@ -179,7 +179,7 @@ function validateWorkflows() {
 function validateDeploymentConfig(env = process.env) {
     const nodeOrder = String(env.DEPLOYMENT_STAGE_ORDER || 'sn1,sn2,sn3')
         .split(',').map(v => v.trim().toLowerCase()).filter(Boolean);
-    const shardCount = Number(env.SHARD_COUNT || 12);
+    const shardCount = Number(env.SHARD_COUNT || 8);
     return [
         ...validateStageOrder({ nodeOrder, shardCount }),
         ...validateStartupCommand(),

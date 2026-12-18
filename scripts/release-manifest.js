@@ -21,7 +21,7 @@ const path = require('path');
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const DEFAULT_NODE_ORDER = ['sn1', 'sn2', 'sn3'];
-const DEFAULT_SHARD_COUNT = 12;
+const DEFAULT_SHARD_COUNT = 8;
 
 /**
  * Deterministic release id: short SHA + workflow run number. Re-running the
