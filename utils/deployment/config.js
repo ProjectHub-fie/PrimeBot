@@ -84,11 +84,15 @@ function resolveDeploymentConfig(env = process.env) {
     const identity = resolveNodeIdentity(env);
     const explicitNodeId = String(env.DEPLOYMENT_NODE_ID || '').trim().toLowerCase();
     const nodeId = explicitNodeId || identity.role;
-    const secret = String(env.DEPLOYMENT_WEBHOOK_SECRET || '');
+    // Trim both: a panel/GitHub value saved with a trailing newline must not
+    // become a different HMAC key from the other side. `firstNonBlank` already
+    // trims; using it for the webhook secret too keeps the two roles consistent.
+    const secret = firstNonBlank(env.DEPLOYMENT_WEBHOOK_SECRET) || '';
     // Registration is a different capability from deploying: the RELEASE
     // section gets its own secret so the section that prepares a release never
     // holds the credential that can ask a node to deploy.
-    const controlSecret = firstNonBlank(env.DEPLOYMENT_CONTROL_SECRET) || secret;
+    const explicitControlSecret = firstNonBlank(env.DEPLOYMENT_CONTROL_SECRET);
+    const controlSecret = explicitControlSecret || secret;
     const stageOrder = parseStageOrder(env.DEPLOYMENT_STAGE_ORDER);
     const repoDir = path.resolve(env.DEPLOYMENT_REPO_DIR || path.join(__dirname, '..', '..'));
 
@@ -118,6 +122,10 @@ function resolveDeploymentConfig(env = process.env) {
         role: identity.role,
         secret,
         controlSecret,
+        // Which variable actually supplied the key. Logged at startup (with a
+        // fingerprint only) so an operator can see a fallback immediately.
+        secretSource: 'DEPLOYMENT_WEBHOOK_SECRET',
+        controlSecretSource: explicitControlSecret ? 'DEPLOYMENT_CONTROL_SECRET' : 'DEPLOYMENT_WEBHOOK_SECRET',
         port: toInt(env.DEPLOYMENT_PORT, DEFAULTS.port),
         bind: String(env.DEPLOYMENT_BIND || DEFAULTS.bind),
         repoDir,

@@ -216,6 +216,34 @@ against GitHub, so the RELEASE section cannot ask a node to deploy. If
 secret, which keeps a single-secret setup working — at the cost of RELEASE
 holding the deploy credential.
 
+#### `401 bad_signature` on registration
+
+`bad_signature` means the receiver has a secret configured (it is not
+`secret_unconfigured`) and the HMAC did not match. The values must be the same
+after surrounding whitespace is trimmed:
+
+| Side | Variable |
+| --- | --- |
+| GitHub repository secret | `DEPLOYMENT_CONTROL_SECRET` |
+| Node environment | `DEPLOYMENT_CONTROL_SECRET` |
+
+If the node variable is unset, the receiver uses `DEPLOYMENT_WEBHOOK_SECRET`;
+then the GitHub repository secret must be that same value (single-secret mode).
+Both sides HMAC-SHA256 `timestamp\nnonce\nbody`, so a mismatch is a value
+problem, not an algorithm problem. The receiver logs the source variable and an
+8-character fingerprint at startup; the client prints its own fingerprint on a
+rejection. Compare the fingerprints — never print the secret. A safe read-only
+check:
+
+```bash
+DEPLOYMENT_CONTROL_SECRET='…' node scripts/deploy-control.js check-secret \
+  --url http://<node>:<port>
+```
+
+`secret matches` means the node holds that value; `secret does NOT match` means
+it does not. The command only performs a signed read of a nonexistent release,
+so it registers and deploys nothing.
+
 `DEPLOY_CONTROL_URL` is a repository **variable**, not a secret: it is the
 receiver's public address and it must be visible to the RELEASE section, which
 has no environment. It is **required**: RELEASE registers the release and then

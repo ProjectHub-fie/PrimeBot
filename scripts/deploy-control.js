@@ -15,10 +15,11 @@
  *       --sha <40-hex> --deploy-run-id <this run>
  *   node scripts/deploy-control.js status --url <control> --release-id <id> \
  *       --sha <40-hex> [--expect-ready] [--summary]
+ *   node scripts/deploy-control.js check-secret --url <control>
  */
 
 const fs = require('fs');
-const { signRequest, redact } = require('../utils/deployment/auth');
+const { signRequest, redact, secretFingerprint } = require('../utils/deployment/auth');
 
 const TIMEOUT_MS = 20_000;
 
@@ -89,10 +90,20 @@ function warn(message) {
  * before the control endpoints were added. It is never a missing release —
  * that answers 404 `release_not_prepared`.
  */
-function explainRejection(result) {
+function explainRejection(result, { secretName = 'DEPLOYMENT_CONTROL_SECRET', secret = null } = {}) {
     const error = result.body && result.body.error;
     const reason = result.body && result.body.reason;
     const detail = `${error || 'unknown_error'}${reason ? ` — ${reason}` : ''}`;
+    if (result.status === 401 && error === 'bad_signature') {
+        const fingerprint = secretFingerprint(secret);
+        const fallback = secretName === 'DEPLOYMENT_CONTROL_SECRET'
+            ? ' (the receiver falls back to DEPLOYMENT_WEBHOOK_SECRET when it is unset)'
+            : '';
+        return `${detail}\n  The receiver's ${secretName} does not match the value this job signed with.`
+            + `\n  GitHub secret: ${secretName}${fingerprint ? ` (local fingerprint ${fingerprint})` : ''}`
+            + `\n  Node environment variable: ${secretName}${fallback}.`
+            + '\n  Set the same value on both sides, then restart the receiver.';
+    }
     if (result.status === 404 && error === 'not_found') {
         return `${detail}\n  The receiver has no such endpoint: the host is running a build older than this workflow.`
             + `\n  Update each host once (git pull to main + restart), then re-run.`;
@@ -159,11 +170,11 @@ async function main() {
     // Registration and deployment are separate capabilities with separate
     // secrets; `prepare` prefers the control secret and `approve` requires the
     // deploy secret, so the RELEASE section never holds the deploy credential.
-    const deploySecret = String(process.env.DEPLOYMENT_WEBHOOK_SECRET || '');
-    const controlSecret = String(process.env.DEPLOYMENT_CONTROL_SECRET || '') || deploySecret;
+    const deploySecret = String(process.env.DEPLOYMENT_WEBHOOK_SECRET || '').trim();
+    const controlSecret = String(process.env.DEPLOYMENT_CONTROL_SECRET || '').trim() || deploySecret;
     // Registration and the read-only status view are control operations;
     // approving and deploying are not.
-    const isControl = command === 'prepare' || command === 'status';
+    const isControl = command === 'prepare' || command === 'status' || command === 'check-secret';
     const secret = isControl ? controlSecret : deploySecret;
     const secretName = isControl ? 'DEPLOYMENT_CONTROL_SECRET' : 'DEPLOYMENT_WEBHOOK_SECRET';
     const secretReady = secret.length >= 16;
@@ -201,6 +212,38 @@ async function main() {
         }
         if (unreachable.length === urls.length) {
             fail(`no control host is reachable: ${unreachable.join(', ')}`);
+        }
+        return;
+    }
+
+    if (command === 'check-secret') {
+        // Signed read of a deliberately nonexistent release. A 404
+        // `release_not_prepared` proves the HMAC matched; 401 `bad_signature`
+        // proves it did not. Nothing is written and no release is registered.
+        if (!secretReady) fail(`${secretName} is missing or shorter than 16 characters`);
+        const urls = controlUrls(args.url || process.env.DEPLOY_CONTROL_URL);
+        const fingerprint = secretFingerprint(secret);
+        let matched = false;
+        for (const base of urls) {
+            const result = await get(`${base}/deploy/release?releaseId=__secret_check__`, secret, { soft: true });
+            if (result.networkError) {
+                console.error(`${base}: unreachable (${result.networkError})`);
+                continue;
+            }
+            const error = result.body && result.body.error;
+            if (result.status === 401 && error === 'bad_signature') {
+                console.log(`${base}: secret does NOT match (local fingerprint ${fingerprint || 'unknown'})`);
+                continue;
+            }
+            if (result.status === 404 && error === 'release_not_prepared') {
+                console.log(`${base}: secret matches (fingerprint ${fingerprint || 'unknown'})`);
+                matched = true;
+                continue;
+            }
+            console.log(`${base}: unexpected response ${result.status} ${error || ''}`.trim());
+        }
+        if (!matched) {
+            fail('no host accepted the secret — set the same DEPLOYMENT_CONTROL_SECRET on the node and in GitHub');
         }
         return;
     }
@@ -257,10 +300,10 @@ async function main() {
                 break;
             }
             if (result.status === 404 && result.body && result.body.error === 'not_found') {
-                failures.push(`${base}: ${explainRejection(result)}`);
+                failures.push(`${base}: ${explainRejection(result, { secretName, secret })}`);
                 continue;
             }
-            fail(`registration rejected (${result.status}): ${explainRejection(result)}`);
+            fail(`registration rejected (${result.status}): ${explainRejection(result, { secretName, secret })}`);
         }
         if (!registered) {
             fail(`no control host accepted the registration:\n  ${failures.join('\n  ')}`);
@@ -281,7 +324,7 @@ async function main() {
         };
         const result = await post(`${base}/deploy/approve`, payload, secret);
         if (!result.ok) {
-            fail(`approval rejected (${result.status}): ${explainRejection(result)}`);
+            fail(`approval rejected (${result.status}): ${explainRejection(result, { secretName, secret })}`);
         }
         console.log(`approval recorded for ${releaseId} by ${result.body.approver} (${sha})`);
         return;
@@ -303,14 +346,14 @@ async function main() {
                 continue;
             }
             if (attempt.status === 404 && attempt.body && attempt.body.error === 'not_found') {
-                failures.push(`${base}: ${explainRejection(attempt)}`);
+                failures.push(`${base}: ${explainRejection(attempt, { secretName, secret })}`);
                 continue;
             }
             result = attempt;
             break;
         }
         if (!result) fail(`status unavailable on every control host:\n  ${failures.join('\n  ')}`);
-        if (!result.ok) fail(`status rejected (${result.status}): ${explainRejection(result)}`);
+        if (!result.ok) fail(`status rejected (${result.status}): ${explainRejection(result, { secretName, secret })}`);
 
         const body = result.body || {};
         const shaMatches = String(body.commitSha || '').toLowerCase() === sha;

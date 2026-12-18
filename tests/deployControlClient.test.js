@@ -15,6 +15,7 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 
 const run = promisify(execFile);
+const { verifyRequest } = require('../utils/deployment/auth');
 const CONTROL = path.join(__dirname, '..', 'scripts', 'deploy-control.js');
 const SECRET = 's'.repeat(40);
 const RELEASE = 'abcdef123456-r7';
@@ -67,6 +68,71 @@ test('an authentication failure is reported as a rejection, not a success', asyn
         const out = await cli([...PREPARE, '--url', receiver.url]);
         assert.notEqual(out.code, 0);
         assert.match(out.stderr, /registration rejected \(401\): bad_signature/);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('a bad signature names the matching variables and a fingerprint, never the secret', async () => {
+    const receiver = await stub(() => ({ status: 401, payload: { ok: false, error: 'bad_signature' } }));
+    try {
+        const out = await cli([...PREPARE, '--url', receiver.url]);
+        assert.notEqual(out.code, 0);
+        assert.match(out.stderr, /DEPLOYMENT_CONTROL_SECRET/);
+        assert.match(out.stderr, /DEPLOYMENT_WEBHOOK_SECRET/);
+        assert.match(out.stderr, /fingerprint [0-9a-f]{8}/);
+        assert.equal(out.stderr.includes(SECRET), false);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('a trailing newline in the control secret is ignored on the client side', async () => {
+    const receiver = await stub((req) => {
+        const ok = verifyRequest({
+            secret: SECRET,
+            body: req.body,
+            timestamp: req.headers['x-primebot-timestamp'],
+            nonce: req.headers['x-primebot-nonce'],
+            signature: req.headers['x-primebot-signature'],
+        }).ok;
+        return ok
+            ? { status: 200, payload: { ok: true, status: 'READY' } }
+            : { status: 401, payload: { ok: false, error: 'bad_signature' } };
+    });
+    try {
+        const out = await cli([...PREPARE, '--url', receiver.url], { DEPLOYMENT_CONTROL_SECRET: `${SECRET}\n` });
+        assert.equal(out.code, 0, out.stderr);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('check-secret proves a matching secret without registering anything', async () => {
+    let seen = null;
+    const receiver = await stub((req) => {
+        seen = req;
+        return { status: 404, payload: { ok: false, error: 'release_not_prepared' } };
+    });
+    try {
+        const out = await cli(['check-secret', '--url', receiver.url]);
+        assert.equal(out.code, 0, out.stderr);
+        assert.match(out.stdout, /secret matches/);
+        assert.equal(seen.method, 'GET');
+        assert.match(seen.url, /\/deploy\/release\?releaseId=__secret_check__/);
+    } finally {
+        await receiver.close();
+    }
+});
+
+test('check-secret reports a mismatch and never prints the secret', async () => {
+    const receiver = await stub(() => ({ status: 401, payload: { ok: false, error: 'bad_signature' } }));
+    try {
+        const out = await cli(['check-secret', '--url', receiver.url]);
+        assert.notEqual(out.code, 0);
+        assert.match(out.stdout, /secret does NOT match/);
+        assert.equal(out.stdout.includes(SECRET), false);
+        assert.equal(out.stderr.includes(SECRET), false);
     } finally {
         await receiver.close();
     }

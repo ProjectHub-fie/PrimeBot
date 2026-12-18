@@ -53,6 +53,23 @@ test('surrounding whitespace is trimmed from the token, inner content is kept', 
     assert.equal(config.githubToken, TOKEN);
 });
 
+test('the control secret is trimmed and its source is reported', () => {
+    const explicit = configWith({ DEPLOYMENT_CONTROL_SECRET: `  ${'c'.repeat(40)}\n` });
+    assert.equal(explicit.controlSecret, 'c'.repeat(40));
+    assert.equal(explicit.controlSecretSource, 'DEPLOYMENT_CONTROL_SECRET');
+
+    const fallback = configWith({});
+    assert.equal(fallback.controlSecret, SECRET);
+    assert.equal(fallback.controlSecretSource, 'DEPLOYMENT_WEBHOOK_SECRET');
+    assert.equal(fallback.secret, SECRET);
+    assert.equal(fallback.secretSource, 'DEPLOYMENT_WEBHOOK_SECRET');
+});
+
+test('a whitespace webhook secret is trimmed too', () => {
+    const config = configWith({ DEPLOYMENT_WEBHOOK_SECRET: ` ${SECRET}\n` });
+    assert.equal(config.secret, SECRET);
+});
+
 test('the token source names the variable, never the value', () => {
     assert.equal(configWith({ GITHUB_TOKEN: TOKEN }).githubTokenSource, 'GITHUB_TOKEN');
     assert.equal(configWith({ DEPLOYMENT_GITHUB_TOKEN: TOKEN }).githubTokenSource, 'DEPLOYMENT_GITHUB_TOKEN');
