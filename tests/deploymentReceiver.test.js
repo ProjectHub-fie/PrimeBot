@@ -203,6 +203,21 @@ test('receiver: a bad signature is rejected and nothing is checked out', async (
     } finally { await h.close(); }
 });
 
+test('receiver: /deploy/identity reports the secret source and fingerprints without auth', async () => {
+    const h = await harness();
+    try {
+        const res = await fetch(h.url('/deploy/identity'));
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.ok, true);
+        assert.equal(body.nodeId, 'sn1');
+        assert.match(body.controlSecretFingerprint, /^[0-9a-f]{8}$/);
+        assert.match(body.webhookSecretFingerprint, /^[0-9a-f]{8}$/);
+        assert.ok(['DEPLOYMENT_CONTROL_SECRET', 'DEPLOYMENT_WEBHOOK_SECRET'].includes(body.controlSecretSource));
+        assert.equal(JSON.stringify(body).includes(SECRET), false);
+    } finally { await h.close(); }
+});
+
 test('receiver: a timestamp outside the replay window is rejected', async () => {
     const h = await harness();
     try {

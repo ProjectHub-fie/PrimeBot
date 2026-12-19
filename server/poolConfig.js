@@ -93,7 +93,10 @@ function poolOptions(overrides = {}) {
         connectionTimeoutMillis: connectionTimeoutMs(),
         allowExitOnIdle: true,
         // A runaway statement must not hold Neon compute open indefinitely.
-        ...(statementTimeout > 0 ? { statement_timeout: statementTimeout } : {}),
+        // `statement_timeout` cancels server-side; `query_timeout` is the
+        // client-side belt-and-braces that stops a socket that never answers
+        // from holding a pool slot (and Neon compute) open.
+        ...(statementTimeout > 0 ? { statement_timeout: statementTimeout, query_timeout: statementTimeout } : {}),
         ...rest,
     };
 }

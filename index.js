@@ -640,16 +640,14 @@ for (const file of eventFiles) {
             // refresh loops (failover heartbeat, settings caches) stay on their
             // snappy cadence while the bot is actually being used.
             activityGate.touch();
-            // Always log message events for debugging
-            console.log(`[EVENT] Executing event: ${event.name}`);
 
             try {
-                // For message events, log key details
-                if (event.name === 'messageCreate') {
-                    const message = args[0];
-                    console.log(`[MESSAGE DEBUG] Content: "${message.content}", Author: ${message.author.tag}, Channel: ${message.channel.type === 'DM' ? 'DM' : message.channel.name}, Guild: ${message.guild ? message.guild.name : 'None'}`);
-                }
-
+                // No per-listener log here: several event files legitimately
+                // listen to the same gateway event (e.g. messageCreate.js and
+                // stealCommand.js), so logging from this wrapper printed the
+                // same line twice for every message. It also logged the full
+                // message content in production. Event execution is visible in
+                // the handler's own diagnostics when it actually matters.
                 event.execute(...args, client);
             } catch (error) {
                 console.error(`[EVENT ERROR] Error in event ${event.name}:`, error);

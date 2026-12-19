@@ -3365,3 +3365,35 @@ guess an emoji id** and never substitute an unrelated Unicode emoji.
   live rows therefore read the **public** shape: `heartbeat.ageMs` (not
   `lastHeartbeatAgeMs`), plus `guildCount` / `cpuPercent` / `ramMB`, which the
   allowlist carries because they are load, not identity.
+
+## Operational fixes: live-poll schema, duplicate message logs, DB diagnostics
+
+- **`live_polls` schema drift.** `shared/schema.js` gained `guild_id` and
+  `entry_emoji` after the 0000 migration. `CREATE TABLE IF NOT EXISTS` never
+  alters an existing table, so production logged `column "guild_id" does not
+  exist` from `LivePollManager.checkExpiredPolls()` (a full `select()` pulls
+  every Drizzle column). `LIVE_POLL_TABLES_SQL` now runs
+  `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` for both columns and creates the
+  partial index `live_polls_active_expires_idx`; migration
+  `0043_fix_live_poll_schema.sql` mirrors it. Existing rows are preserved.
+  `tests/livePollSchema.test.js` parses the Drizzle definition and fails if any
+  column is missing from the self-create SQL.
+- **Duplicate `[MESSAGE DEBUG]` lines.** Two event files legitimately listen to
+  `messageCreate` (`events/messageCreate.js` and `events/stealCommand.js`). The
+  generic event-loader wrapper logged `[EVENT] Executing event` and the full
+  message content **once per listener**, so every message printed both twice.
+  The wrapper no longer logs per listener, and the full-content / command-arg
+  logs were removed. `tests/duplicateEventLogging.test.js` pins this.
+- **DB usage diagnostics.** `utils/dbUsage.js` now keeps a bounded per-query
+  fingerprint map (`topQueries.byCount/bySlow/byMax`, literals removed, `$1`
+  preserved) plus pool gauges (`total/idle/waiting`). The 15-minute report
+  prints the slowest SQL shapes and any pool wait, so the next report names the
+  bottleneck instead of only totals. `poolConfig` adds `query_timeout` next to
+  `statement_timeout` so a dead socket cannot hold a pool slot indefinitely.
+- **Deployment auth diagnostics.** `GET /deploy/identity` is unauthenticated
+  and returns only node id/role, the control-secret source, and truncated
+  fingerprints. `deploy-control.js identity` and `probe` use it;
+  `missing_auth_headers` is the historical unsigned probe, not a failed
+  deployment. A set `DEPLOYMENT_CONTROL_SECRET` always wins over the
+  `DEPLOYMENT_WEBHOOK_SECRET` fallback, so setting GitHub's control secret to
+  the webhook secret only works when the node control secret is unset.

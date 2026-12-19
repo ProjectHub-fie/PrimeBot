@@ -244,6 +244,31 @@ DEPLOYMENT_CONTROL_SECRET='…' node scripts/deploy-control.js check-secret \
 it does not. The command only performs a signed read of a nonexistent release,
 so it registers and deploys nothing.
 
+**If you set GitHub's `DEPLOYMENT_CONTROL_SECRET` to the node's webhook secret,
+that only works while the node's `DEPLOYMENT_CONTROL_SECRET` is unset.** A set
+control secret always wins over the webhook fallback; in that case GitHub must
+hold the *control* secret, not the webhook secret. To see which variable the
+node actually uses, plus both truncated fingerprints, run the unauthenticated
+identity check (it never returns a secret):
+
+```bash
+node scripts/deploy-control.js identity --url http://<node>:<port>
+```
+
+It prints `node=… role=… control=DEPLOYMENT_CONTROL_SECRET|DEPLOYMENT_WEBHOOK_SECRET`
+and the node's `controlFingerprint` / `webhookFingerprint`; the same command
+prints the local fingerprints from the environment. If the GitHub run's
+`local fingerprint` does not equal the node's `controlFingerprint`, the values
+are different. On a build older than this command the endpoint returns 404 and
+the command says so; deploy that build once, then re-check.
+
+`missing_auth_headers` in the receiver log is not a failed deployment. It is the
+expected response to an **unsigned** request, historically the `probe` command's
+unsigned `POST /deploy/prepare`. `probe` now uses the unauthenticated
+`GET /deploy/identity` first, so current builds no longer log it; an older build
+still does. A signed request that is rejected is `bad_signature`, which is the
+secret mismatch above.
+
 `DEPLOY_CONTROL_URL` is a repository **variable**, not a secret: it is the
 receiver's public address and it must be visible to the RELEASE section, which
 has no environment. It is **required**: RELEASE registers the release and then
@@ -269,6 +294,7 @@ dashboard. It is the deployment receiver inside the bot process on every node
 | --- | --- | --- | --- |
 | `/deploy/prepare` | POST | HMAC-SHA256, `DEPLOYMENT_CONTROL_SECRET` | Register/refresh a release (`READY` only after GitHub verifies the tag and run) |
 | `/deploy/release?releaseId=…` | GET | HMAC-SHA256, `DEPLOYMENT_CONTROL_SECRET` | Read a release back (read-only) |
+| `/deploy/identity` | GET | none (fingerprints only) | Node id/role, which variable supplied the control secret, truncated secret fingerprints |
 | `/deploy/approve` | POST | HMAC-SHA256, `DEPLOYMENT_WEBHOOK_SECRET` | Record the verified `production` approval |
 | `/deploy` | POST | HMAC-SHA256, `DEPLOYMENT_WEBHOOK_SECRET` | Start the rollout |
 | `/health` | GET | HMAC-SHA256 | Running SHA / node id |
@@ -365,8 +391,10 @@ curl -s http://127.0.0.1:13632/health   # commitSha must be the new main
 ```
 
 `node scripts/deploy-control.js probe --url <node>` confirms it: it prints
-`control API present` once the host is current. It sends an unsigned request, so
-it registers nothing and consumes no nonce.
+`control API present (node=… role=… control=…)` once the host is current. It
+uses the unauthenticated `GET /deploy/identity` and registers nothing; an older
+build falls back to the unsigned prepare probe, which logs
+`missing_auth_headers` (expected, not a failure).
 
 ## 6. Wispbyte: what is automatic and what is not
 
