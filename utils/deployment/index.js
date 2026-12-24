@@ -49,20 +49,19 @@ async function startDeployment({ client = null, shardRuntime = null, config = re
     }
     if (!config.enabled) return null;
 
-    // The SAME expression `authenticate()`/`authorize()` verify with
-    // (`config.controlSecret || config.secret`), so the fingerprint printed here
-    // can never describe a different value than the HMAC actually uses.
-    const verifySecret = config.controlSecret || config.secret;
-    const fingerprint = secretFingerprint(verifySecret);
+    // Exactly the value `authenticate()`/`authorize()` verify with — one
+    // variable, no fallback — so the fingerprint printed here can never describe
+    // a different value than the HMAC actually uses.
+    const fingerprint = secretFingerprint(config.controlSecret);
     const source = config.controlSecretSource || 'DEPLOYMENT_CONTROL_SECRET';
-    const mode = config.credentialMode || (config.controlSecretFallback ? 'webhook_fallback' : 'dual_secret');
+    const mode = config.credentialMode || 'dual_secret';
     const logLine = typeof logger.log === 'function' ? logger.log.bind(logger) : () => {};
     // The source + 8-char fingerprint is what an operator compares with the
     // GitHub step of the same run (`deploy-control.js fingerprint`); the
     // fallback is named in the line itself so it cannot be misread as a value
     // mismatch. Never the secret.
     logLine(`[DEPLOY] receiver on ${config.bind}:${config.port} — control secret from ${source}`
-        + `${config.controlSecretFallback ? ' (fallback)' : ''}${fingerprint ? ` (fingerprint ${fingerprint})` : ''} · mode ${mode}`);
+        + `${fingerprint ? ` (fingerprint ${fingerprint})` : ''} · mode ${mode}`);
     for (const warning of config.warnings || []) logger.warn(`[DEPLOY] ${warning}`);
 
     // Which source actually supplied the value (panel env vs .env), with an

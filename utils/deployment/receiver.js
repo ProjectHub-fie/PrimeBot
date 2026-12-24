@@ -168,7 +168,7 @@ function createDeploymentReceiver({
      * FAILED and can never be registered as READY.
      */
     async function handlePrepare(req, res) {
-        const auth = await authorize(req, res, config.controlSecret || config.secret);
+        const auth = await authorize(req, res, config.controlSecret);
         if (!auth.ok) return undefined;
         const { payload } = auth;
 
@@ -441,7 +441,7 @@ function createDeploymentReceiver({
      * lock ownership only.
      */
     async function handleReleaseView(req, res, query) {
-        const auth = await authorize(req, res, config.controlSecret || config.secret);
+        const auth = await authorize(req, res, config.controlSecret);
         if (!auth.ok) return undefined;
         const releaseId = String(query.get('releaseId') || '').trim();
         if (!releaseId) return json(res, 400, { ok: false, error: 'release_id_required' });
@@ -563,7 +563,7 @@ function createDeploymentReceiver({
             role: config.role,
             // Enough for a caller to compare fingerprints with certainty and to
             // see a fallback, and nothing more: no value, no full hash.
-            credentialMode: config.credentialMode || (config.controlSecretFallback ? 'webhook_fallback' : 'dual_secret'),
+            credentialMode: config.credentialMode || 'dual_secret',
             fingerprintAlgorithm: 'sha256:8',
             // Answers "did the process actually restart?" without /health: a
             // restart that never happened is indistinguishable from a value
@@ -574,7 +574,7 @@ function createDeploymentReceiver({
             controlSecretSource: source,
             controlSecretPresent: config.controlSecretPresent === true,
             webhookSecretPresent: config.webhookSecretPresent === true,
-            controlSecretFingerprint: secretFingerprint(config.controlSecret || config.secret),
+            controlSecretFingerprint: secretFingerprint(config.controlSecret),
             webhookSecretFingerprint: secretFingerprint(config.secret),
         });
     }

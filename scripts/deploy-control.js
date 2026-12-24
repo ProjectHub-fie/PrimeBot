@@ -25,8 +25,8 @@ const fs = require('fs');
 const path = require('path');
 const { signRequest, redact } = require('../utils/deployment/auth');
 const {
-    resolveSecret, describeSecret, compareFingerprints, credentialMode, fingerprint: secretFingerprint,
-    CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
+    resolveSecret, resolveControlSecret, describeSecret, compareFingerprints, credentialMode,
+    fingerprint: secretFingerprint, CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
 } = require('../utils/deployment/secrets');
 const { auditSecretSources } = require('../utils/deployment/envSources');
 
@@ -132,8 +132,9 @@ async function preflightSecrets(bases, resolved) {
     if (matched > 0 || mismatches.length === 0) return false;
 
     const lines = mismatches.map(({ base, identity }) => {
-        const nodeSource = identity.credentialMode === 'webhook_fallback'
-            ? `${WEBHOOK_SECRET_VAR} (fallback — ${CONTROL_SECRET_VAR} is unset on the node)`
+        const nodeSource = identity.controlSecretSource === WEBHOOK_SECRET_VAR
+            ? `${WEBHOOK_SECRET_VAR} — this node still runs a build that falls back;`
+                + ` update it so ${CONTROL_SECRET_VAR} is required`
             : `${identity.controlSecretSource || CONTROL_SECRET_VAR}`;
         return `  ${base} (${identity.nodeId || '?'}) verifies with ${nodeSource}`
             + ` fingerprint ${identity.controlSecretFingerprint || 'none'}`;
@@ -168,17 +169,13 @@ function explainRejection(result, { secretName = 'DEPLOYMENT_CONTROL_SECRET', se
     const detail = `${error || 'unknown_error'}${reason ? ` — ${reason}` : ''}`;
     if (result.status === 401 && error === 'bad_signature') {
         const fingerprint = secretFingerprint(secret);
-        const fallback = secretName === WEBHOOK_SECRET_VAR
-            ? `\n  ${CONTROL_SECRET_VAR} is unset in this job, so the signature used ${WEBHOOK_SECRET_VAR}`
-                + ' (the receiver falls back the same way when its control secret is unset).'
-            : '';
         return `${detail}\n  The receiver's ${secretName} does not match the value this job signed with.`
             + `\n  GitHub secret: ${secretName}${fingerprint ? ` (local fingerprint ${fingerprint})` : ''}`
-            + `\n  Node environment variable: ${secretName}${fallback}`
+            + `\n  Node environment variable: ${secretName}`
             + '\n  Set the same value on both sides, then restart the receiver.'
-            + `\n  The receiver verifies with ${WEBHOOK_SECRET_VAR} only when its own`
-            + ` ${CONTROL_SECRET_VAR} is unset; compare both sides with`
-            + ' `node scripts/deploy-control.js identity --url <node>`.'
+            + `\n  The two variables are not interchangeable: ${CONTROL_SECRET_VAR} signs`
+            + ` registration and ${WEBHOOK_SECRET_VAR} signs approval/rollout, with no fallback.`
+            + ' Compare both sides with `node scripts/deploy-control.js identity --url <node>`.'
             + `\n  ${CONTROL_SECRET_VAR} must be a REPOSITORY secret: RELEASE runs outside the`
             + ' `production` environment, so an environment secret is invisible to it.';
     }
@@ -252,7 +249,9 @@ async function main() {
     // value, the canonical form, the fingerprint and — importantly — WHICH
     // variable supplied it are identical on both sides.
     const webhookResolved = resolveSecret(process.env, WEBHOOK_SECRET_VAR);
-    const controlResolved = resolveSecret(process.env, CONTROL_SECRET_VAR, { fallbackVar: WEBHOOK_SECRET_VAR });
+    // No fallback: a control command that signed with the deploy secret would be
+    // indistinguishable from a wrong control secret on the node.
+    const controlResolved = resolveControlSecret(process.env);
     // Registration and the read-only status view are control operations;
     // approving and deploying are not.
     const isControl = command === 'prepare' || command === 'status' || command === 'check-secret';
@@ -272,7 +271,9 @@ async function main() {
             env: process.env, cwd: args.cwd ? String(args.cwd) : process.cwd(), name: CONTROL_SECRET_VAR,
         });
         const cfg = require('../utils/deployment/config').resolveDeploymentConfig(process.env);
-        const verifierFingerprint = secretFingerprint(cfg.controlSecret || cfg.secret);
+        // The verifier's value is the control secret, with no fallback: this is
+        // the fingerprint `/deploy/prepare` actually verifies against.
+        const verifierFingerprint = secretFingerprint(cfg.controlSecret);
 
         console.log(`variable: ${audit.variable}`);
         console.log(`working directory: ${audit.cwd}`);
@@ -299,7 +300,6 @@ async function main() {
         console.log(`config in THIS shell: ${verifierFingerprint
             ? `${describeSecret({
                 source: cfg.controlSecretSource || CONTROL_SECRET_VAR,
-                fallback: cfg.controlSecretFallback === true,
                 fingerprint: verifierFingerprint,
             })} · mode ${cfg.credentialMode}`
             : 'no receiver secret — the panel exports it only to the bot process, not to your shell'}`);
@@ -317,7 +317,7 @@ async function main() {
                     continue;
                 }
                 console.log(`live receiver ${base}: node=${identity.nodeId || '?'} role=${identity.role || '?'}`
-                    + ` control=${identity.controlSecretSource || '?'}${identity.credentialMode === 'webhook_fallback' ? ' (fallback)' : ''}`
+                    + ` control=${identity.controlSecretSource || '?'}${identity.controlSecretSource === WEBHOOK_SECRET_VAR ? ' (legacy fallback build)' : ''}`
                     + ` fingerprint=${identity.controlSecretFingerprint || 'none'}`
                     + ` pid=${identity.pid || '?'} up=${identity.uptimeSeconds == null ? '?' : `${Math.round(identity.uptimeSeconds / 60)}m`}`
                     + ` startedAt=${identity.startedAt || '?'}`);
@@ -365,11 +365,14 @@ async function main() {
         // and DEPLOYMENT (environment scope) resolved the same value.
         console.log(`control: ${describeSecret(controlResolved)}`);
         console.log(`webhook: ${describeSecret(webhookResolved)}`);
-        console.log(`mode: ${credentialMode(controlResolved)}`);
-        if (controlResolved.fallback) {
-            warn(`this job resolved no ${CONTROL_SECRET_VAR} — it would sign with ${WEBHOOK_SECRET_VAR}.`
-                + ` RELEASE runs outside the \`production\` environment, so ${CONTROL_SECRET_VAR} must be a`
-                + ' REPOSITORY secret (environment secrets are invisible there).');
+        console.log(`mode: ${credentialMode(controlResolved, webhookResolved)}`);
+        if (!controlResolved.usable) {
+            warn(`this job resolved no usable ${CONTROL_SECRET_VAR} — there is no fallback, so registration`
+                + ` cannot be signed. RELEASE runs outside the \`production\` environment, so`
+                + ` ${CONTROL_SECRET_VAR} must be a REPOSITORY secret (environment secrets are invisible there).`);
+        } else if (credentialMode(controlResolved, webhookResolved) === 'shared_secret') {
+            warn(`${CONTROL_SECRET_VAR} and ${WEBHOOK_SECRET_VAR} are the same value — one credential can both`
+                + ' register a release and ask a node to deploy. Use two independent values.');
         }
         if (args['expect-control'] === true) {
             if (!controlResolved.present) {
@@ -522,9 +525,9 @@ async function main() {
             const why = missing === 'DEPLOY_CONTROL_URL'
                 ? 'DEPLOY_CONTROL_URL is missing — pass --url and a secret of at least 16 characters'
                 : `${chosen.name} is missing or shorter than 16 characters`
-                    + (chosen.fallback
-                        ? ` — this job has no usable ${WEBHOOK_SECRET_VAR} to fall back to`
-                        : '');
+                    + ` — there is no fallback: ${chosen.name === CONTROL_SECRET_VAR
+                        ? `${WEBHOOK_SECRET_VAR} signs approval/rollout, never registration`
+                        : `${CONTROL_SECRET_VAR} signs registration, never a rollout`}`;
             if (!optional) fail(why);
             warn(`${missing} is not set — release not registered; it cannot be deployed until it is`);
             return;

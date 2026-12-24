@@ -14,8 +14,8 @@
 const path = require('path');
 const { normalizeNodeRole, resolveNodeIdentity } = require('../nodeIdentity');
 const {
-    resolveSecret, credentialMode, MIN_SECRET_LENGTH: SECRET_MIN,
-    CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
+    resolveSecret, resolveControlSecret, credentialMode, MIN_SECRET_LENGTH: SECRET_MIN,
+    WEBHOOK_SECRET_VAR,
 } = require('./secrets');
 
 const DEFAULTS = Object.freeze({
@@ -88,17 +88,18 @@ function resolveDeploymentConfig(env = process.env) {
     const identity = resolveNodeIdentity(env);
     const explicitNodeId = String(env.DEPLOYMENT_NODE_ID || '').trim().toLowerCase();
     const nodeId = explicitNodeId || identity.role;
-    // Both secrets resolve through one helper so the receiver, the client and
-    // the startup log agree on the canonical value, the fingerprint and — just
-    // as important — WHICH variable supplied it. A blank control secret falls
-    // back to the webhook secret, and that fallback must be reported, not
-    // hidden: the fingerprint an operator compares is then the webhook
-    // secret's, which reads like a wrong control secret.
+    // One explicit source of truth per capability:
+    //   DEPLOYMENT_CONTROL_SECRET → /deploy/prepare + /deploy/release
+    //   DEPLOYMENT_WEBHOOK_SECRET → /deploy/approve + /deploy
+    // No fallback between them. `resolveControlSecret` has no fallback at all, so
+    // a node that is missing the control variable can never quietly verify
+    // registration with the deploy credential (which is what made an unchanged
+    // fingerprint look like a stale value).
     const webhookResolved = resolveSecret(env, WEBHOOK_SECRET_VAR);
     // Registration is a different capability from deploying: the RELEASE
     // section gets its own secret so the section that prepares a release never
     // holds the credential that can ask a node to deploy.
-    const controlResolved = resolveSecret(env, CONTROL_SECRET_VAR, { fallbackVar: WEBHOOK_SECRET_VAR });
+    const controlResolved = resolveControlSecret(env);
     const secret = webhookResolved.value;
     const controlSecret = controlResolved.value;
     const stageOrder = parseStageOrder(env.DEPLOYMENT_STAGE_ORDER);
@@ -110,17 +111,14 @@ function resolveDeploymentConfig(env = process.env) {
         if (secret.length < MIN_SECRET_LENGTH) {
             problems.push(`DEPLOYMENT_WEBHOOK_SECRET must be at least ${MIN_SECRET_LENGTH} characters`);
         }
-        // A control secret that is present but unusable is a configuration
-        // error, not a fallback: silently switching the registration key to the
-        // webhook secret is exactly how a 401 becomes unexplainable.
-        if (controlResolved.issues.includes('too_short') || controlResolved.issues.includes('blank')) {
-            problems.push(`DEPLOYMENT_CONTROL_SECRET is set but is blank or shorter than ${MIN_SECRET_LENGTH} characters — fix it or unset it (unset means it falls back to DEPLOYMENT_WEBHOOK_SECRET)`);
+        // Fail fast, never fall back: a receiver without a usable control secret
+        // could only verify registration with the wrong key.
+        if (!controlResolved.usable) {
+            problems.push(`DEPLOYMENT_CONTROL_SECRET is required (at least ${MIN_SECRET_LENGTH} characters) when DEPLOYMENT_ENABLED=true — control API authentication never falls back to ${WEBHOOK_SECRET_VAR}`);
         }
-        if (controlResolved.fallback) {
-            warnings.push('DEPLOYMENT_CONTROL_SECRET is unset — release registration falls back to DEPLOYMENT_WEBHOOK_SECRET. Set a separate control secret on this node and in GitHub to keep registration separate from deployment.');
-        }
-        if (controlSecret.length < MIN_SECRET_LENGTH) {
-            problems.push(`DEPLOYMENT_CONTROL_SECRET must be at least ${MIN_SECRET_LENGTH} characters`);
+        if (controlResolved.usable && secret.length >= MIN_SECRET_LENGTH
+            && controlSecret === secret) {
+            warnings.push(`DEPLOYMENT_CONTROL_SECRET and ${WEBHOOK_SECRET_VAR} are the same value — one credential can both register a release and ask a node to deploy. Use two independent values.`);
         }
         if (!stageOrder.includes(nodeId)) {
             problems.push(`DEPLOYMENT_NODE_ID=${nodeId} is not in DEPLOYMENT_STAGE_ORDER (${stageOrder.join(',')})`);
@@ -144,12 +142,11 @@ function resolveDeploymentConfig(env = process.env) {
         // fingerprint only) so an operator can see a fallback immediately.
         secretSource: webhookResolved.source,
         controlSecretSource: controlResolved.source,
-        controlSecretPresent: controlResolved.present && !controlResolved.fallback,
+        controlSecretPresent: controlResolved.present,
         webhookSecretPresent: webhookResolved.present,
-        controlSecretFallback: controlResolved.fallback,
         controlSecretIssues: controlResolved.issues,
         webhookSecretIssues: webhookResolved.issues,
-        credentialMode: credentialMode(controlResolved),
+        credentialMode: credentialMode(controlResolved, webhookResolved),
         warnings,
         port: toInt(env.DEPLOYMENT_PORT, DEFAULTS.port),
         bind: String(env.DEPLOYMENT_BIND || DEFAULTS.bind),
