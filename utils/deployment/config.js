@@ -29,6 +29,10 @@ const DEFAULTS = Object.freeze({
     githubRepo: 'ProjectHub-fie/PrimeBot',
     releaseWorkflow: 'release-deploy.yml',
     deployWorkflow: 'release-deploy.yml',
+    // Workflow files whose COMPLETED successful runs may serve as release
+    // evidence. A run cannot verify itself, so the evidence is always a
+    // different, already-finished run of the same commit.
+    verificationWorkflows: ['release-deploy.yml', 'primebot-tests.yml', 'primebot-ci.yml', 'tests.yml'],
 });
 
 const MIN_SECRET_LENGTH = SECRET_MIN;
@@ -169,6 +173,10 @@ function resolveDeploymentConfig(env = process.env) {
         // approver, which is only acceptable for a single-owner setup.
         requireVerifiedApproval: toBool(env.DEPLOYMENT_VERIFY_APPROVAL, true),
         releaseWorkflow: firstNonBlank(env.DEPLOYMENT_RELEASE_WORKFLOW) || DEFAULTS.releaseWorkflow,
+        verificationWorkflows: (firstNonBlank(env.DEPLOYMENT_VERIFICATION_WORKFLOWS)
+            ? firstNonBlank(env.DEPLOYMENT_VERIFICATION_WORKFLOWS).split(',')
+            : DEFAULTS.verificationWorkflows
+        ).map(name => name.trim()).filter(Boolean),
         deployWorkflow: firstNonBlank(env.DEPLOYMENT_DEPLOY_WORKFLOW) || DEFAULTS.deployWorkflow,
         notifyUserId: String(env.DEPLOYMENT_NOTIFY_USER_ID || '').trim() || null,
         allowDirtyCheckout: toBool(env.DEPLOYMENT_ALLOW_DIRTY, false),

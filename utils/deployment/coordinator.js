@@ -78,7 +78,7 @@ class DeploymentCoordinator {
 
     /** Register the outcome of the preparation workflow. */
     async prepareRelease({ releaseId, commitSha, workflowRunId = null, workflowUrl = null,
-        testsPassed = true, manifest = null, preparedBy = null }) {
+        testsPassed = true, manifest = null, preparedBy = null, registeredByRunId = null }) {
         if (!isValidReleaseId(releaseId)) {
             throw new DeploymentError('invalid_release_id', `release id "${releaseId}" is not valid`, 400);
         }
@@ -119,7 +119,7 @@ class DeploymentCoordinator {
         await this.store.audit({
             releaseId, commitSha: sha,
             event: status === 'READY' ? 'release_prepared' : 'release_failed',
-            actor: preparedBy, detail: { workflowRunId, testsPassed },
+            actor: preparedBy, detail: { workflowRunId, registeredByRunId, testsPassed },
         });
         return release;
     }

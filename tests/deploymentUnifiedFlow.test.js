@@ -233,8 +233,14 @@ test('1. a successful preparation is READY, verified and visible to Section 1', 
         assert.equal(read.body.lock, null, 'preparing a release takes no lock');
 
         // The receiver verified the release through GitHub before accepting it.
+        // It verifies an EVIDENCE run of an allowlisted workflow — never this
+        // run, which is still in progress and cannot verify itself.
         assert.equal(h.verifications.length, 1);
-        assert.equal(h.verifications[0].workflowFile, 'release-deploy.yml');
+        assert.deepEqual(h.verifications[0].workflowFile, [
+            'release-deploy.yml', 'primebot-tests.yml', 'primebot-ci.yml', 'tests.yml',
+        ]);
+        // The evidence run must be a real run id, never this run's absence.
+        assert.ok(Number(h.verifications[0].workflowRunId) > 0);
         assert.equal(h.verifications[0].releaseId, RELEASE);
     } finally {
         await h.close();

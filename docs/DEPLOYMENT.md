@@ -282,6 +282,61 @@ hex, sent as `x-primebot-signature` with `x-primebot-timestamp` and
 `x-primebot-nonce`; the receiver trims surrounding whitespace from its own copy
 before using it as the key, accepts a ±5 min window and burns the nonce.
 
+### A run cannot verify itself — the evidence run
+
+Registration used to send `github.run_id` as the run that "must already have
+concluded success". That id names the run doing the registering, which is by
+definition still running, so GitHub could only ever answer
+`in_progress` and registration always failed with:
+
+```text
+release_not_verified — workflow_run_not_successful:in_progress
+```
+
+Two facts were being conflated, and they are now separate:
+
+| | what it is | verified? |
+| --- | --- | --- |
+| **evidence** `verificationRunId` | a DIFFERENT run that already finished successfully for the same commit | yes — re-read from GitHub by the node |
+| **provenance** `runId` | the run doing the registering | no — recorded in the audit trail only |
+
+RELEASE resolves the evidence run in a step of its own (`resolve-run`) **before**
+it tags anything:
+
+1. it lists the runs of the allowlisted CI workflows
+   (`DEPLOYMENT_VERIFICATION_WORKFLOWS`, default
+   `release-deploy.yml,primebot-tests.yml,primebot-ci.yml,tests.yml`) for the
+   exact commit;
+2. the newest run for that commit wins, across all of them;
+3. `completed` + `success` → usable; `completed` + anything else → refuse, and
+   **never** fall back to an older passing run (re-running a broken commit must
+   not resurrect a stale pass);
+4. still queued/running → wait up to 7 minutes, then refuse
+   `verification_run_in_progress`.
+
+The node re-verifies the id it is handed (conclusion, `head_sha`, repository,
+workflow allowlist), so a caller can choose *which* completed run to point at but
+never *whether* an unfinished run counts. An in-progress run is never accepted
+as success — that is asserted by `tests/releasePreparationEvidence.test.js`.
+
+**Practical consequence:** a commit needs one completed successful CI run before
+it can be released. `primebot-tests.yml` is `workflow_dispatch`-only, so run it
+for the commit first:
+
+```bash
+gh workflow run primebot-tests.yml --ref main     # or --ref <sha>
+gh run list --workflow primebot-tests.yml --limit 1
+gh workflow run release-deploy.yml --ref main
+```
+
+RELEASE waits for an in-flight run of that commit, so dispatching both back to
+back is safe. A commit with no CI run fails at `resolve-run`, **before** a tag
+is created.
+
+> Note: `.github/workflows/Pb_test` has no `.yml` extension, so GitHub never runs
+> it. It has no effect on releases, but it is why a push alone produces no
+> completed test run.
+
 **One normalization function, and it is not negotiable.** `fingerprint()`, the HMAC
 key, `canonicalize()` and `redact()` all derive their input from
 `utils/deployment/secrets.js` → `canonicalize()` (`String(value).trim()`), and

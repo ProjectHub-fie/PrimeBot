@@ -6,8 +6,10 @@
  * approval. A release is only verified when ALL of these hold:
  *
  *   1. the tag `release-<releaseId>` exists and points at the exact commit;
- *   2. the preparation workflow run concluded `success` for that commit, in
- *      this repository, from this workflow file;
+ *   2. the EVIDENCE run concluded `success` for that commit, in this
+ *      repository, from an allowlisted workflow file. The evidence run is a
+ *      DIFFERENT, already-finished run: the run invoking this script is still
+ *      in progress, so it can never verify itself;
  *   3. (with --require-main) the commit is still the head of main, so what is
  *      about to be deployed is still what was reviewed.
  *
@@ -18,8 +20,9 @@
  *
  * Usage:
  *   node scripts/release-verify.js --release-id <id> --sha <40-hex> \
- *       --run-id <run> [--workflow release-deploy.yml] [--repo owner/name] \
- *       [--require-main]
+ *       --verification-run-id <completed run> \
+ *       [--verification-workflow primebot-tests.yml] [--repo owner/name] \
+ *       [--run-id <this run, provenance only>] [--require-main]
  *
  * Token: DEPLOYMENT_VERIFICATION_TOKEN, else GITHUB_TOKEN, else GH_TOKEN. A
  * blank value never masks the next one — a variable saved as a space is a
@@ -59,16 +62,25 @@ async function main() {
     const args = parseArgs(process.argv.slice(2));
     const releaseId = String(args['release-id'] || '').trim();
     const commitSha = String(args.sha || '').trim().toLowerCase();
-    const runId = Number(args['run-id']);
+    // `--verification-run-id` is the evidence; `--run-id` is accepted only as a
+    // legacy alias so an older invocation still verifies instead of crashing —
+    // and even then the receiver-style rules apply, so an in-progress run is
+    // rejected rather than trusted.
+    const runId = Number(args['verification-run-id'] != null ? args['verification-run-id'] : args['run-id']);
     const repo = String(args.repo || process.env.GITHUB_REPOSITORY || '').trim();
-    const workflow = String(args.workflow || 'release-deploy.yml').trim();
+    const workflow = String(
+        args['verification-workflow'] || args.workflow || 'release-deploy.yml',
+    ).trim();
     const token = firstNonBlank(
         process.env.DEPLOYMENT_VERIFICATION_TOKEN, process.env.GITHUB_TOKEN, process.env.GH_TOKEN,
     );
 
     if (!releaseId) return fail('--release-id is required');
     if (!/^[0-9a-f]{40}$/.test(commitSha)) return fail(`--sha must be a full 40-character SHA (got "${commitSha}")`);
-    if (!Number.isFinite(runId) || runId <= 0) return fail('--run-id must be a positive workflow run id');
+    if (!Number.isFinite(runId) || runId <= 0) {
+        return fail('--verification-run-id must name a COMPLETED run for this commit'
+            + ' (a workflow cannot verify its own in-progress run)');
+    }
     if (!repo.includes('/')) return fail('--repo (or GITHUB_REPOSITORY) must be owner/name');
     if (!token) {
         return fail('no GitHub token — set DEPLOYMENT_VERIFICATION_TOKEN (PAT with contents:read + actions:read) '
@@ -81,7 +93,8 @@ async function main() {
 
     const run = await verifyReleaseRun({ repo, token, workflowRunId: runId, commitSha, workflowFile: workflow });
     if (!run.ok) return fail(explain(run.reason));
-    console.log(`✔ run ${runId} concluded ${run.run && run.run.conclusion} for ${commitSha}`);
+    console.log(`✔ evidence run ${runId} (${(run.run && run.run.workflow) || workflow})`
+        + ` concluded ${run.run && run.run.conclusion} for ${commitSha}`);
 
     let mainSha = null;
     if (args['require-main']) {

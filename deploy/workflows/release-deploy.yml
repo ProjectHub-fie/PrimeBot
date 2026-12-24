@@ -5,9 +5,11 @@
 #   RELEASE     (job `release`)    — dispatch-only. Checks out the dispatched
 #                                    main commit, installs, runs the full
 #                                    suite, validates the deployment wiring,
-#                                    writes the manifest, tags the commit,
-#                                    registers the release in the fleet
-#                                    registry, then verifies it through the
+#                                    resolves the COMPLETED run that proves
+#                                    this commit passed CI, writes the
+#                                    manifest, tags the commit, registers the
+#                                    release in the fleet registry, then
+#                                    verifies it through the
 #                                    GitHub API *and* the registry. No node is
 #                                    touched here, so nothing can be deployed
 #                                    by preparing it.
@@ -36,6 +38,16 @@ on:
     inputs:
       note:
         description: Optional note recorded in the release summary
+        required: false
+        default: ''
+        type: string
+      verification_run_id:
+        # Optional override. Leave empty and the workflow discovers the newest
+        # COMPLETED successful run for this commit itself. It must never be this
+        # run's own id: a workflow cannot verify itself while it is still
+        # running — that is exactly the
+        # `release_not_verified — workflow_run_not_successful:in_progress` bug.
+        description: Completed successful workflow run id to use as release evidence (optional)
         required: false
         default: ''
         type: string
@@ -68,6 +80,8 @@ jobs:
       workflow_run_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       nodes: ${{ steps.plan.outputs.nodes }}
       verified: ${{ steps.verify.outputs.verified }}
+      verification_run_id: ${{ steps.evidence.outputs.verification_run_id }}
+      verification_workflow: ${{ steps.evidence.outputs.verification_workflow }}
     steps:
       - name: Guard — a release is dispatched on main only
         # The deployment approval is read back from GitHub for this run, and it
@@ -209,6 +223,33 @@ jobs:
           DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
         run: node scripts/deploy-control.js fingerprint --expect-control
 
+      - name: Resolve the completed run that proves this commit passed CI
+        # THE fix for `release_not_verified — workflow_run_not_successful:
+        # in_progress`. Registration used to pass `github.run_id` as the run that
+        # "must already be successful" — but that run is this one, still
+        # running, so GitHub can only ever answer `in_progress`. Evidence must be
+        # a DIFFERENT, already-completed run of the same commit.
+        #
+        # Nothing is tagged or registered when this step fails, so a commit with
+        # no completed CI run fails loudly before it can create a tag.
+        id: evidence
+        env:
+          GH_TOKEN: ${{ secrets.DEPLOYMENT_VERIFICATION_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.DEPLOYMENT_VERIFICATION_TOKEN || secrets.GITHUB_TOKEN }}
+          COMMIT_SHA: ${{ steps.commit.outputs.sha }}
+          EXPLICIT_RUN_ID: ${{ inputs.verification_run_id }}
+        run: |
+          set -euo pipefail
+          if [ -n "${EXPLICIT_RUN_ID:-}" ]; then
+            echo "::warning::ignoring verification_run_id input; resolving the completed run for this commit instead"
+          fi
+          node scripts/deploy-control.js resolve-run \
+            --sha "$COMMIT_SHA" \
+            --repo "${{ github.repository }}" \
+            --wait-ms 420000 \
+            --poll-ms 15000 \
+            --output "$GITHUB_OUTPUT"
+
       - name: Register the release with the fleet
         # Registration makes the release deployable: the receiver looks it up
         # before a node is touched and re-verifies the tag and this run against
@@ -219,8 +260,15 @@ jobs:
           CONTROL_URLS: ${{ steps.control.outputs.urls }}
           RELEASE_ID: ${{ steps.manifest.outputs.release_id }}
           COMMIT_SHA: ${{ steps.commit.outputs.sha }}
+          VERIFICATION_RUN_ID: ${{ steps.evidence.outputs.verification_run_id }}
+          VERIFICATION_WORKFLOW: ${{ steps.evidence.outputs.verification_workflow }}
+          VERIFICATION_RUN_URL: ${{ steps.evidence.outputs.verification_run_url }}
         run: |
           set -euo pipefail
+          [ -n "${VERIFICATION_RUN_ID:-}" ] || {
+            echo "::error::no completed verification run was resolved for $COMMIT_SHA"
+            exit 1
+          }
           [ -n "$CONTROL_URLS" ] || {
             echo "::error::the deployment control URL was not resolved — set the DEPLOY_CONTROL_URL repository variable"
             exit 1
@@ -231,6 +279,9 @@ jobs:
             --sha "$COMMIT_SHA" \
             --run-id "${{ github.run_id }}" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --verification-run-id "$VERIFICATION_RUN_ID" \
+            --verification-workflow "$VERIFICATION_WORKFLOW" \
+            --verification-run-url "$VERIFICATION_RUN_URL" \
             --prepared-by "${{ github.actor }}" \
             --manifest "$RUNNER_TEMP/release/release-manifest.json"
 
@@ -244,13 +295,15 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.DEPLOYMENT_VERIFICATION_TOKEN || secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.manifest.outputs.release_id }}
           COMMIT_SHA: ${{ steps.commit.outputs.sha }}
+          VERIFICATION_RUN_ID: ${{ steps.evidence.outputs.verification_run_id }}
+          VERIFICATION_WORKFLOW: ${{ steps.evidence.outputs.verification_workflow }}
         run: |
           set -euo pipefail
           node scripts/release-verify.js \
             --release-id "$RELEASE_ID" \
             --sha "$COMMIT_SHA" \
-            --run-id "${{ github.run_id }}" \
-            --workflow release-deploy.yml \
+            --verification-run-id "$VERIFICATION_RUN_ID" \
+            --verification-workflow "$VERIFICATION_WORKFLOW" \
             --repo "${{ github.repository }}" \
             --require-main
 
@@ -449,13 +502,15 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.DEPLOYMENT_VERIFICATION_TOKEN || secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.release.outputs.release_id }}
           COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+          VERIFICATION_RUN_ID: ${{ needs.release.outputs.verification_run_id }}
+          VERIFICATION_WORKFLOW: ${{ needs.release.outputs.verification_workflow }}
         run: |
           set -euo pipefail
           node scripts/release-verify.js \
             --release-id "$RELEASE_ID" \
             --sha "$COMMIT_SHA" \
-            --run-id "${{ github.run_id }}" \
-            --workflow release-deploy.yml \
+            --verification-run-id "$VERIFICATION_RUN_ID" \
+            --verification-workflow "$VERIFICATION_WORKFLOW" \
             --repo "${{ github.repository }}" \
             --require-main
 

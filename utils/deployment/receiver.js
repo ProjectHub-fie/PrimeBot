@@ -21,6 +21,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { signRequest, verifyRequest, redact, secretFingerprint } = require('./auth');
 const { CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR } = require('./secrets');
+const { DEFAULT_VERIFICATION_WORKFLOWS } = require('./releaseVerifier');
 const { describeGithubVerification } = require('./config');
 const { normalizeSha, getBuildInfo } = require('../../shared/buildInfo');
 const { NODE_STATUS, ACTIVE_STATUSES } = require('./coordinator');
@@ -233,19 +234,60 @@ function createDeploymentReceiver({
         if (!releaseId || !commitSha || commitSha.length !== 40) {
             return json(res, 400, { ok: false, error: 'invalid_payload' });
         }
-        const workflowRunId = payload.workflowRunId == null ? null : Number(payload.workflowRunId);
-        if (workflowRunId != null && (!Number.isFinite(workflowRunId) || workflowRunId <= 0)) {
+        // Two ids, deliberately distinct:
+        //   - `verificationRunId` is the EVIDENCE: a run that has already
+        //     finished successfully for this commit, verified against GitHub;
+        //   - `runId` is PROVENANCE: the run that is registering right now. It
+        //     is recorded for the audit trail and NEVER asserted to be
+        //     successful, because the caller is still inside it. Passing it as
+        //     evidence is exactly the `workflow_run_not_successful:in_progress`
+        //     failure this split removes.
+        const rawVerification = payload.verificationRunId != null
+            ? payload.verificationRunId
+            : payload.workflowRunId;
+        // `Number(undefined)` is NaN, not null — an absent id must stay absent so
+        // the "no evidence" branch below can answer for it.
+        const hasVerification = rawVerification != null && String(rawVerification).trim() !== '';
+        const verificationRunId = hasVerification ? Number(rawVerification) : null;
+        if (hasVerification && (!Number.isFinite(verificationRunId) || verificationRunId <= 0)) {
             return json(res, 400, { ok: false, error: 'invalid_workflow_run_id' });
+        }
+        const registeredByRunId = payload.runId == null ? null : Number(payload.runId);
+        if (registeredByRunId != null && (!Number.isFinite(registeredByRunId) || registeredByRunId <= 0)) {
+            return json(res, 400, { ok: false, error: 'invalid_run_id' });
+        }
+        // The node owns the policy for what counts as evidence; a caller may
+        // narrow it but never widen it. An unknown workflow name is a
+        // configuration error, so say so instead of returning a generic 409.
+        const verificationWorkflows = config.verificationWorkflows || DEFAULT_VERIFICATION_WORKFLOWS;
+        if (payload.verificationWorkflow) {
+            const wanted = String(payload.verificationWorkflow).trim();
+            if (!verificationWorkflows.some(name => String(name).endsWith(wanted) || wanted.endsWith(name))) {
+                return json(res, 400, {
+                    ok: false,
+                    error: 'invalid_verification_workflow',
+                    allowed: verificationWorkflows,
+                });
+            }
         }
 
         if (testsPassed && config.verifyRelease) {
+            if (verificationRunId == null) {
+                log('warn', `refused to register ${releaseId}: no verification run`);
+                return json(res, 409, {
+                    ok: false,
+                    error: 'release_not_verified',
+                    reason: 'workflow_run_id_missing',
+                    hint: 'Pass the id of a COMPLETED successful run for this commit (a run cannot verify itself).',
+                });
+            }
             const verification = await verifier({
                 repo: config.githubRepo,
                 token: config.githubToken,
                 releaseId,
                 commitSha,
-                workflowRunId,
-                workflowFile: config.releaseWorkflow,
+                workflowRunId: verificationRunId,
+                workflowFile: verificationWorkflows,
                 diag: githubDiag,
             });
             if (!verification.ok) {
@@ -258,11 +300,14 @@ function createDeploymentReceiver({
         try {
             release = await coordinator.prepareRelease({
                 releaseId, commitSha,
-                workflowRunId,
-                workflowUrl: payload.workflowUrl || null,
+                // The stored run id is the verified evidence, so the release
+                // record always names a run GitHub confirmed.
+                workflowRunId: verificationRunId,
+                workflowUrl: payload.verificationRunUrl || payload.workflowUrl || null,
                 preparedBy: payload.preparedBy || null,
                 testsPassed,
                 manifest: payload.manifest || null,
+                registeredByRunId,
             });
         } catch (err) {
             log('warn', `release registration failed: ${err.reason || err.message}`);
@@ -275,6 +320,8 @@ function createDeploymentReceiver({
             status: release.status,
             testsPassed: release.testsPassed,
             workflowRunId: release.workflowRunId,
+            verificationRunId,
+            registeredByRunId,
         });
     }
 

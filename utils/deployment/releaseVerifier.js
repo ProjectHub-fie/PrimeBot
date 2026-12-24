@@ -111,6 +111,30 @@ async function verifyReleaseTag({ repo, token, releaseId, commitSha, api = githu
     return { ok: true, tag: tagName(releaseId) };
 }
 
+/**
+ * Workflow files whose completed runs may serve as release evidence.
+ *
+ * The evidence run is verified by the RECEIVER against GitHub, so this list is
+ * the node's policy and not the caller's: a client may pick which completed run
+ * to point at, never which workflow counts as proof.
+ */
+const DEFAULT_VERIFICATION_WORKFLOWS = Object.freeze([
+    'release-deploy.yml',
+    'primebot-tests.yml',
+    'primebot-ci.yml',
+    'tests.yml',
+]);
+
+/** Accept a single workflow file name or a list (the allowlist). */
+function workflowMatcher(workflowFile) {
+    if (!workflowFile) return null;
+    const list = (Array.isArray(workflowFile) ? workflowFile : [workflowFile])
+        .map(name => String(name || '').trim())
+        .filter(Boolean);
+    if (!list.length) return null;
+    return (runPath) => list.some(name => String(runPath).endsWith(name));
+}
+
 /** The preparation workflow run must be successful and belong to this commit. */
 async function verifyReleaseRun({
     repo, token, workflowRunId, commitSha, workflowFile = 'release-deploy.yml', api = githubJson, diag = null,
@@ -132,7 +156,8 @@ async function verifyReleaseRun({
     if (run.status !== 'completed' || run.conclusion !== 'success') {
         return { ok: false, reason: `workflow_run_not_successful:${run.conclusion || run.status}`, run: pick(run) };
     }
-    if (workflowFile && run.path && !String(run.path).endsWith(workflowFile)) {
+    const matchesWorkflow = workflowMatcher(workflowFile);
+    if (matchesWorkflow && run.path && !matchesWorkflow(run.path)) {
         return { ok: false, reason: 'workflow_run_wrong_workflow', run: pick(run) };
     }
     if (run.repository && run.repository.full_name
@@ -201,6 +226,106 @@ async function verifyDeployApproval({
     };
 }
 
+/**
+ * Pick the completed run that proves this commit passed CI.
+ *
+ * A workflow cannot verify its own run: while it is registering a release it is
+ * by definition `in_progress`, so asking GitHub "did run <this run> succeed?"
+ * can only ever answer `in_progress`. (That is the `release_not_verified —
+ * workflow_run_not_successful:in_progress` failure: the caller passed
+ * `github.run_id`.) The evidence therefore has to be a DIFFERENT, already
+ * finished run of the same commit.
+ *
+ * Rules, in order — none of them ever treats an unfinished run as proof:
+ *
+ *   1. consider only runs whose `head_sha` is exactly this commit;
+ *   2. the newest run per workflow file wins, and the newest of those overall;
+ *   3. `completed` + `success` → usable;
+ *   4. `completed` + anything else → refuse (`..._not_successful:<conclusion>`),
+ *      and never fall back to an older passing run: re-running a broken commit
+ *      must not resurrect a stale pass;
+ *   5. still queued/running → wait up to `waitMs`, then re-read GitHub once more;
+ *      if it is still unfinished, refuse with `verification_run_in_progress`.
+ */
+async function resolveVerificationRun({
+    repo, token, commitSha, workflowFiles = DEFAULT_VERIFICATION_WORKFLOWS,
+    api = githubJson, diag = null, waitMs = 0, pollMs = 5000,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.() || resolve),
+    now = () => Date.now(),
+}) {
+    const sha = normalizeSha(commitSha);
+    if (!token) return { ok: false, reason: 'github_token_unconfigured' };
+    if (!repo || !repo.includes('/')) return { ok: false, reason: 'github_repo_unconfigured' };
+    if (!sha) return { ok: false, reason: 'invalid_commit_sha' };
+    const files = (Array.isArray(workflowFiles) ? workflowFiles : [workflowFiles])
+        .map(name => String(name || '').trim())
+        .filter(Boolean);
+    if (!files.length) return { ok: false, reason: 'no_verification_workflow_configured' };
+
+    const deadline = now() + Math.max(0, Number(waitMs) || 0);
+    for (;;) {
+        const candidates = [];
+        for (const file of files) {
+            const res = await api(
+                `/repos/${repo}/actions/workflows/${encodeURIComponent(file)}/runs?head_sha=${sha}&per_page=50`,
+                token,
+                { diag, check: 'verification_runs' },
+            );
+            if (!res.ok || !res.body) continue;
+            for (const run of Array.isArray(res.body.workflow_runs) ? res.body.workflow_runs : []) {
+                if (normalizeSha(run.head_sha) !== sha) continue;
+                candidates.push({ ...run, __workflow: file });
+            }
+        }
+        if (!candidates.length) {
+            return {
+                ok: false,
+                reason: 'no_verification_run_for_sha',
+                detail: `no run of ${files.join(', ')} exists for ${sha.slice(0, 12)}`,
+                hint: `Create one first: gh workflow run ${files[files.length - 1]} --ref ${sha}`
+                    + ' (or wait for the push-triggered CI run to finish), then dispatch this workflow again.',
+            };
+        }
+        candidates.sort((a, b) => {
+            const left = String(a.run_started_at || a.created_at || '');
+            const right = String(b.run_started_at || b.created_at || '');
+            if (left !== right) return right.localeCompare(left);
+            return Number(b.id) - Number(a.id);
+        });
+        const newest = candidates[0];
+        const id = Number(newest.id);
+        if (newest.status === 'completed') {
+            if (newest.conclusion === 'success') {
+                return {
+                    ok: true,
+                    runId: id,
+                    workflow: newest.__workflow,
+                    run: pick(newest),
+                };
+            }
+            return {
+                ok: false,
+                reason: `verification_run_not_successful:${newest.conclusion || 'unknown'}`,
+                runId: id,
+                run: pick(newest),
+                detail: `${newest.__workflow} run ${id} concluded ${newest.conclusion || 'unknown'} for ${sha.slice(0, 12)}`,
+            };
+        }
+        // Unfinished. Wait for it, but never report success from it.
+        if (now() >= deadline) {
+            return {
+                ok: false,
+                reason: 'verification_run_in_progress',
+                runId: id,
+                run: pick(newest),
+                detail: `${newest.__workflow} run ${id} is still ${newest.status} for ${sha.slice(0, 12)}`,
+                hint: 'A run cannot verify itself. Wait for it to finish, then dispatch this workflow again.',
+            };
+        }
+        await sleep(Math.min(pollMs, Math.max(0, deadline - now())));
+    }
+}
+
 /** Both checks, tag first (it fails fastest). */
 async function verifyRelease({ repo, token, releaseId, commitSha, workflowRunId, workflowFile, api, diag }) {
     const tag = await verifyReleaseTag({ repo, token, releaseId, commitSha, api, diag });
@@ -217,6 +342,10 @@ function pick(run) {
         path: run.path,
         headSha: run.head_sha,
         conclusion: run.conclusion,
+        // The remaining fields are diagnostic only: which workflow produced the
+        // evidence, and where a human can read it.
+        status: run.status,
+        workflow: run.__workflow || (run.path ? String(run.path).split('/').pop() : null),
         htmlUrl: run.html_url,
         createdAt: run.created_at,
     };
@@ -224,5 +353,6 @@ function pick(run) {
 
 module.exports = {
     verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval,
+    resolveVerificationRun, workflowMatcher, DEFAULT_VERIFICATION_WORKFLOWS,
     githubJson, githubStatusHint, pick, tagName,
 };

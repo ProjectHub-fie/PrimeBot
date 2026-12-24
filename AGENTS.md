@@ -3441,6 +3441,24 @@ the environment copy cannot fix RELEASE; it can never see it.
 - Fingerprints (and the identity payload) are 8 hex chars, presence booleans and
   variable names — never a value, never a full hash. Rotation is manual and
   documented in `docs/DEPLOYMENT.md` ("Rotating both secrets").
+- **A run cannot verify itself (the `release_not_verified … in_progress` bug).**
+  RELEASE used to pass `github.run_id` — the run doing the registering — as the
+  run that must already have concluded success. That run is still running, so
+  GitHub could only answer `in_progress` and registration could never succeed.
+  The ids are now separate: `verificationRunId` is the EVIDENCE (a different run
+  that already finished successfully for the same commit; the only thing the
+  node verifies), `runId` is PROVENANCE (recorded in the audit detail, never
+  asserted). `deploy-control.js resolve-run` picks the newest run for the commit
+  among `DEPLOYMENT_VERIFICATION_WORKFLOWS` (default
+  `release-deploy.yml,primebot-tests.yml,primebot-ci.yml,tests.yml`), waits for
+  an in-flight one, and **never** falls back to an older pass when the newest run
+  failed. The receiver re-verifies conclusion + `head_sha` + repository + the
+  workflow allowlist itself, so a caller chooses which completed run to point at,
+  never whether an unfinished one counts. `primebot-tests.yml` is
+  dispatch-only and `.github/workflows/Pb_test` has no `.yml` extension (so it
+  never runs) — a commit therefore needs one dispatched CI run before it can be
+  released. `tests/releasePreparationEvidence.test.js` pins in_progress /
+  completed-success / completed-failure / missing id / wrong SHA / wrong repo.
 - **The rollout accepts the control secret too**: `/deploy/prepare` and
   `/deploy/release` verify `DEPLOYMENT_CONTROL_SECRET` only (holding the deploy
   secret can never register a release), while `/deploy/approve` and `/deploy`

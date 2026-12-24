@@ -30,6 +30,9 @@ const {
     fingerprint: secretFingerprint, inspect, CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
 } = require('../utils/deployment/secrets');
 const { auditSecretSources } = require('../utils/deployment/envSources');
+const {
+    resolveVerificationRun, DEFAULT_VERIFICATION_WORKFLOWS,
+} = require('../utils/deployment/releaseVerifier');
 
 const TIMEOUT_MS = 20_000;
 
@@ -612,6 +615,55 @@ async function main() {
     const releaseId = requireArg(args, 'release-id');
     const sha = requireArg(args, 'sha').toLowerCase();
 
+    if (command === 'resolve-run') {
+        // Find the completed run that proves this commit passed CI. This is the
+        // step that makes registration possible at all: a workflow that queries
+        // its OWN run id can only ever hear `in_progress`.
+        const targetSha = String(args.sha || process.env.GITHUB_SHA || '').toLowerCase();
+        if (!/^[0-9a-f]{40}$/.test(targetSha)) fail('--sha must be a full 40-character commit SHA');
+        const deploymentConfig = require('../utils/deployment/config').resolveDeploymentConfig(process.env);
+        const repo = String(args.repo || deploymentConfig.githubRepo || process.env.GITHUB_REPOSITORY || '');
+        const token = String(args.token || deploymentConfig.githubToken || '');
+        if (!repo.includes('/')) fail('--repo must be owner/name');
+        if (!token) {
+            warn('no GitHub token configured (DEPLOYMENT_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN), so no run can'
+                + ' be verified. Registration will be refused by the fleet.');
+            return;
+        }
+        const workflows = args.workflows
+            ? String(args.workflows).split(',').map(name => name.trim()).filter(Boolean)
+            : DEFAULT_VERIFICATION_WORKFLOWS;
+        const waitMs = args['wait-ms'] == null ? 0 : Number(args['wait-ms']);
+        const pollMs = args['poll-ms'] == null ? 15000 : Number(args['poll-ms']);
+
+        console.log(`commit:    ${targetSha}`);
+        console.log(`repository: ${repo}`);
+        console.log(`candidate workflows: ${workflows.join(', ')}`);
+        const resolved = await resolveVerificationRun({
+            repo, token, commitSha: targetSha, workflowFiles: workflows, waitMs, pollMs,
+        });
+        if (!resolved.ok) {
+            console.log(`verification run: NOT AVAILABLE (${resolved.reason})`);
+            if (resolved.detail) console.log(`detail: ${resolved.detail}`);
+            if (resolved.hint) console.log(`next:   ${resolved.hint}`);
+            fail(`cannot prove ${targetSha.slice(0, 12)} passed CI: ${resolved.reason}`);
+        }
+        console.log(`verification run: ${resolved.runId} (${resolved.workflow}, ${resolved.run.conclusion})`);
+        console.log(`url: ${resolved.run.htmlUrl || ''}`.trimEnd());
+        const outputLines = [
+            `verification_run_id=${resolved.runId}`,
+            `verification_workflow=${resolved.workflow}`,
+            `verification_run_url=${resolved.run.htmlUrl || ''}`,
+        ];
+        const outputFile = args.output || process.env.GITHUB_OUTPUT;
+        if (outputFile && outputFile !== true) {
+            fs.appendFileSync(String(outputFile), `${outputLines.join('\n')}\n`);
+        } else {
+            for (const line of outputLines) console.log(line);
+        }
+        return;
+    }
+
     if (command === 'prepare') {
         // `--optional` is only used to record a failed preparation, which must
         // not itself fail the run when the registry is not configured. The
@@ -641,10 +693,31 @@ async function main() {
                 fail(`cannot read manifest ${args.manifest}: ${err.message}`);
             }
         }
+        // Evidence and provenance are different facts:
+        //   --verification-run-id  a COMPLETED successful run for this commit
+        //                          (the only thing the node verifies);
+        //   --run-id               the run doing the registering (still inside
+        //                          itself, so it can never be evidence).
+        // `--verification-run-id` falls back to `--run-id` only so an older
+        // invocation keeps its old meaning instead of silently sending nothing.
+        const verificationRunId = args['verification-run-id']
+            ? Number(args['verification-run-id'])
+            : (args['run-id'] ? Number(args['run-id'])
+                : (manifest && (manifest.verificationRunId || manifest.workflowRunId)) || null);
+        const registeredByRunId = args['run-id']
+            ? Number(args['run-id'])
+            : (Number(process.env.GITHUB_RUN_ID) || null);
+        if (verificationRunId != null && verificationRunId === registeredByRunId) {
+            warn('the verification run is this very run — a workflow cannot verify itself.'
+                + ' Resolve a COMPLETED run for this commit instead (deploy-control.js resolve-run).');
+        }
         const payload = {
             releaseId,
             commitSha: sha,
-            workflowRunId: args['run-id'] ? Number(args['run-id']) : (manifest && manifest.workflowRunId) || null,
+            verificationRunId,
+            verificationWorkflow: args['verification-workflow'] ? String(args['verification-workflow']) : null,
+            verificationRunUrl: args['verification-run-url'] || null,
+            runId: registeredByRunId,
             workflowUrl: args['run-url'] || null,
             preparedBy: args['prepared-by'] || process.env.GITHUB_ACTOR || null,
             testsPassed: !failed,
@@ -677,7 +750,9 @@ async function main() {
             fail(`no control host accepted the registration:\n  ${failures.join('\n  ')}`);
         }
         const { base, result } = registered;
-        console.log(`registered ${releaseId} as ${result.body.status} for ${sha} via ${base}`);
+        console.log(`registered ${releaseId} as ${result.body.status} for ${sha} via ${base}`
+            + ` (evidence run ${result.body.verificationRunId || verificationRunId || 'none'}`
+            + `, registered by ${registeredByRunId || 'unknown'})`);
         if (result.body.status !== 'READY' && !failed) fail(`release ${releaseId} is ${result.body.status}, not READY`);
         return;
     }
