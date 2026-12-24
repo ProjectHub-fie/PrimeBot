@@ -340,20 +340,23 @@ test('a short secret is rejected before any request', async () => {
 
 // ── Fallback behaviour when a host cannot answer the probe ────────────────
 
-test('a node without the fingerprint scheme is not treated as a mismatch', async () => {
-    // Half-upgraded fleet: the signed call must still be attempted, exactly as
-    // before, so an identity probe can never block a legitimate registration.
+test('a node that omits the fingerprint scheme is still compared, not skipped', async () => {
+    // Half-upgraded fleet: a pre-#193 receiver publishes the fingerprint but not
+    // the algorithm field. It must still be READ (skipping it made the preflight
+    // blind on exactly the hosts being upgraded) while never BLOCKING a
+    // matching value — and a mismatch is caught before a doomed signed request.
     const receiver = await stub({ identitySecret: NODE_SECRET, legacyIdentity: true });
     try {
         const ok = await cli([...PREPARE, '--url', receiver.url], { DEPLOYMENT_CONTROL_SECRET: NODE_SECRET });
         assert.equal(ok.code, 0, ok.stderr);
-        assert.equal(receiver.prepareCalls(), 1);
+        assert.equal(receiver.prepareCalls(), 1, 'a matching legacy node still registers');
 
         const wrong = await cli([...PREPARE, '--url', receiver.url], { DEPLOYMENT_CONTROL_SECRET: REPO_SECRET });
         assert.notEqual(wrong.code, 0);
-        assert.match(wrong.stderr, /bad_signature/, 'the receiver, not the probe, decides');
-        assert.match(wrong.stderr, /local fingerprint [0-9a-f]{8}/);
-        assert.match(wrong.stderr, /DEPLOYMENT_WEBHOOK_SECRET/);
+        assert.equal(receiver.prepareCalls(), 1, 'no request certain to 401 was sent');
+        assert.match(wrong.stderr, /secret mismatch/);
+        assert.match(wrong.stderr, /GitHub \(this job\): DEPLOYMENT_CONTROL_SECRET fingerprint [0-9a-f]{8}/);
+        assert.match(wrong.stderr, new RegExp(`fingerprint ${secrets.fingerprint(NODE_SECRET)}`));
         assertNoSecretLeak(wrong, REPO_SECRET, NODE_SECRET);
     } finally {
         await receiver.close();

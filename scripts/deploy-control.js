@@ -94,6 +94,16 @@ function controlUrls(raw) {
  * endpoint or does not declare the fingerprint scheme — in that case the
  * signed call decides, exactly as before.
  */
+/**
+ * Read `/deploy/identity`, tolerating older receivers.
+ *
+ * A node that predates the fingerprint-algorithm field still publishes the
+ * fingerprint itself, and that is the value an operator needs: refusing to read
+ * it would make `compare` blind on exactly the fleet that is being upgraded. So
+ * a MISSING `fingerprintAlgorithm` is accepted (the constant has never changed)
+ * and flagged as `legacyIdentity`; a DIFFERENT one is not, because comparing two
+ * different digest schemes is how a false MATCH would happen.
+ */
 async function readIdentity(base) {
     try {
         const res = await fetch(`${base}/deploy/identity`, {
@@ -102,8 +112,13 @@ async function readIdentity(base) {
         });
         if (!res.ok) return null;
         const body = await res.json();
-        if (!body || body.fingerprintAlgorithm !== 'sha256:8') return null;
-        return body;
+        if (!body || typeof body !== 'object') return null;
+        if (body.fingerprintAlgorithm && body.fingerprintAlgorithm !== 'sha256:8') return null;
+        const legacyIdentity = !body.fingerprintAlgorithm;
+        // A payload with neither a fingerprint nor a node id is not an identity
+        // document (a proxy error page, an HTML 200) — never compare against it.
+        if (!body.controlSecretFingerprint && !body.node && !body.nodeId && !body.role) return null;
+        return { ...body, legacyIdentity };
     } catch {
         return null;
     }
@@ -530,8 +545,9 @@ async function main() {
             const nodeFingerprint = identity.controlSecretFingerprint || null;
             const nodeVariable = identity.controlSecretSource || 'unknown';
             const mode = identity.credentialMode || 'unknown';
-            console.log(`receiver       ${base} (${identity.nodeId || identity.role || '?'}): `
-                + `${nodeVariable} fingerprint ${nodeFingerprint || 'none'} · mode ${mode}`);
+            console.log(`receiver       ${base} (${identity.nodeId || identity.node || identity.role || '?'}): `
+                + `${nodeVariable} fingerprint ${nodeFingerprint || 'none'} · mode ${mode}`
+                + (identity.legacyIdentity ? ' · pre-fingerprintAlgorithm build' : ''));
             compared += 1;
             if (controlResolved.usable && nodeFingerprint && nodeFingerprint !== controlResolved.fingerprint) {
                 mismatched += 1;
