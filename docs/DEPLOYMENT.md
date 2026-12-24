@@ -318,6 +318,24 @@ it tags anything:
    candidate would be the current run and RELEASE would spend the whole timeout
    waiting for itself.
 
+**Two different failures, two different words.** A read that fails is never
+evidence that a run is absent:
+
+| reason | means | what to do |
+| --- | --- | --- |
+| `github_verification_unavailable:401` | GitHub rejected the token | replace `DEPLOYMENT_VERIFICATION_TOKEN` / the node token |
+| `github_verification_unavailable:403` | the token lacks `actions:read` (or SSO is not authorized) | grant the scope or authorize the org |
+| `github_verification_unavailable:404` | the token cannot see this repository | check the repo name and the token's access |
+| `github_verification_unavailable:5xx` / `:0` | GitHub is failing, or the network is | retry; nothing was registered |
+| `no_verification_run_for_sha` | GitHub **answered**, and no run of the commit exists | create one (see above) |
+
+`no_verification_run_for_sha` is only reported when GitHub actually returned run
+data. A single workflow answering `404` is tolerated when another answered — the
+default allowlist names CI files a repository may not have, so a missing file
+never fails the resolution. A `401`/`403` on any workflow wins over partial data,
+because being blind for one workflow means "the run does not exist" cannot be
+claimed.
+
 The node re-verifies the id it is handed (conclusion, `head_sha`, repository,
 workflow allowlist), so a caller can choose *which* completed run to point at but
 never *whether* an unfinished run counts. An in-progress run is never accepted
@@ -328,7 +346,7 @@ it can be released. `primebot-tests.yml` is `workflow_dispatch`-only, so run it
 for the commit first:
 
 ```bash
-gh workflow run primebot-tests.yml --ref main     # or --ref <sha>
+gh workflow run primebot-tests.yml --ref main     # `--ref` is a branch or tag, never a SHA
 gh run list --workflow primebot-tests.yml --limit 1
 gh workflow run release-deploy.yml --ref main
 ```
