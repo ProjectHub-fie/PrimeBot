@@ -3413,12 +3413,18 @@ the actual production failure (`GitHub 8a80e3d8`, node `707e482a`). **Keep
 `DEPLOYMENT_CONTROL_SECRET` at the repository level and nowhere else.** Rotating
 the environment copy cannot fix RELEASE; it can never see it.
 
-- **The receiver falls back to `DEPLOYMENT_WEBHOOK_SECRET` when its control secret
-  is unset**, so a node without `DEPLOYMENT_CONTROL_SECRET` verifies with a
-  different key while looking perfectly configured. `credentialMode` in
-  `/deploy/identity` and the startup log now say `webhook_fallback` explicitly;
-  a control secret that is present-but-blank is a **startup problem** (receiver
-  refuses to start) instead of a silent fallback.
+- **There is NO fallback between the two secrets.** `DEPLOYMENT_CONTROL_SECRET`
+  signs `/deploy/prepare` + `/deploy/release`; `DEPLOYMENT_WEBHOOK_SECRET` signs
+  `/deploy/approve` + `/deploy`. A receiver without a usable control secret
+  **refuses to start** (`config.enabled = false`, with a `problem`), because the
+  old fallback made it verify registration with the deploy secret while looking
+  configured — and `/deploy/identity` then published *that* secret's fingerprint
+  as `controlSecretFingerprint`, a value no restart or rotation could ever
+  change. That was the "stale fingerprint" outage. `resolveControlSecret()` has
+  no fallback parameter at all; `tests/deploymentControlSecretContract.test.js`
+  statically fails if `controlSecret ||` or `fallbackVar` reappears anywhere on
+  the control path. Same value on both variables still works but reports
+  `credentialMode: 'shared_secret'` plus a warning.
 - **One canonicalizer + one fingerprint**, `utils/deployment/secrets.js`
   (`canonicalize` = trim, `fingerprint` = SHA-256/8 hex). `auth.js` delegates to
   it, so the signer, the verifier and the diagnostics can never disagree. Never
@@ -3435,7 +3441,31 @@ the environment copy cannot fix RELEASE; it can never see it.
 - Fingerprints (and the identity payload) are 8 hex chars, presence booleans and
   variable names — never a value, never a full hash. Rotation is manual and
   documented in `docs/DEPLOYMENT.md` ("Rotating both secrets").
-- Tests: `tests/deploymentSecretDiagnostics.test.js` (17) covers matching,
+- **The rollout accepts the control secret too**: `/deploy/prepare` and
+  `/deploy/release` verify `DEPLOYMENT_CONTROL_SECRET` only (holding the deploy
+  secret can never register a release), while `/deploy/approve` and `/deploy`
+  accept control-then-deploy via `rolloutCredentials()`, so one value can drive
+  the whole pipeline. `deploy-control.js approve|deploy` signs with the control
+  secret when usable and prints which variable signed.
+- **Normalization is already shared — do not "fix" a padded secret.** `fingerprint()`,
+  the HMAC key and `redact()` all use `secrets.canonicalize()` (`trim()`), and
+  `auth.js` imports it instead of trimming itself. A trailing newline therefore
+  yields the SAME fingerprint and the SAME HMAC key; a reported mismatch means the
+  values genuinely differ (or came from a different scope). `fingerprint` prints
+  `control issues: trimmed_whitespace` when padding exists, and a `401` returns the
+  node's verifying `{variable, fingerprint}` so both sides land in one run log.
+- **`deploy-control.js compare --url …` is the bad_signature triage**: it prints the
+  fingerprint this job signs with, each receiver's verifying fingerprint + mode, and
+  a `MISMATCH` verdict naming the exact entry to fix (the **repository** secret, plus
+  deleting the `production` Environment duplicate that can shadow only for jobs that
+  declare that environment). Read-only: no signature, no registration, no values.
+  `GET /deploy/identity` also publishes `signing.control` / `signing.rollout`
+  (variable → endpoints → 8-char fingerprint), so the node answers "which secret
+  authenticates what" itself. `GITHUB_TOKEN` is irrelevant here: it only signs the
+  GitHub REST verification that runs after the HMAC is accepted.
+- Tests: `tests/deploymentControlSecretContract.test.js` (11) pins one variable
+  per capability, fail-fast, no fallback, UTF-8 SHA-256/8 fingerprints and the
+  four required secret cases. `tests/deploymentSecretDiagnostics.test.js` (17) covers matching,
   mismatch-without-request, missing, short, whitespace/CRLF, fallback, precedence,
   legacy identity payloads and the no-leak rule.
 

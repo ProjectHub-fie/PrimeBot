@@ -63,9 +63,9 @@ async function stub({ identitySecret = NODE_SECRET, mode = 'dual_secret', legacy
                     ok: true,
                     nodeId: 'sn1',
                     role: 'sn1',
-                    controlSecretSource: mode === 'webhook_fallback'
+                    controlSecretSource: mode === 'legacy_fallback'
                         ? 'DEPLOYMENT_WEBHOOK_SECRET' : 'DEPLOYMENT_CONTROL_SECRET',
-                    controlSecretPresent: mode !== 'webhook_fallback',
+                    controlSecretPresent: mode !== 'legacy_fallback',
                     webhookSecretPresent: true,
                     controlSecretFingerprint: identitySecret ? secrets.fingerprint(identitySecret) : null,
                     webhookSecretFingerprint: secrets.fingerprint(WEBHOOK_SECRET),
@@ -178,43 +178,42 @@ test('secret precedence: explicit control secret wins over the webhook fallback'
     assert.equal(dual.fingerprint, secrets.fingerprint(CONTROL));
 });
 
-test('a blank control secret falls back to the webhook secret and says so', () => {
-    const fallback = secrets.resolveSecret(
+test('the control secret has no fallback — blank or absent is a configuration error', () => {
+    // The deploy secret is present and usable, and is still NOT used: one
+    // variable per capability, or a 401 becomes unexplainable.
+    const blank = secrets.resolveControlSecret(
         { DEPLOYMENT_CONTROL_SECRET: '   ', DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK_SECRET },
-        'DEPLOYMENT_CONTROL_SECRET',
-        { fallbackVar: 'DEPLOYMENT_WEBHOOK_SECRET' },
     );
-    assert.equal(fallback.source, 'DEPLOYMENT_WEBHOOK_SECRET');
-    assert.equal(fallback.fallback, true);
-    assert.equal(fallback.present, false);
-    assert.equal(fallback.fingerprint, secrets.fingerprint(WEBHOOK_SECRET));
-    assert.ok(fallback.issues.includes('blank'), 'the blank preferred variable is still reported');
-    assert.equal(secrets.credentialMode(fallback), 'webhook_fallback');
+    assert.equal(blank.present, false);
+    assert.equal(blank.fallback, false, 'never a fallback');
+    assert.equal(blank.source, 'DEPLOYMENT_CONTROL_SECRET', 'the source never changes variable');
+    assert.equal(blank.fingerprint, null);
+    assert.ok(blank.issues.includes('blank'), 'the blank variable is reported as blank');
+    assert.equal(blank.usable, false);
 
-    // Both absent: unusable, and the caller can say exactly what is missing.
-    const both = secrets.resolveSecret({}, 'DEPLOYMENT_CONTROL_SECRET', { fallbackVar: 'DEPLOYMENT_WEBHOOK_SECRET' });
-    assert.equal(both.usable, false);
-    assert.ok(both.issues.includes('missing'));
-    assert.ok(both.issues.includes('fallback_missing'));
-    assert.equal(both.fingerprint, null);
+    const absent = secrets.resolveControlSecret({ DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK_SECRET });
+    assert.equal(absent.usable, false);
+    assert.ok(absent.issues.includes('missing'));
+    assert.equal(absent.fingerprint, null);
+    assert.equal(secrets.credentialMode(absent, secrets.resolveSecret(
+        { DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK_SECRET }, 'DEPLOYMENT_WEBHOOK_SECRET')), 'unconfigured');
 });
 
-test('the receiver config names a blank control secret instead of silently falling back', () => {
-    const fallbackConfig = resolveDeploymentConfig({
+test('the receiver fails fast without a control secret and never borrows the deploy secret', () => {
+    const webhookOnly = resolveDeploymentConfig({
         DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1', DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK_SECRET,
     });
-    assert.equal(fallbackConfig.enabled, true);
-    assert.equal(fallbackConfig.credentialMode, 'webhook_fallback');
-    assert.equal(fallbackConfig.controlSecretSource, 'DEPLOYMENT_WEBHOOK_SECRET');
-    assert.equal(fallbackConfig.controlSecretPresent, false);
-    assert.equal(fallbackConfig.warnings.length, 1);
+    assert.equal(webhookOnly.enabled, false, 'no control secret means no receiver');
+    assert.equal(webhookOnly.controlSecret, '', 'never the webhook secret');
+    assert.equal(webhookOnly.credentialMode, 'unconfigured');
+    assert.ok(webhookOnly.problems.some((p) => /DEPLOYMENT_CONTROL_SECRET is required/.test(p)));
 
     const blankConfig = resolveDeploymentConfig({
         DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1',
         DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK_SECRET, DEPLOYMENT_CONTROL_SECRET: '   ',
     });
     assert.equal(blankConfig.enabled, false, 'a blank control secret is a configuration error');
-    assert.ok(blankConfig.problems.some((p) => /DEPLOYMENT_CONTROL_SECRET is set but is blank/.test(p)));
+    assert.ok(blankConfig.problems.some((p) => /DEPLOYMENT_CONTROL_SECRET is required/.test(p)));
 
     const dualConfig = resolveDeploymentConfig({
         DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1',
@@ -224,6 +223,16 @@ test('the receiver config names a blank control secret instead of silently falli
     assert.equal(dualConfig.credentialMode, 'dual_secret');
     assert.equal(dualConfig.controlSecretPresent, true);
     assert.deepEqual(dualConfig.warnings, []);
+
+    // The same value on both sides works, but is reported as the weaker layout.
+    const shared = resolveDeploymentConfig({
+        DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1',
+        DEPLOYMENT_WEBHOOK_SECRET: CONTROL, DEPLOYMENT_CONTROL_SECRET: CONTROL,
+    });
+    assert.equal(shared.enabled, true);
+    assert.equal(shared.credentialMode, 'shared_secret');
+    assert.equal(shared.warnings.length, 1);
+    assert.match(shared.warnings[0], /same value/);
 });
 
 // ── End-to-end: matching secret authenticates ─────────────────────────────
@@ -277,18 +286,19 @@ test('a different secret fails with both sources and fingerprints, before signin
     }
 });
 
-test('the production case: node on the webhook fallback is named as a fallback', async () => {
-    // SN1 has no DEPLOYMENT_CONTROL_SECRET → it verifies with the webhook
-    // secret. RELEASE signs with the repository control secret. This is the
-    // exact 8a80e3d8-vs-707e482a failure.
-    const receiver = await stub({ identitySecret: WEBHOOK_SECRET, mode: 'webhook_fallback' });
+test('a node still running the old fallback build is flagged as such', async () => {
+    // An un-upgraded SN1 verifies registration with the webhook secret, so the
+    // fingerprint it publishes is that secret's and never changes — the exact
+    // 8a80e3d8-vs-707e482a confusion. The client must name the stale build
+    // rather than let it look like a wrong control secret.
+    const receiver = await stub({ identitySecret: WEBHOOK_SECRET, mode: 'legacy_fallback' });
     try {
         const out = await cli([...PREPARE, '--url', receiver.url], {
             DEPLOYMENT_CONTROL_SECRET: REPO_SECRET,
         });
         assert.notEqual(out.code, 0);
         assert.equal(receiver.prepareCalls(), 0);
-        assert.match(out.stderr, /DEPLOYMENT_WEBHOOK_SECRET \(fallback — DEPLOYMENT_CONTROL_SECRET is unset on the node\)/);
+        assert.match(out.stderr, /DEPLOYMENT_WEBHOOK_SECRET — this node still runs a build that falls back/);
         assert.match(out.stderr, new RegExp(secrets.fingerprint(WEBHOOK_SECRET)));
         assertNoSecretLeak(out, REPO_SECRET, WEBHOOK_SECRET);
     } finally {
@@ -306,7 +316,7 @@ test('a missing secret is a configuration error, not a 401', async () => {
         });
         assert.notEqual(out.code, 0);
         assert.match(out.stderr, /DEPLOYMENT_CONTROL_SECRET is missing or shorter than 16 characters/);
-        assert.match(out.stderr, /no usable DEPLOYMENT_WEBHOOK_SECRET to fall back to/);
+        assert.match(out.stderr, /there is no fallback: DEPLOYMENT_WEBHOOK_SECRET signs approval\/rollout, never registration/);
         assert.equal(out.stderr.includes('bad_signature'), false, 'not misreported as a signature failure');
         assert.equal(receiver.prepareCalls(), 0);
     } finally {
@@ -330,20 +340,23 @@ test('a short secret is rejected before any request', async () => {
 
 // ── Fallback behaviour when a host cannot answer the probe ────────────────
 
-test('a node without the fingerprint scheme is not treated as a mismatch', async () => {
-    // Half-upgraded fleet: the signed call must still be attempted, exactly as
-    // before, so an identity probe can never block a legitimate registration.
+test('a node that omits the fingerprint scheme is still compared, not skipped', async () => {
+    // Half-upgraded fleet: a pre-#193 receiver publishes the fingerprint but not
+    // the algorithm field. It must still be READ (skipping it made the preflight
+    // blind on exactly the hosts being upgraded) while never BLOCKING a
+    // matching value — and a mismatch is caught before a doomed signed request.
     const receiver = await stub({ identitySecret: NODE_SECRET, legacyIdentity: true });
     try {
         const ok = await cli([...PREPARE, '--url', receiver.url], { DEPLOYMENT_CONTROL_SECRET: NODE_SECRET });
         assert.equal(ok.code, 0, ok.stderr);
-        assert.equal(receiver.prepareCalls(), 1);
+        assert.equal(receiver.prepareCalls(), 1, 'a matching legacy node still registers');
 
         const wrong = await cli([...PREPARE, '--url', receiver.url], { DEPLOYMENT_CONTROL_SECRET: REPO_SECRET });
         assert.notEqual(wrong.code, 0);
-        assert.match(wrong.stderr, /bad_signature/, 'the receiver, not the probe, decides');
-        assert.match(wrong.stderr, /local fingerprint [0-9a-f]{8}/);
-        assert.match(wrong.stderr, /DEPLOYMENT_WEBHOOK_SECRET/);
+        assert.equal(receiver.prepareCalls(), 1, 'no request certain to 401 was sent');
+        assert.match(wrong.stderr, /secret mismatch/);
+        assert.match(wrong.stderr, /GitHub \(this job\): DEPLOYMENT_CONTROL_SECRET fingerprint [0-9a-f]{8}/);
+        assert.match(wrong.stderr, new RegExp(`fingerprint ${secrets.fingerprint(NODE_SECRET)}`));
         assertNoSecretLeak(wrong, REPO_SECRET, NODE_SECRET);
     } finally {
         await receiver.close();
@@ -376,12 +389,13 @@ test('fingerprint names the source and an 8-char fingerprint, never a value', as
     assert.match(dual.stdout, /mode: dual_secret/);
     assertNoSecretLeak(dual, REPO_SECRET, WEBHOOK_SECRET);
 
-    const fallback = await cli(['fingerprint'], { DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK_SECRET });
-    assert.equal(fallback.code, 0, fallback.stderr);
-    assert.match(fallback.stdout, /control: DEPLOYMENT_WEBHOOK_SECRET \(fallback\)/);
-    assert.match(fallback.stdout, /mode: webhook_fallback/);
-    assert.match(fallback.stderr, /REPOSITORY secret/, 'warns about the repository-vs-environment scope');
-    assert.equal(fallback.stderr.includes('mode'), false, 'the warning is on stderr, the reading on stdout');
+    // A webhook secret alone is NOT a control secret: the reading says nothing is
+    // configured and the mode says so, instead of silently reporting the
+    // webhook fingerprint as the control one.
+    const missing = await cli(['fingerprint'], { DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK_SECRET });
+    assert.match(missing.stdout, /control: DEPLOYMENT_CONTROL_SECRET is not set/);
+    assert.match(missing.stdout, /mode: unconfigured/);
+    assert.match(missing.stderr, /REPOSITORY secret/, 'warns about the repository-vs-environment scope');
 });
 
 test('fingerprint --expect-control fails when the job cannot see the control secret', async () => {

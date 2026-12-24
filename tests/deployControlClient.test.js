@@ -168,9 +168,10 @@ test('check-secret proves a matching secret without registering anything', async
     try {
         const out = await cli(['check-secret', '--url', receiver.url]);
         assert.equal(out.code, 0, out.stderr);
-        assert.match(out.stdout, /secret matches/);
+        assert.match(out.stdout, /DEPLOYMENT_CONTROL_SECRET matches/);
         assert.equal(seen.method, 'GET');
-        assert.match(seen.url, /\/deploy\/release\?releaseId=__secret_check__/);
+        // A release id that can never exist: real ids are `<sha12>-r<run>`.
+        assert.match(seen.url, /\/deploy\/release\?releaseId=__secret_check_nonexistent__/);
     } finally {
         await receiver.close();
     }
@@ -181,7 +182,7 @@ test('check-secret reports a mismatch and never prints the secret', async () => 
     try {
         const out = await cli(['check-secret', '--url', receiver.url]);
         assert.notEqual(out.code, 0);
-        assert.match(out.stdout, /secret does NOT match/);
+        assert.match(out.stdout, /DEPLOYMENT_CONTROL_SECRET does NOT match/);
         assert.equal(out.stdout.includes(SECRET), false);
         assert.equal(out.stderr.includes(SECRET), false);
     } finally {

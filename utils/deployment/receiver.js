@@ -20,6 +20,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const { signRequest, verifyRequest, redact, secretFingerprint } = require('./auth');
+const { CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR } = require('./secrets');
 const { describeGithubVerification } = require('./config');
 const { normalizeSha, getBuildInfo } = require('../../shared/buildInfo');
 const { NODE_STATUS, ACTIVE_STATUSES } = require('./coordinator');
@@ -102,6 +103,26 @@ function createDeploymentReceiver({
         log('warn', `github verification ${check}: failed (${detail})`);
     };
 
+    /**
+     * Credentials accepted on the rollout endpoints (`/deploy/approve`,
+     * `/deploy`).
+     *
+     * The control secret comes first so a single value can drive registration
+     * AND the rollout, which is what an operator wants when only one secret is
+     * configured correctly. The deploy secret stays accepted, so an existing
+     * two-secret deployment keeps working unchanged.
+     *
+     * The reverse is NOT true: `/deploy/prepare` and `/deploy/release` verify the
+     * control secret only, so holding the rollout credential still cannot
+     * register a release.
+     */
+    function rolloutCredentials() {
+        return [
+            { variable: CONTROL_SECRET_VAR, value: config.controlSecret },
+            { variable: WEBHOOK_SECRET_VAR, value: config.secret },
+        ];
+    }
+
     function authenticate(req, body, secret = config.secret) {
         return verifyRequest({
             secret,
@@ -130,7 +151,7 @@ function createDeploymentReceiver({
      * nonce so a captured request cannot be replayed. Returns either a payload
      * or the response that was already sent.
      */
-    async function authorize(req, res, secret) {
+    async function authorize(req, res, candidates) {
         let body;
         try {
             body = await readBody(req);
@@ -138,10 +159,44 @@ function createDeploymentReceiver({
             json(res, 413, { ok: false, error: err.reason || 'body_unreadable' });
             return { ok: false };
         }
-        const auth = authenticate(req, body, secret);
-        if (!auth.ok) {
-            log('warn', `rejected request: ${auth.reason}`);
-            json(res, 401, { ok: false, error: auth.reason });
+        // Several credentials may be acceptable on one endpoint (the rollout
+        // path accepts the control secret so one value can drive the whole
+        // pipeline). A variable that is not configured cannot verify anything,
+        // so it never narrows or widens the decision — it is skipped.
+        const list = (Array.isArray(candidates) ? candidates : [candidates])
+            .filter((c) => c && c.value)
+            .map((c) => ({ variable: c.variable, value: c.value }));
+        let auth = null;
+        let authenticatedWith = null;
+        for (const candidate of list) {
+            const attempt = authenticate(req, body, candidate.value);
+            if (attempt.ok) {
+                auth = attempt;
+                authenticatedWith = candidate.variable;
+                break;
+            }
+            // Report the reason that says the most: a caller that sent a
+            // signature gets `bad_signature`, not `missing_auth_headers`.
+            if (!auth || (auth.reason === 'missing_auth_headers' && attempt.reason !== 'missing_auth_headers')) {
+                auth = attempt;
+            }
+        }
+        if (!auth || !auth.ok) {
+            const reason = auth ? auth.reason : 'secret_unconfigured';
+            log('warn', `rejected request: ${reason}`);
+            // The fingerprint identifies the value WITHOUT revealing it, and it
+            // is already public on /deploy/identity — putting it in the failure
+            // lets the run log show both sides of a mismatch instead of sending
+            // the operator to three different screens.
+            json(res, 401, {
+                ok: false,
+                error: reason,
+                verify: list.map((c) => ({ variable: c.variable, fingerprint: secretFingerprint(c.value) })),
+                hint: reason === 'bad_signature'
+                    ? 'The caller signed with a different value than this node verifies. Compare the'
+                        + ' fingerprint above with the signing side (deploy-control.js fingerprint or compare).'
+                    : undefined,
+            });
             return { ok: false };
         }
         const fresh = await store.consumeNonce(auth.nonce, nodeId);
@@ -151,7 +206,7 @@ function createDeploymentReceiver({
             return { ok: false };
         }
         try {
-            return { ok: true, body, payload: JSON.parse(body || '{}') };
+            return { ok: true, body, payload: JSON.parse(body || '{}'), authenticatedWith };
         } catch {
             json(res, 400, { ok: false, error: 'invalid_json' });
             return { ok: false };
@@ -168,7 +223,7 @@ function createDeploymentReceiver({
      * FAILED and can never be registered as READY.
      */
     async function handlePrepare(req, res) {
-        const auth = await authorize(req, res, config.controlSecret || config.secret);
+        const auth = await authorize(req, res, [{ variable: CONTROL_SECRET_VAR, value: config.controlSecret }]);
         if (!auth.ok) return undefined;
         const { payload } = auth;
 
@@ -229,7 +284,7 @@ function createDeploymentReceiver({
      * approver, and cannot record an approval that GitHub never saw.
      */
     async function handleApprove(req, res) {
-        const auth = await authorize(req, res);
+        const auth = await authorize(req, res, rolloutCredentials());
         if (!auth.ok) return undefined;
         const { payload } = auth;
 
@@ -441,7 +496,7 @@ function createDeploymentReceiver({
      * lock ownership only.
      */
     async function handleReleaseView(req, res, query) {
-        const auth = await authorize(req, res, config.controlSecret || config.secret);
+        const auth = await authorize(req, res, [{ variable: CONTROL_SECRET_VAR, value: config.controlSecret }]);
         if (!auth.ok) return undefined;
         const releaseId = String(query.get('releaseId') || '').trim();
         if (!releaseId) return json(res, 400, { ok: false, error: 'release_id_required' });
@@ -494,7 +549,7 @@ function createDeploymentReceiver({
      * rollback is possible — after which the run can simply be retried.
      */
     async function handleAbort(req, res) {
-        const auth = await authorize(req, res);
+        const auth = await authorize(req, res, rolloutCredentials());
         if (!auth.ok) return undefined;
         const { payload } = auth;
 
@@ -563,7 +618,7 @@ function createDeploymentReceiver({
             role: config.role,
             // Enough for a caller to compare fingerprints with certainty and to
             // see a fallback, and nothing more: no value, no full hash.
-            credentialMode: config.credentialMode || (config.controlSecretFallback ? 'webhook_fallback' : 'dual_secret'),
+            credentialMode: config.credentialMode || 'dual_secret',
             fingerprintAlgorithm: 'sha256:8',
             // Answers "did the process actually restart?" without /health: a
             // restart that never happened is indistinguishable from a value
@@ -574,8 +629,27 @@ function createDeploymentReceiver({
             controlSecretSource: source,
             controlSecretPresent: config.controlSecretPresent === true,
             webhookSecretPresent: config.webhookSecretPresent === true,
-            controlSecretFingerprint: secretFingerprint(config.controlSecret || config.secret),
+            controlSecretFingerprint: secretFingerprint(config.controlSecret),
             webhookSecretFingerprint: secretFingerprint(config.secret),
+            // Which variable authenticates which endpoint, straight from the
+            // running process. Makes the "how does a dual-secret node choose"
+            // question answerable without reading the code, and cannot leak a
+            // value: only variable names, endpoint names and 8-char fingerprints.
+            signing: {
+                control: {
+                    variable: 'DEPLOYMENT_CONTROL_SECRET',
+                    endpoints: ['POST /deploy/prepare', 'GET /deploy/release'],
+                    fingerprint: secretFingerprint(config.controlSecret),
+                },
+                rollout: {
+                    variable: `${CONTROL_SECRET_VAR} (or ${WEBHOOK_SECRET_VAR})`,
+                    endpoints: ['POST /deploy/approve', 'POST /deploy'],
+                    fingerprints: [
+                        { variable: CONTROL_SECRET_VAR, fingerprint: secretFingerprint(config.controlSecret) },
+                        { variable: WEBHOOK_SECRET_VAR, fingerprint: secretFingerprint(config.secret) },
+                    ],
+                },
+            },
         });
     }
 

@@ -118,7 +118,8 @@ test('config: the receiver is disabled by default and derived from NODE_ROLE', (
     assert.equal(off.requested, false);
 
     const on = resolveDeploymentConfig({
-        DEPLOYMENT_ENABLED: 'true', DEPLOYMENT_WEBHOOK_SECRET: 'x'.repeat(32), NODE_ROLE: 'sn2',
+        DEPLOYMENT_ENABLED: 'true', DEPLOYMENT_WEBHOOK_SECRET: 'x'.repeat(32),
+        DEPLOYMENT_CONTROL_SECRET: 'y'.repeat(32), NODE_ROLE: 'sn2',
     });
     assert.equal(on.enabled, true);
     assert.equal(on.nodeId, 'sn2');

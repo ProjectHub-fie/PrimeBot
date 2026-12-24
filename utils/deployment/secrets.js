@@ -141,7 +141,13 @@ function resolveSecret(env, name, { fallbackVar = null } = {}) {
 function describeSecret(resolved) {
     if (!resolved) return 'unresolved';
     const source = resolved.fallback ? `${resolved.source} (fallback)` : resolved.source;
-    return `${source} fingerprint ${resolved.fingerprint || 'none'}`;
+    if (!resolved.fingerprint) {
+        // Say "not set" rather than "fingerprint none": an absent required
+        // secret is a configuration error, never a value with no fingerprint.
+        const why = (resolved.issues || []).includes('blank') ? ' is set but blank' : ' is not set';
+        return `${source}${why}`;
+    }
+    return `${source} fingerprint ${resolved.fingerprint}`;
 }
 
 /**
@@ -155,15 +161,44 @@ function compareFingerprints(local, remote) {
     return local.fingerprint === String(remote) ? 'match' : 'mismatch';
 }
 
-/** The two modes the receiver supports; named so logs/tests cannot drift. */
-function credentialMode(controlResolved) {
-    return controlResolved && controlResolved.fallback ? 'webhook_fallback' : 'dual_secret';
+/**
+ * THE deployment-control contract, in one place.
+ *
+ * `/deploy/prepare` and `/deploy/release` are verified with
+ * `DEPLOYMENT_CONTROL_SECRET` and nothing else. There is deliberately **no**
+ * fallback to `DEPLOYMENT_WEBHOOK_SECRET`, because a fallback makes a node that
+ * is missing the control variable verify registration with a different key while
+ * looking correctly configured — indistinguishable from a wrong secret, and the
+ * reason a node kept "reporting the old fingerprint" no matter how often it was
+ * restarted (it was reporting the webhook secret's fingerprint). Missing now
+ * means the receiver refuses to start: fail fast, never fall back.
+ */
+function resolveControlSecret(env) {
+    return resolveSecret(env, CONTROL_SECRET_VAR);
+}
+
+/**
+ * Which credential layout the node is in. Named so logs and tests cannot drift.
+ *   - `dual_secret`: control and webhook secrets are both set and different
+ *     (the documented, supported layout);
+ *   - `shared_secret`: both are set to the SAME value — works, but one credential
+ *     can both register and deploy, which defeats the separation;
+ *   - `unconfigured`: a required variable is missing (the receiver fails fast).
+ */
+function credentialMode(controlResolved, webhookResolved) {
+    if (!controlResolved || !controlResolved.usable) return 'unconfigured';
+    if (webhookResolved && webhookResolved.usable
+        && controlResolved.fingerprint === webhookResolved.fingerprint) {
+        return 'shared_secret';
+    }
+    return 'dual_secret';
 }
 
 module.exports = {
     canonicalize,
     fingerprint,
     resolveSecret,
+    resolveControlSecret,
     describeSecret,
     compareFingerprints,
     credentialMode,

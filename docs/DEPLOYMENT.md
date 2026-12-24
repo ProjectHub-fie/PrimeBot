@@ -211,10 +211,136 @@ secrets.NODE_SN1_DEPLOY_URL / NODE_SN2_DEPLOY_URL / NODE_SN3_DEPLOY_URL
 
 The two secrets are deliberately different capabilities. `DEPLOYMENT_CONTROL_SECRET`
 can only register a release and read its status, and registration is verified
-against GitHub, so the RELEASE section cannot ask a node to deploy. If
-`DEPLOYMENT_CONTROL_SECRET` is unset the receiver falls back to the webhook
-secret, which keeps a single-secret setup working — at the cost of RELEASE
-holding the deploy credential.
+against GitHub, so the RELEASE section cannot ask a node to deploy.
+
+#### One source of truth per capability — no fallback
+
+| Capability | Variable | Endpoints |
+| --- | --- | --- |
+| Registration / status | `DEPLOYMENT_CONTROL_SECRET` | `POST /deploy/prepare`, `GET /deploy/release` |
+| Approval / rollout | `DEPLOYMENT_WEBHOOK_SECRET` | `POST /deploy/approve`, `POST /deploy` |
+
+There is **no fallback between them**. A receiver that cannot resolve
+`DEPLOYMENT_CONTROL_SECRET` refuses to start:
+
+```text
+[DEPLOY] DEPLOYMENT_CONTROL_SECRET is required (at least 16 characters) when
+         DEPLOYMENT_ENABLED=true — control API authentication never falls back to
+         DEPLOYMENT_WEBHOOK_SECRET
+[DEPLOY] deployment control API disabled
+```
+
+The bot keeps running; only the control API is off, so a misconfiguration can
+never take the bot down and can never be silently authenticated with the wrong
+credential.
+
+**Why the fallback was removed.** Previously a node without a control secret
+verified registration with the webhook secret — and `GET /deploy/identity`
+published *that* secret's fingerprint as `controlSecretFingerprint`. An operator
+comparing it with GitHub saw a permanent mismatch that no restart and no rotation
+could clear, because the value being reported was never the value being changed.
+This is the `8a80e3d8`-vs-`707e482a` failure.
+
+**Migration (one node at a time, no downtime requirement).** A node running only
+`DEPLOYMENT_WEBHOOK_SECRET` will now keep working for `/deploy` and
+`/deploy/approve` but stop accepting registrations until
+`DEPLOYMENT_CONTROL_SECRET` is set on it. Set the control secret on **all three
+nodes** in the same change window as the GitHub repository secret, then restart
+each node (the value is read once, at startup). Nothing else changes: the startup
+command, the ports, the tables and the shard plan are untouched.
+
+The same value on both variables still works, but is reported as `shared_secret`
+with a warning at startup and in `deploy-control.js fingerprint` — one credential
+would then be able to both register a release and ask a node to deploy.
+
+#### Which secret signs which request
+
+| Request | Signed with |
+| --- | --- |
+| `POST /deploy/prepare`, `GET /deploy/release` | `DEPLOYMENT_CONTROL_SECRET` **only** |
+| `POST /deploy/approve`, `POST /deploy` | `DEPLOYMENT_CONTROL_SECRET` **or** `DEPLOYMENT_WEBHOOK_SECRET` |
+
+The rollout accepts either credential, control first, so one correctly-configured
+value can drive the whole pipeline and an existing two-secret deployment keeps
+working. The permission is one-way: holding the deploy secret still cannot
+register a release. `deploy-control.js approve|deploy` therefore signs with the
+control secret whenever it is usable and names the variable it used
+(`signed with DEPLOYMENT_CONTROL_SECRET`).
+
+The running receiver publishes this map itself, at `GET /deploy/identity` →
+`signing.control` / `signing.rollout` (variable name, endpoint names and an 8-char
+fingerprint each). The answer therefore comes from the node that will verify the
+request, not from reading the code, and it cannot leak a value.
+
+`GITHUB_TOKEN` has nothing to do with it. It authenticates the GitHub REST calls
+that verify a release tag/run **after** the HMAC has been accepted; a bad token
+produces `github_token_unconfigured` or `github verification <check>: failed`,
+never `bad_signature`.
+
+The signature is `HMAC-SHA256(secret, "<timestamp>\n<nonce>\n<body>")`, lowercase
+hex, sent as `x-primebot-signature` with `x-primebot-timestamp` and
+`x-primebot-nonce`; the receiver trims surrounding whitespace from its own copy
+before using it as the key, accepts a ±5 min window and burns the nonce.
+
+**One normalization function, and it is not negotiable.** `fingerprint()`, the HMAC
+key, `canonicalize()` and `redact()` all derive their input from
+`utils/deployment/secrets.js` → `canonicalize()` (`String(value).trim()`), and
+`utils/deployment/auth.js` imports it rather than trimming on its own. So a secret
+saved with a trailing newline has the **same fingerprint** and the **same HMAC key**
+as the clean value — padding can never explain "identical values, different
+fingerprints", and chasing it there wastes an afternoon. `deploy-control.js
+fingerprint` says when padding is nevertheless present (`control issues:
+trimmed_whitespace`) so the paste can be cleaned up, and a `401` now returns the
+fingerprint the node verifies with plus the variable name, so both sides of a
+mismatch appear in one run log. Both
+sides use `utils/deployment/auth.js`, so the format cannot drift — and
+`tests/deploymentSecretCompare.test.js` recomputes the digest with plain `crypto`
+to prove it independently.
+
+#### Diagnosing `401 bad_signature` in one command
+
+```bash
+node scripts/deploy-control.js compare --url http://<node>:<port>
+```
+
+```text
+signing side   GitHub Actions job: DEPLOYMENT_CONTROL_SECRET fingerprint 8a80e3d8
+receiver       http://sn1:8790 (sn1): DEPLOYMENT_CONTROL_SECRET fingerprint 707e482a · mode dual_secret
+deploy-control: MISMATCH — this job signs with 8a80e3d8, and 1 receiver(s) verify a
+different value. Registration will be rejected with 401 bad_signature.
+  Correct: set the REPOSITORY Actions secret DEPLOYMENT_CONTROL_SECRET to the value
+  the node holds (Settings → Secrets and variables → Actions → Repository secrets),
+  then delete any DEPLOYMENT_CONTROL_SECRET under Settings → Environments →
+  production so it can never shadow the repository copy.
+  Do NOT touch GITHUB_TOKEN or DEPLOYMENT_WEBHOOK_SECRET: only
+  DEPLOYMENT_CONTROL_SECRET signs release registration.
+  A receiver that reports DEPLOYMENT_WEBHOOK_SECRET is running a build that still
+  falls back; deploy the current build instead of changing secrets.
+```
+
+`compare` signs nothing, registers nothing and prints no value; it exits non-zero
+on a mismatch, so it is safe to run in a terminal or as a workflow step.
+
+Registration is only half of it: `/deploy/approve` and `/deploy` verify the **other**
+variable, so a wrong deploy secret fails after a successful registration — mid
+rollout. Check it the same way, before approving anything:
+
+```bash
+node scripts/deploy-control.js check-secret --webhook --url http://<node>:<port>
+```
+
+It signs `POST /deploy/approve` with a release id that can never exist
+(`__secret_check_nonexistent__`, real ids are `<sha12>-r<run>`). A node that
+verifies the value answers `404 release_not_prepared`; a node that does not
+answers `401 bad_signature`. Nothing is approved, deployed or written — the
+binding is checked and refused, nothing else.
+
+**GitHub scope rule — the trap.** An environment secret shadows the repository
+secret **only inside a job that declares `environment:`**. The RELEASE job does not
+(that is what keeps the approval in DEPLOY), so RELEASE always signs with the
+**repository** copy. Rotating `DEPLOYMENT_CONTROL_SECRET` under
+*Settings → Environments → production* therefore changes nothing that RELEASE can
+see, and the fingerprint keeps reporting the repository value.
 
 #### `401 bad_signature` on registration
 
@@ -227,10 +353,13 @@ after surrounding whitespace is trimmed:
 | GitHub repository secret | `DEPLOYMENT_CONTROL_SECRET` |
 | Node environment | `DEPLOYMENT_CONTROL_SECRET` |
 
-If the node variable is unset, the receiver uses `DEPLOYMENT_WEBHOOK_SECRET`;
-then the GitHub repository secret must be that same value (single-secret mode).
-Both sides HMAC-SHA256 `timestamp\nnonce\nbody`, so a mismatch is a value
-problem, not an algorithm problem. The receiver logs the source variable and an
+Both sides HMAC-SHA256 `timestamp\nnonce\nbody` and both trim surrounding
+whitespace, so a mismatch is a value problem, not an algorithm problem — and the
+fingerprint is the first 8 hex characters of SHA-256 over the canonical value's
+UTF-8 bytes, so equal fingerprints mean an equal key. A node that reports
+`control=DEPLOYMENT_WEBHOOK_SECRET` is running a build from before the fallback
+was removed; deploy the current build and set
+`DEPLOYMENT_CONTROL_SECRET` on it. The receiver logs the source variable and an
 8-character fingerprint at startup; the client prints its own fingerprint on a
 rejection. Compare the fingerprints — never print the secret. A safe read-only
 check:
@@ -244,20 +373,19 @@ DEPLOYMENT_CONTROL_SECRET='…' node scripts/deploy-control.js check-secret \
 it does not. The command only performs a signed read of a nonexistent release,
 so it registers and deploys nothing.
 
-**If you set GitHub's `DEPLOYMENT_CONTROL_SECRET` to the node's webhook secret,
-that only works while the node's `DEPLOYMENT_CONTROL_SECRET` is unset.** A set
-control secret always wins over the webhook fallback; in that case GitHub must
-hold the *control* secret, not the webhook secret. To see which variable the
-node actually uses, plus both truncated fingerprints, run the unauthenticated
-identity check (it never returns a secret):
+GitHub's `DEPLOYMENT_CONTROL_SECRET` must be the node's **control** secret, never
+its webhook secret: the two are not interchangeable at any point. To see which
+variable the node uses, the mode and both truncated fingerprints, run the
+unauthenticated identity check (it never returns a secret):
 
 ```bash
 node scripts/deploy-control.js identity --url http://<node>:<port>
 ```
 
-It prints `node=… role=… control=DEPLOYMENT_CONTROL_SECRET|DEPLOYMENT_WEBHOOK_SECRET`
-and the node's `controlFingerprint` / `webhookFingerprint`; the same command
-prints the local fingerprints from the environment. If the GitHub run's
+It prints `node=… role=… control=DEPLOYMENT_CONTROL_SECRET`, the mode
+(`dual_secret` / `shared_secret` / `unconfigured`), `pid`/`startedAt` and the
+node's `controlFingerprint` / `webhookSecretFingerprint`; the same command prints
+the local fingerprints from the environment. If the GitHub run's
 `local fingerprint` does not equal the node's `controlFingerprint`, the values
 are different. On a build older than this command the endpoint returns 404 and
 the command says so; deploy that build once, then re-check.
@@ -324,6 +452,7 @@ and they are distinguishable:
 | `./.env` (relative to the working directory) | yes — `require('dotenv').config()` in `index.js` | file present, fingerprint reported; a duplicate line means the **last** one wins |
 | `./.env.local` (and `.env.production` / `.env.development`) | **no** — this repository never loads them | file present with a *different* fingerprint, and nothing changes when you edit it |
 | `DOTENV_CONFIG_PATH` / `DOTENV_CONFIG_OVERRIDE` | yes — dotenv reads these itself | a non-default dotenv path, or `.env` beating the panel |
+| old build that still falls back (fixed) | yes, wrongly — it verifies with `DEPLOYMENT_WEBHOOK_SECRET` | `identity` reports `control=DEPLOYMENT_WEBHOOK_SECRET`, and its `controlFingerprint` always equals `webhookSecretFingerprint`. **This one can never change**: the reported value is the webhook secret. Update the build. |
 
 Ask the node, without a secret in sight:
 
