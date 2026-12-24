@@ -90,26 +90,47 @@ class ShardCoordinator {
     }
 
     /**
+     * Load the two tables the planner needs in ONE round-trip pair.
+     *
+     * `reconcile()` used to read `bot_shard_assignment` twice (once for
+     * verification, once inside `claim()`) plus `bot_node_status` on every tick.
+     * Passing the snapshot through means a steady-state tick costs two reads and
+     * one renew instead of three reads and a renew, which is what pulled the
+     * fleet's query volume down to a fraction of the old ~90k/day.
+     */
+    async loadSnapshot() {
+        const [assignments, nodes] = await Promise.all([
+            this.store.listAssignments(),
+            this.store.listNodes(),
+        ]);
+        return { assignments, nodes };
+    }
+
+    /**
      * Reconcile this node's ownership with the fleet. Safe to call repeatedly.
      * Renews the shards we keep, claims the shards the plan gives us, requests
      * handovers for preferred shards held by a temporary owner, and releases
      * shards we should no longer serve.
+     *
+     * @param {{ snapshot?: { assignments: Array, nodes: Array } }} [opts]
      */
-    async claim() {
+    async claim({ snapshot = null } = {}) {
         const plan = this.plan();
         const desired = shardsFor(plan.plan, this.role);
         if (!desired.length && !this._owned.length) {
             return {
                 shardIds: [], plan, owned: [], takenOver: [], released: [],
                 added: [], removed: [], handovers: [], failovers: [], capacityExhausted: [],
-                epochs: {}, reason: 'not_in_plan', changed: false,
+                degradedTakeovers: [], epochs: {}, reason: 'not_in_plan', changed: false,
             };
         }
 
-        const [assignments, nodes] = await Promise.all([
-            this.store.listAssignments(),
-            this.store.listNodes(),
-        ]);
+        const assignments = snapshot && snapshot.assignments
+            ? snapshot.assignments
+            : await this.store.listAssignments();
+        const nodes = snapshot && snapshot.nodes
+            ? snapshot.nodes
+            : await this.store.listNodes();
 
         const assignmentByShard = new Map(assignments.map(row => [row.shardId, row]));
         const ownedNow = new Set(assignments.filter(row => row.ownerRole === this.role).map(row => row.shardId));
@@ -231,7 +252,11 @@ class ShardCoordinator {
         const claimTargets = [];
         for (const shardId of targets) {
             if (claimTargets.length >= capacityLeft) break;
-            if (this._recovering.has(shardId)) {
+            // Both a recovery handover and a degraded takeover squeeze extra load
+            // onto a node, so both are rate-limited by SHARD_RECOVERY_BATCH. That
+            // is what stops a fleet-wide CPU spike from turning into a recovery
+            // storm the moment one node drops out.
+            if (this._recovering.has(shardId) || (fleet.degradedShards && fleet.degradedShards.has(shardId))) {
                 if (recoveryClaimsLeft <= 0) continue;
                 recoveryClaimsLeft--;
             }
@@ -265,10 +290,16 @@ class ShardCoordinator {
                 const fromRole = row.ownerRole;
                 const fromState = fleet.states.get(fromRole);
                 const cause = !fromState || !fromState.alive ? 'owner_unhealthy' : 'owner_not_serving';
-                this.logger.warn(`[SHARD-FAILOVER] Shard ${shardId} reassignment: ${fromRole} -> ${this.role} (${cause})`);
+                const degraded = Boolean(fleet.degradedShards && fleet.degradedShards.has(shardId));
+                if (degraded) {
+                    this.logger.warn(`[SHARD-FAILOVER] Shard ${shardId} DEGRADED takeover: ${fromRole} -> ${this.role} (${cause}) — no node was under the soft CPU/RAM threshold, so the least-loaded alive node took it to keep the shard served.`);
+                } else {
+                    this.logger.warn(`[SHARD-FAILOVER] Shard ${shardId} reassignment: ${fromRole} -> ${this.role} (${cause})`);
+                }
                 this.logger.log(`[SHARD-FAILOVER] Shard ${shardId} ownership acquired, epoch=${claimed.epoch}`);
                 events.push({
-                    type: 'failover', shardId, fromRole, toRole: this.role,
+                    type: degraded ? 'degraded_failover' : 'failover',
+                    shardId, fromRole, toRole: this.role,
                     reason: row.assignmentReason || cause,
                 });
             }
@@ -393,6 +424,7 @@ class ShardCoordinator {
             handovers: requested,
             failovers: fleet.failovers,
             capacityExhausted: fleet.capacityExhausted,
+            degradedTakeovers: (fleet.degradedTakeovers || []).filter(entry => entry.toRole === this.role),
             epochs: Object.fromEntries(this._epochs),
             reason,
             changed: added.length > 0 || removed.length > 0 || released.length > 0,
@@ -413,11 +445,11 @@ class ShardCoordinator {
      * with the registry unreachable no new claim can succeed, so keeping the
      * last verified ownership cannot create a duplicate.
      */
-    async verifyOwnership(shardIds = this._owned) {
+    async verifyOwnership(shardIds = this._owned, { assignments = null } = {}) {
         if (!shardIds.length) return { ok: true, lost: [] };
         try {
-            const assignments = await this.store.listAssignments();
-            const byShard = new Map(assignments.map(row => [row.shardId, row]));
+            const rows = assignments || await this.store.listAssignments();
+            const byShard = new Map(rows.map(row => [row.shardId, row]));
             const lost = [];
             for (const shardId of shardIds) {
                 const row = byShard.get(shardId);

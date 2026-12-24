@@ -69,14 +69,25 @@ if (SHARDING_ENABLED) {
 } else if (IS_SECONDARY) {
     // Nothing is skipped: a standby must be able to take over instantly, so it
     // loads every manager and only runs GC more aggressively.
-    console.log('[BOOT] Running as SECONDARY node — standby mode (all managers load so takeover is instant; GC cadence 30s).');
+    console.log('[BOOT] Running as SECONDARY node — standby mode (all managers load so takeover is instant).');
 }
 
-// Run GC aggressively if --expose-gc was passed (added by start-bot.js).
-if (typeof global.gc === 'function') {
-    setInterval(() => {
+// Run GC only if --expose-gc was passed. A forced full GC is a synchronous,
+// event-loop-blocking operation: on a small/CPU-throttled host a 30s cadence is
+// a permanent CPU tax (and the second-most expensive thing this process does
+// after the gateway itself), so it defaults to an opt-in low frequency. V8's own
+// incremental collector is better at this than a forced mark-compact.
+const GC_INTERVAL_MS = (() => {
+    const raw = parseInt(process.env.BOT_GC_INTERVAL_MS, 10);
+    if (Number.isFinite(raw) && raw > 0) return raw;
+    return 5 * 60 * 1000;
+})();
+const GC_ENABLED = String(process.env.BOT_GC_ENABLED || 'true').toLowerCase() !== 'false';
+if (GC_ENABLED && typeof global.gc === 'function') {
+    const gcTimer = setInterval(() => {
         try { global.gc(); } catch (_) {}
-    }, IS_SECONDARY ? 30_000 : 120_000);
+    }, GC_INTERVAL_MS);
+    gcTimer.unref?.();
 }
 
 const token = resolveDiscordToken();
@@ -806,15 +817,18 @@ if (SHARDING_ENABLED) {
 }
 
 client.on('shardDisconnect', async (closeEvent, shardId) => {
-    // Active-active: discord.js only emits shardDisconnect for UNRECOVERABLE
-    // close codes (auth/sharding/intents), so this shard will not come back on
-    // its own. Release its ownership immediately so a healthy peer can serve
-    // it; this process stays alive and re-claims later.
+    // Active-active: discord.js re-emits this for EVERY close, not only fatal
+    // ones, and reconnects the recoverable ones itself. Only a fatal/graceful
+    // close — or a shard that keeps failing — releases ownership; otherwise a
+    // transient blip would hand the shard to a peer and immediately re-claim it.
     if (SHARDING_ENABLED) {
         if (steppingDown) return;
         const code = closeEvent && closeEvent.code ? closeEvent.code : 'unknown';
         shardRuntime.noteGatewayEvent('disconnect', shardId, { code });
-        await shardRuntime.noteShardFailure(shardId, `close_${code}`).catch(() => {});
+        const outcome = await shardRuntime.noteShardDisconnect(shardId, code).catch(() => null);
+        if (outcome && !outcome.released && outcome.attempts > 0) {
+            console.log(`[SHARD] shard ${shardId} disconnected (${outcome.code}); ownership kept, discord.js reconnects (failure ${outcome.attempts}).`);
+        }
         return;
     }
     if (!failoverEnabled || !global.botActive) return;

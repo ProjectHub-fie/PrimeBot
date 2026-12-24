@@ -21,8 +21,15 @@ const { resolveNodeIdentity } = require('../nodeIdentity');
 const { ShardCoordinator, MemoryShardStore } = require('./coordinator');
 const { planAssignment, shardsFor } = require('./assignment');
 const { ShardGatewayController } = require('./gateway');
+const closeCodes = require('./closeCodes');
 
 const STARTED_AT = new Date();
+
+// A CPU reading sampled over a window shorter than this is meaningless (the
+// numerator and denominator are both near zero), so the last good reading is
+// reused instead. Matches the heartbeat cadence's order of magnitude without
+// being tied to it.
+const CPU_SAMPLE_MIN_WINDOW_MS = 1000;
 
 function createShardRuntime({
     env = process.env,
@@ -54,6 +61,18 @@ function createShardRuntime({
     let currentShards = [];
     let lastCpu = process.cpuUsage();
     let lastCpuAt = Date.now();
+    let lastCpuPct = null;
+    let lastCpuPctAt = 0;
+    // Adaptive reconcile bookkeeping. `fleetStable` is set from the last FULL
+    // reconcile: true only when nothing moved, no peer was unhealthy and no
+    // shard was blocked. While it holds, ticks only renew the lease; the full
+    // (two-read) plan runs on `config.fullReconcileIntervalMs`.
+    let lastFullReconcileAt = 0;
+    let lastRenewAt = 0;
+    let fleetStable = false;
+    // Recoverable gateway closes per shard, used to decide when a shard that
+    // discord.js keeps failing to reconnect should be handed to a peer.
+    const disconnectFailures = new Map();
     let loop = null;
     let reconciling = false;
     let shardLost = false;
@@ -105,6 +124,9 @@ function createShardRuntime({
                 entry.ready = true;
                 entry.lastReadyAt = Date.now();
                 entry.reconnectAttempts = 0;
+                // A successful reconnect clears the failure streak so a future
+                // one-off blip starts counting from zero again.
+                disconnectFailures.delete(id);
                 if (detail.guildCount != null) entry.guildCount = Number(detail.guildCount);
                 break;
             case 'connect':
@@ -143,14 +165,24 @@ function createShardRuntime({
     }
 
     function cpuPercent() {
+        // Sampling resets the process.cpuUsage() window, so calling it twice in
+        // quick succession (telemetry + a status read, or two heartbeats inside
+        // one tick) computes the delta over a few milliseconds and can report a
+        // wildly inflated percentage. That false spike then pushed a healthy
+        // node over SHARD_MAX_CPU_PCT and made it refuse failover shards. Only
+        // recompute when a meaningful window has elapsed; otherwise reuse the
+        // last reading.
+        const now = Date.now();
+        if (lastCpuPct != null && now - lastCpuPctAt < CPU_SAMPLE_MIN_WINDOW_MS) return lastCpuPct;
         try {
-            const now = Date.now();
             const usage = process.cpuUsage(lastCpu);
             const elapsedMs = Math.max(1, now - lastCpuAt);
             lastCpu = process.cpuUsage();
             lastCpuAt = now;
             const pct = ((usage.user + usage.system) / 1000) / elapsedMs * 100;
-            return Math.max(0, Math.min(999, Math.round(pct * 10) / 10));
+            lastCpuPct = Math.max(0, Math.min(999, Math.round(pct * 10) / 10));
+            lastCpuPctAt = now;
+            return lastCpuPct;
         } catch (_) {
             return null;
         }
@@ -373,6 +405,7 @@ function createShardRuntime({
         if (!enabled || !coordinator || !shardIds.length) return [];
         const released = await coordinator.releaseShards(shardIds).catch(() => []);
         if (released.length) {
+            fleetStable = false;
             currentShards = currentShards.filter(id => !released.includes(id));
             await shardStore.recordEvent({
                 type: reason,
@@ -387,6 +420,60 @@ function createShardRuntime({
     }
 
     /**
+     * Handle a gateway close for a shard.
+     *
+     * discord.js re-emits `shardDisconnect` for every close and reconnects the
+     * recoverable ones itself. Releasing ownership on those caused a
+     * release/adopt loop (shard churn, repeated initialisation and a CPU spike)
+     * every time the connection hiccupped. Only a fatal/graceful close — or a
+     * shard that keeps failing past `SHARD_RECONNECT_FAILURE_THRESHOLD` — is
+     * released for a peer.
+     *
+     * @returns {Promise<{ released: boolean, attempts: number, code: string }>}
+     */
+    async function noteShardDisconnect(shardId, code, { reason = null } = {}) {
+        const id = Number(shardId);
+        const label = closeCodes.describeCloseCode(code);
+        if (!enabled || config.isStatic || !Number.isInteger(id)) {
+            return { released: false, attempts: 0, code: label };
+        }
+        const entry = gatewayEntry(id);
+        entry.connected = false;
+        entry.ready = false;
+        entry.lastDisconnectAt = Date.now();
+        entry.lastDisconnectReason = reason || label;
+
+        if (closeCodes.shouldReleaseOwnership(code)) {
+            const owned = currentShards.includes(id);
+            if (owned) {
+                logger.warn(`[SHARD] shard ${id} closed with ${label} (${reason || 'close'}) — discord.js will not reconnect it; releasing ownership so a healthy peer can serve it.`);
+            }
+            disconnectFailures.delete(id);
+            await noteShardFailure(id, `close_${label}`);
+            return { released: owned, attempts: 1, code: label };
+        }
+
+        // Recoverable: let discord.js reconnect. Count consecutive failures and
+        // release only once the shard has clearly stopped recovering.
+        const now = Date.now();
+        const prev = disconnectFailures.get(id);
+        const windowStart = prev && now - prev.firstAt <= config.disconnectFailureWindowMs ? prev.firstAt : now;
+        const attempts = prev && now - prev.firstAt <= config.disconnectFailureWindowMs ? prev.count + 1 : 1;
+        disconnectFailures.set(id, { count: attempts, firstAt: windowStart, lastAt: now });
+
+        if (attempts >= config.disconnectFailureThreshold) {
+            const owned = currentShards.includes(id);
+            logger.warn(`[SHARD] shard ${id} failed ${attempts}x within ${Math.round((now - windowStart) / 1000)}s (${label}) — releasing ownership so a healthy peer can serve it.`);
+            disconnectFailures.delete(id);
+            await noteShardFailure(id, `repeated_${label}`);
+            return { released: owned, attempts, code: label };
+        }
+
+        logger.log(`[SHARD] shard ${id} ${label} (${reason || 'close'}) — keeping ownership, discord.js will reconnect (failure ${attempts}/${config.disconnectFailureThreshold}).`);
+        return { released: false, attempts, code: label };
+    }
+
+    /**
      * A shard this node owns failed permanently (unrecoverable close code,
      * repeated reconnect failure). Release it immediately so a healthy peer can
      * take over; this process stays alive and re-claims later.
@@ -396,6 +483,7 @@ function createShardRuntime({
         const id = Number(shardId);
         if (!Number.isInteger(id) || !currentShards.includes(id)) return false;
         logger.warn(`[SHARD] shard ${id} failed (${reason}) — releasing ownership so a healthy peer can take over.`);
+        fleetStable = false;
         if (gatewayController) await gatewayController.remove(id).catch(() => {});
         currentShards = currentShards.filter(value => value !== id);
         if (coordinator) await coordinator.releaseShards([id]).catch(() => {});
@@ -409,11 +497,68 @@ function createShardRuntime({
         return true;
     }
 
+    /** True while the bot is handling Discord activity (defaults to busy). */
+    function botBusy() {
+        try {
+            const gate = require('../activityGate');
+            return typeof gate.isIdle === 'function' ? !gate.isIdle() : true;
+        } catch (_) {
+            return true;
+        }
+    }
+
+    /**
+     * Should this tick run the FULL plan (two registry reads + claims)?
+     *
+     * A stable, idle fleet only needs its lease renewed, which is one UPDATE.
+     * Failover still completes because (a) the lease is renewed every tick and
+     * (b) a full sweep runs at least every `fullReconcileIntervalMs`, while a
+     * shard is only claimable after its lease lapses anyway. As soon as the bot
+     * is in use, or anything moved on the last sweep, the full plan runs on
+     * every tick so failover stays as fast as before.
+     */
+    function shouldFullReconcile(now = Date.now()) {
+        if (!currentShards.length) return true;          // a standby must find work fast
+        if (!fleetStable) return true;                   // churn: keep the fast path
+        if (botBusy()) return true;                      // users are active: stay snappy
+        const interval = config.fullReconcileIntervalMs || 0;
+        return interval <= 0 || now - lastFullReconcileAt >= interval;
+    }
+
+    /**
+     * Owning shards but no READY gateway for too long means this node is not
+     * serving. Release so peers recover, then pause claiming long enough for the
+     * gateway to reconnect. Runs on cheap and full ticks alike (in-memory).
+     */
+    async function gatewayWatchdog(target) {
+        const state = shardState(target);
+        if (currentShards.length > 0 && state.shardReady === 0) {
+            if (gatewayLostSince == null) {
+                gatewayLostSince = Date.now();
+            } else if (Date.now() - gatewayLostSince >= config.gatewayLostTimeoutMs) {
+                logger.warn(`[SHARD] no shard has been READY for ${Math.round((Date.now() - gatewayLostSince) / 1000)}s — releasing ${currentShards.join(',')} so healthy peers can serve.`);
+                await shardStore.recordEvent({
+                    type: 'gateway_lost',
+                    fromRole: identity.role,
+                    reason: 'gateway_not_ready',
+                    detail: { shards: [...currentShards] },
+                }).catch(() => {});
+                await coordinator.release().catch(() => {});
+                currentShards = [];
+                gatewayLostSince = null;
+                gatewayBlockedUntil = Date.now() + Math.max(60000, config.heartbeatMs * 2);
+            }
+        } else if (state.shardReady > 0) {
+            gatewayLostSince = null;
+        }
+        return state;
+    }
+
     /**
      * One reconciliation tick: renew/claim, verify the shards we still own,
      * then make the gateway match.
      */
-    async function reconcile({ target = client } = {}) {
+    async function reconcile({ target = client, full = null } = {}) {
         if (!enabled || config.isStatic || !coordinator || reconciling) return lastReconcile;
         if (Date.now() < gatewayBlockedUntil) return lastReconcile;
         reconciling = true;
@@ -424,12 +569,39 @@ function createShardRuntime({
                 logger.warn('[SHARD] runtime shard adoption is unavailable in this discord.js build — the shard set is fixed until a restart.');
             }
 
+            // ── Cheap tick ────────────────────────────────────────────────────
+            // Stable, idle fleet: renew the lease (one UPDATE) and check the
+            // gateway, without re-reading both registry tables. `shouldFull`
+            // forces a full plan while anything is moving or the bot is in use.
+            const wantFull = typeof full === 'boolean' ? full : shouldFullReconcile();
+            if (!wantFull && gatewayCapable) {
+                const now = Date.now();
+                if (now - lastRenewAt >= (config.renewIntervalMs || 0)) {
+                    await coordinator.renew().catch(() => {});
+                    lastRenewAt = now;
+                }
+                await gatewayWatchdog(target);
+                lastReconcile = {
+                    ...(lastReconcile || {}),
+                    shardIds: [...currentShards],
+                    reason: 'renew_only',
+                    gateway: { supported: true, ready: 0, total: currentShards.length },
+                    at: Date.now(),
+                };
+                return lastReconcile;
+            }
+
+            // One snapshot (assignments + nodes) for BOTH verification and the
+            // claim, so a full tick reads the registry twice instead of three
+            // times. This is the single biggest query-volume reduction.
+            const snapshot = await coordinator.loadSnapshot();
+
             // A DB read failure cannot grant new ownership, but it also means we
             // cannot prove we still own these shards. Keep serving through a
             // short blip; if verification stays unavailable for a whole lease,
             // drop the shards instead of risking split-brain with a peer that
             // can reach the registry.
-            const verification = await coordinator.verifyOwnership(currentShards);
+            const verification = await coordinator.verifyOwnership(currentShards, { assignments: snapshot.assignments });
             const lost = verification.ok ? verification.lost : [];
             if (!verification.ok) {
                 if (verificationFailedSince == null) verificationFailedSince = Date.now();
@@ -447,7 +619,7 @@ function createShardRuntime({
 
             let result;
             if (gatewayCapable) {
-                result = await coordinator.claim();
+                result = await coordinator.claim({ snapshot });
             } else {
                 // Cannot adopt new shards: keep what we have alive, never claim
                 // shards we could not serve.
@@ -458,6 +630,8 @@ function createShardRuntime({
                     reason: 'renew_only',
                 };
             }
+            lastFullReconcileAt = Date.now();
+            lastRenewAt = lastFullReconcileAt;
 
             const desired = result.shardIds.filter(id => !lost.includes(id));
             if (lost.length) {
@@ -504,25 +678,24 @@ function createShardRuntime({
             // Gateway-lost watchdog: owning shards but no READY gateway for too
             // long means this node is not serving. Release so peers recover,
             // then pause claiming long enough for the gateway to reconnect.
-            const state = shardState(target);
-            if (currentShards.length > 0 && state.shardReady === 0) {
-                if (gatewayLostSince == null) gatewayLostSince = Date.now();
-                else if (Date.now() - gatewayLostSince >= config.gatewayLostTimeoutMs) {
-                    logger.warn(`[SHARD] no shard has been READY for ${Math.round((Date.now() - gatewayLostSince) / 1000)}s — releasing ${currentShards.join(',')} so healthy peers can serve.`);
-                    await shardStore.recordEvent({
-                        type: 'gateway_lost',
-                        fromRole: identity.role,
-                        reason: 'gateway_not_ready',
-                        detail: { shards: [...currentShards] },
-                    }).catch(() => {});
-                    await coordinator.release().catch(() => {});
-                    currentShards = [];
-                    gatewayLostSince = null;
-                    gatewayBlockedUntil = Date.now() + Math.max(60000, config.heartbeatMs * 2);
-                }
-            } else if (state.shardReady > 0) {
-                gatewayLostSince = null;
-            }
+            const state = await gatewayWatchdog(target);
+
+            // Decide whether the next tick may take the cheap (renew-only) path.
+            // Stable means: nothing was added/removed/released, no shard was
+            // lost, no failover or capacity block exists anywhere in the fleet,
+            // and we own exactly the shards the plan gives us. Any of those being
+            // false keeps the full plan on every tick.
+            const planned = result.plan && result.plan.plan ? shardsFor(result.plan.plan, identity.role) : currentShards;
+            // Only a gateway-capable node may take the cheap path: a node that
+            // cannot adopt shards must keep verifying ownership on every tick so
+            // a fenced shard is noticed promptly.
+            fleetStable = gatewayCapable
+                && !result.changed
+                && !lost.length
+                && (result.failovers || []).length === 0
+                && (result.capacityExhausted || []).length === 0
+                && (result.degradedTakeovers || []).length === 0
+                && currentShards.length === planned.length;
 
             lastReconcile = {
                 ...result,
@@ -599,7 +772,7 @@ function createShardRuntime({
         enabled, config, identity, coordinator,
         gateway: gatewayController,
         claim, negotiateRole, applyToClient, serveAllShards, checkStore, telemetry,
-        reconcile, startLoop, stopLoop, release, releaseShards, noteShardFailure,
+        reconcile, startLoop, stopLoop, release, releaseShards, noteShardFailure, noteShardDisconnect,
         snapshot, planPreview, noteGatewayEvent, gatewayDiagnostics,
         get gatewaySupported() { return Boolean(gatewayController && gatewayController.supports()); },
         get gatewayDiagnosis() { return gatewayController ? gatewayController.diagnose() : { supported: false, missing: ['no gateway controller'] }; },
