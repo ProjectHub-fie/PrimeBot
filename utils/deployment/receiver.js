@@ -576,6 +576,22 @@ function createDeploymentReceiver({
             webhookSecretPresent: config.webhookSecretPresent === true,
             controlSecretFingerprint: secretFingerprint(config.controlSecret),
             webhookSecretFingerprint: secretFingerprint(config.secret),
+            // Which variable authenticates which endpoint, straight from the
+            // running process. Makes the "how does a dual-secret node choose"
+            // question answerable without reading the code, and cannot leak a
+            // value: only variable names, endpoint names and 8-char fingerprints.
+            signing: {
+                control: {
+                    variable: 'DEPLOYMENT_CONTROL_SECRET',
+                    endpoints: ['POST /deploy/prepare', 'GET /deploy/release'],
+                    fingerprint: secretFingerprint(config.controlSecret),
+                },
+                rollout: {
+                    variable: 'DEPLOYMENT_WEBHOOK_SECRET',
+                    endpoints: ['POST /deploy/approve', 'POST /deploy'],
+                    fingerprint: secretFingerprint(config.secret),
+                },
+            },
         });
     }
 

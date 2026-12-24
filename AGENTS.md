@@ -3441,6 +3441,15 @@ the environment copy cannot fix RELEASE; it can never see it.
 - Fingerprints (and the identity payload) are 8 hex chars, presence booleans and
   variable names — never a value, never a full hash. Rotation is manual and
   documented in `docs/DEPLOYMENT.md` ("Rotating both secrets").
+- **`deploy-control.js compare --url …` is the bad_signature triage**: it prints the
+  fingerprint this job signs with, each receiver's verifying fingerprint + mode, and
+  a `MISMATCH` verdict naming the exact entry to fix (the **repository** secret, plus
+  deleting the `production` Environment duplicate that can shadow only for jobs that
+  declare that environment). Read-only: no signature, no registration, no values.
+  `GET /deploy/identity` also publishes `signing.control` / `signing.rollout`
+  (variable → endpoints → 8-char fingerprint), so the node answers "which secret
+  authenticates what" itself. `GITHUB_TOKEN` is irrelevant here: it only signs the
+  GitHub REST verification that runs after the HMAC is accepted.
 - Tests: `tests/deploymentControlSecretContract.test.js` (11) pins one variable
   per capability, fail-fast, no fallback, UTF-8 SHA-256/8 fingerprints and the
   four required secret cases. `tests/deploymentSecretDiagnostics.test.js` (17) covers matching,

@@ -19,6 +19,7 @@
  *   node scripts/deploy-control.js identity --url <control>
  *   node scripts/deploy-control.js fingerprint [--expect-control]
  *   node scripts/deploy-control.js audit [--cwd <dir>]
+ *   node scripts/deploy-control.js compare --url <control>
  */
 
 const fs = require('fs');
@@ -509,6 +510,58 @@ async function main() {
         return;
     }
 
+    if (command === 'compare') {
+        // The one command that answers "why is registration rejected with
+        // bad_signature": it prints the fingerprint THIS side signs with and the
+        // fingerprint each receiver verifies with, then names the exact entry to
+        // correct. Read-only: no signature, no registration, no secrets.
+        const target = args.url || process.env.DEPLOY_CONTROL_URL;
+        if (!target) fail('compare needs --url (or DEPLOY_CONTROL_URL) — the receiver to compare against');
+        const urls = controlUrls(target);
+        console.log(`signing side   GitHub Actions job: ${describeSecret(controlResolved)}`);
+        let compared = 0;
+        let mismatched = 0;
+        for (const base of urls) {
+            const identity = await readIdentity(base);
+            if (!identity) {
+                console.log(`receiver       ${base}: no identity (unreachable, or a build older than this command)`);
+                continue;
+            }
+            const nodeFingerprint = identity.controlSecretFingerprint || null;
+            const nodeVariable = identity.controlSecretSource || 'unknown';
+            const mode = identity.credentialMode || 'unknown';
+            console.log(`receiver       ${base} (${identity.nodeId || identity.role || '?'}): `
+                + `${nodeVariable} fingerprint ${nodeFingerprint || 'none'} · mode ${mode}`);
+            compared += 1;
+            if (controlResolved.usable && nodeFingerprint && nodeFingerprint !== controlResolved.fingerprint) {
+                mismatched += 1;
+            }
+        }
+        if (!compared) {
+            fail('compare found no receiver to compare with — check the URL and that the control API is enabled');
+        }
+        if (!controlResolved.usable) {
+            fail(`this job resolved no usable ${CONTROL_SECRET_VAR}, so registration cannot be signed.`
+                + ' There is no fallback, and it must be a REPOSITORY secret because RELEASE declares no'
+                + ' environment.');
+        }
+        if (mismatched) {
+            fail(`MISMATCH — this job signs with ${controlResolved.fingerprint}, and ${mismatched} receiver(s)`
+                + ' verify a different value. Registration will be rejected with 401 bad_signature.'
+                + `\n  Correct: set the REPOSITORY Actions secret ${CONTROL_SECRET_VAR} to the value the node`
+                + ' holds (Settings -> Secrets and variables -> Actions -> Repository secrets ->'
+                + ` ${CONTROL_SECRET_VAR}), then delete any ${CONTROL_SECRET_VAR} under`
+                + ' Settings -> Environments -> production so it can never shadow the repository copy.'
+                + '\n  Do NOT touch GITHUB_TOKEN or ' + WEBHOOK_SECRET_VAR + ': only '
+                + CONTROL_SECRET_VAR + ' signs release registration.'
+                + `\n  A receiver that reports ${WEBHOOK_SECRET_VAR} is running a build that still falls back;`
+                + ' deploy the current build instead of changing secrets.');
+        }
+        console.log(`verdict: MATCH — ${compared} receiver(s) verify the value this job signs with`
+            + ` (${controlResolved.fingerprint}).`);
+        return;
+    }
+
     const releaseId = requireArg(args, 'release-id');
     const sha = requireArg(args, 'sha').toLowerCase();
 
@@ -659,7 +712,8 @@ async function main() {
         return;
     }
 
-    fail(`unknown command "${command || ''}" — use "prepare", "approve", "status", "probe", "identity", "fingerprint" or "audit"`);
+    fail(`unknown command "${command || ''}" — use "prepare", "approve", "status", "probe", "identity",`
+        + ' "fingerprint", "compare" or "audit"');
 }
 
 if (require.main === module) {

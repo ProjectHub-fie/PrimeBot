@@ -253,6 +253,62 @@ The same value on both variables still works, but is reported as `shared_secret`
 with a warning at startup and in `deploy-control.js fingerprint` — one credential
 would then be able to both register a release and ask a node to deploy.
 
+#### Which secret signs which request
+
+| Request | Signed with |
+| --- | --- |
+| `POST /deploy/prepare`, `GET /deploy/release` | `DEPLOYMENT_CONTROL_SECRET` |
+| `POST /deploy/approve`, `POST /deploy` | `DEPLOYMENT_WEBHOOK_SECRET` |
+
+The running receiver publishes this map itself, at `GET /deploy/identity` →
+`signing.control` / `signing.rollout` (variable name, endpoint names and an 8-char
+fingerprint each). The answer therefore comes from the node that will verify the
+request, not from reading the code, and it cannot leak a value.
+
+`GITHUB_TOKEN` has nothing to do with it. It authenticates the GitHub REST calls
+that verify a release tag/run **after** the HMAC has been accepted; a bad token
+produces `github_token_unconfigured` or `github verification <check>: failed`,
+never `bad_signature`.
+
+The signature is `HMAC-SHA256(secret, "<timestamp>\n<nonce>\n<body>")`, lowercase
+hex, sent as `x-primebot-signature` with `x-primebot-timestamp` and
+`x-primebot-nonce`; the receiver trims surrounding whitespace from its own copy
+before using it as the key, accepts a ±5 min window and burns the nonce. Both
+sides use `utils/deployment/auth.js`, so the format cannot drift — and
+`tests/deploymentSecretCompare.test.js` recomputes the digest with plain `crypto`
+to prove it independently.
+
+#### Diagnosing `401 bad_signature` in one command
+
+```bash
+node scripts/deploy-control.js compare --url http://<node>:<port>
+```
+
+```text
+signing side   GitHub Actions job: DEPLOYMENT_CONTROL_SECRET fingerprint 8a80e3d8
+receiver       http://sn1:8790 (sn1): DEPLOYMENT_CONTROL_SECRET fingerprint 707e482a · mode dual_secret
+deploy-control: MISMATCH — this job signs with 8a80e3d8, and 1 receiver(s) verify a
+different value. Registration will be rejected with 401 bad_signature.
+  Correct: set the REPOSITORY Actions secret DEPLOYMENT_CONTROL_SECRET to the value
+  the node holds (Settings → Secrets and variables → Actions → Repository secrets),
+  then delete any DEPLOYMENT_CONTROL_SECRET under Settings → Environments →
+  production so it can never shadow the repository copy.
+  Do NOT touch GITHUB_TOKEN or DEPLOYMENT_WEBHOOK_SECRET: only
+  DEPLOYMENT_CONTROL_SECRET signs release registration.
+  A receiver that reports DEPLOYMENT_WEBHOOK_SECRET is running a build that still
+  falls back; deploy the current build instead of changing secrets.
+```
+
+`compare` signs nothing, registers nothing and prints no value; it exits non-zero
+on a mismatch, so it is safe to run in a terminal or as a workflow step.
+
+**GitHub scope rule — the trap.** An environment secret shadows the repository
+secret **only inside a job that declares `environment:`**. The RELEASE job does not
+(that is what keeps the approval in DEPLOY), so RELEASE always signs with the
+**repository** copy. Rotating `DEPLOYMENT_CONTROL_SECRET` under
+*Settings → Environments → production* therefore changes nothing that RELEASE can
+see, and the fingerprint keeps reporting the repository value.
+
 #### `401 bad_signature` on registration
 
 `bad_signature` means the receiver has a secret configured (it is not
