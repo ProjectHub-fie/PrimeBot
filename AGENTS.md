@@ -3397,3 +3397,68 @@ guess an emoji id** and never substitute an unrelated Unicode emoji.
   deployment. A set `DEPLOYMENT_CONTROL_SECRET` always wins over the
   `DEPLOYMENT_WEBHOOK_SECRET` fallback, so setting GitHub's control secret to
   the webhook secret only works when the node control secret is unset.
+
+## Deployment-control auth (`401 bad_signature`) — repo vs environment scope
+
+Registration (`POST /deploy/prepare`) is verified by the **receiver inside the bot
+process** on each node (`utils/deployment/receiver.js`, started by `index.js` when
+`DEPLOYMENT_ENABLED=true`), using `DEPLOYMENT_CONTROL_SECRET` resolved **once at
+process start** (`utils/deployment/config.js` → `utils/deployment/secrets.js`).
+The signed request comes from the **RELEASE** job, which has **no `environment:`**,
+so `secrets.DEPLOYMENT_CONTROL_SECRET` there is the **repository** secret only.
+The DEPLOY job runs inside `environment: production`, where an environment secret
+of the same name *shadows* the repository one. Two copies with different values
+therefore make the two sections of one workflow sign with two different keys —
+the actual production failure (`GitHub 8a80e3d8`, node `707e482a`). **Keep
+`DEPLOYMENT_CONTROL_SECRET` at the repository level and nowhere else.** Rotating
+the environment copy cannot fix RELEASE; it can never see it.
+
+- **The receiver falls back to `DEPLOYMENT_WEBHOOK_SECRET` when its control secret
+  is unset**, so a node without `DEPLOYMENT_CONTROL_SECRET` verifies with a
+  different key while looking perfectly configured. `credentialMode` in
+  `/deploy/identity` and the startup log now say `webhook_fallback` explicitly;
+  a control secret that is present-but-blank is a **startup problem** (receiver
+  refuses to start) instead of a silent fallback.
+- **One canonicalizer + one fingerprint**, `utils/deployment/secrets.js`
+  (`canonicalize` = trim, `fingerprint` = SHA-256/8 hex). `auth.js` delegates to
+  it, so the signer, the verifier and the diagnostics can never disagree. Never
+  re-implement either — a different trim or hash makes identical secrets look
+  different.
+- **The client preflights `/deploy/identity`** (`prepare`, `status`) and refuses
+  to send a signature that is certain to 401, naming both sides and the variable
+  each used. A host that cannot answer the probe is never treated as a mismatch
+  (the signed call decides, as before); `--skip-preflight` disables it.
+- **`deploy-control.js fingerprint [--expect-control]`** prints
+  `control|webhook: <VAR> fingerprint <8hex>` and `mode:`. Both workflow sections
+  run it, so one run's log shows a repo-vs-environment split immediately;
+  RELEASE uses `--expect-control` so a missing repo secret fails before the tag.
+- Fingerprints (and the identity payload) are 8 hex chars, presence booleans and
+  variable names — never a value, never a full hash. Rotation is manual and
+  documented in `docs/DEPLOYMENT.md` ("Rotating both secrets").
+- Tests: `tests/deploymentSecretDiagnostics.test.js` (17) covers matching,
+  mismatch-without-request, missing, short, whitespace/CRLF, fallback, precedence,
+  legacy identity payloads and the no-leak rule.
+
+### Stale node secret after a restart — read the SOURCE, not the value
+
+A node's `DEPLOYMENT_CONTROL_SECRET` can come from four places and a restart
+re-reads all of them, so an unchanged fingerprint means an unchanged **source**:
+the panel env (needs a **wrapper** restart — `start-bot.js` spawns `index.js` with
+`env: process.env`, so restarting only the child re-uses the old snapshot),
+`./.env` read by `require('dotenv').config()` in `index.js` (last duplicate wins),
+`.env.local` / `.env.production` (this repo **never** loads them — editing one
+changes nothing), or dotenv's own `DOTENV_CONFIG_PATH` / `DOTENV_CONFIG_OVERRIDE`
+(which inverts precedence). GitHub is never the source: nodes never read GitHub
+secrets.
+
+- `utils/deployment/envSources.js` `auditSecretSources()` reports, per source,
+  presence + 8-char fingerprint + line/duplicate count, the effective source, and
+  every conflicting source. Never values, never full hashes.
+- `node scripts/deploy-control.js audit [--cwd <app>] [--url <node>]` prints it,
+  compares it with the live `/deploy/identity` (`pid`/`startedAt` prove whether a
+  restart happened) and names the smallest fix.
+- Startup logs `[DEPLOY] control secret sources — …` from the same function, and
+  fingerprints `config.controlSecret || config.secret` — the exact value
+  `authenticate()`/`authorize()` verify with, never a single possibly-undefined
+  field.
+- Tests: `tests/deploymentEnvSources.test.js` (15).

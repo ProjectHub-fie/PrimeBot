@@ -114,6 +114,11 @@ async function harness({
         nodeId: 'sn1',
         role: 'sn1',
         secret: SECRET,
+        controlSecret: SECRET,
+        controlSecretSource: 'DEPLOYMENT_CONTROL_SECRET',
+        credentialMode: 'dual_secret',
+        controlSecretPresent: true,
+        webhookSecretPresent: true,
         port: 0,
         bind: '127.0.0.1',
         repoDir: path.join(os.tmpdir(), `primebot-deploy-${crypto.randomUUID()}`),
@@ -214,6 +219,15 @@ test('receiver: /deploy/identity reports the secret source and fingerprints with
         assert.match(body.controlSecretFingerprint, /^[0-9a-f]{8}$/);
         assert.match(body.webhookSecretFingerprint, /^[0-9a-f]{8}$/);
         assert.ok(['DEPLOYMENT_CONTROL_SECRET', 'DEPLOYMENT_WEBHOOK_SECRET'].includes(body.controlSecretSource));
+        // Both sides must be able to prove they use the same scheme, and the
+        // fallback must be visible — a node verifying with the webhook secret
+        // is otherwise indistinguishable from a node with a wrong control
+        // secret, which is what made the production 401 unexplainable.
+        assert.equal(body.fingerprintAlgorithm, 'sha256:8');
+        assert.ok(['dual_secret', 'webhook_fallback'].includes(body.credentialMode));
+        assert.equal(typeof body.controlSecretPresent, 'boolean');
+        assert.equal(typeof body.webhookSecretPresent, 'boolean');
+        assert.equal(body.webhookSecretPresent, true);
         assert.equal(JSON.stringify(body).includes(SECRET), false);
     } finally { await h.close(); }
 });

@@ -561,7 +561,19 @@ function createDeploymentReceiver({
             ok: true,
             nodeId,
             role: config.role,
+            // Enough for a caller to compare fingerprints with certainty and to
+            // see a fallback, and nothing more: no value, no full hash.
+            credentialMode: config.credentialMode || (config.controlSecretFallback ? 'webhook_fallback' : 'dual_secret'),
+            fingerprintAlgorithm: 'sha256:8',
+            // Answers "did the process actually restart?" without /health: a
+            // restart that never happened is indistinguishable from a value
+            // that never changed, otherwise.
+            pid: process.pid,
+            uptimeSeconds: Math.round(process.uptime()),
+            startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
             controlSecretSource: source,
+            controlSecretPresent: config.controlSecretPresent === true,
+            webhookSecretPresent: config.webhookSecretPresent === true,
             controlSecretFingerprint: secretFingerprint(config.controlSecret || config.secret),
             webhookSecretFingerprint: secretFingerprint(config.secret),
         });

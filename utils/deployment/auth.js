@@ -12,25 +12,27 @@
  */
 
 const crypto = require('crypto');
+const { canonicalize, fingerprint } = require('./secrets');
 
 const NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
-const MIN_SECRET_LENGTH = 16;
+const MIN_SECRET_LENGTH = require('./secrets').MIN_SECRET_LENGTH;
 
 /**
  * Secrets are opaque, but a value saved in a hosting panel or a GitHub secret
- * can pick up a trailing newline. The receiver already trims its configured
- * value (config.firstNonBlank); trimming here too makes both sides derive the
- * same key instead of returning a misleading `bad_signature`.
+ * can pick up a trailing newline. Canonicalization lives in `./secrets` so the
+ * signer, the verifier and the diagnostics all derive the same key.
  */
 function normalizeSecret(value) {
-    return String(value == null ? '' : value).trim();
+    return canonicalize(value);
 }
 
-/** A non-reversible, log-safe identifier for a secret (never the secret). */
+/**
+ * A non-reversible, log-safe identifier for a secret (never the secret, never
+ * the full hash). Delegates to `./secrets` so GitHub and the receiver can never
+ * calculate it differently.
+ */
 function secretFingerprint(value) {
-    const normalized = normalizeSecret(value);
-    if (!normalized) return null;
-    return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 8);
+    return fingerprint(value);
 }
 
 function canonicalString({ timestamp, nonce, body }) {

@@ -262,6 +262,164 @@ prints the local fingerprints from the environment. If the GitHub run's
 are different. On a build older than this command the endpoint returns 404 and
 the command says so; deploy that build once, then re-check.
 
+#### Why GitHub and the node disagree: repository vs environment scope
+
+The most common cause of `401 bad_signature` is not a typo — it is **two copies
+of the same secret name holding different values**. GitHub resolves `secrets.*`
+per job, and the two sections of this workflow differ:
+
+| Job | Declares | `secrets.DEPLOYMENT_CONTROL_SECRET` resolves to |
+| --- | --- | --- |
+| `release` (SECTION 1) | no `environment:` | the **repository** secret |
+| `deploy` (SECTION 2) | `environment: production` | the **environment** secret, which *shadows* the repository one |
+
+Registration happens in SECTION 1. So rotating the value on the `production`
+environment page fixes SECTION 2 and leaves SECTION 1 signing with the old
+value — the run fails with `401` while every node holds the new one.
+
+**Rule: `DEPLOYMENT_CONTROL_SECRET` belongs at the REPOSITORY level.** Keep no
+environment-scoped copy of it; delete it if one exists. `DEPLOYMENT_WEBHOOK_SECRET`
+follows the same shadowing rule — it may live at either scope, but only one copy
+may exist, or the two sections will disagree about it too.
+
+Both sections now print what they resolved, before signing anything:
+
+```text
+control: DEPLOYMENT_CONTROL_SECRET fingerprint 8a80e3d8
+webhook: DEPLOYMENT_WEBHOOK_SECRET fingerprint 707e482a
+mode: dual_secret
+```
+
+RELEASE runs it with `--expect-control`, so a missing repository secret fails
+before the tag is created, and a webhook fallback does not satisfy it. Compare
+those lines with the node's `GET /deploy/identity` `controlSecretFingerprint`:
+equal fingerprints mean an equal key.
+
+`prepare` and `status` also **preflight** `/deploy/identity` and refuse to send a
+signature that is certain to be rejected, naming both sides and the variable
+each used:
+
+```text
+deploy-control: secret mismatch — refusing to sign a request that would fail with 401 bad_signature.
+  GitHub (this job): DEPLOYMENT_CONTROL_SECRET fingerprint 8a80e3d8
+  https://sn1.example:8790 (sn1) verifies with DEPLOYMENT_WEBHOOK_SECRET (fallback — DEPLOYMENT_CONTROL_SECRET is unset on the node) fingerprint 707e482a
+  Fix: put the SAME DEPLOYMENT_CONTROL_SECRET value on every node (its environment AND its .env, then restart the receiver) and in GitHub — and keep the GitHub copy at the REPOSITORY level, because RELEASE runs outside the `production` environment.
+```
+
+A node that cannot answer the probe (older build, unreachable host) is never
+treated as a mismatch: the signed call decides, exactly as before, so the probe
+can never block a legitimate registration. `--skip-preflight` forces that path.
+
+#### Same fingerprint after a restart — where a stale value comes from
+
+A restart re-reads the same sources, so a fingerprint that does not change is a
+value that was never updated *in the source the process actually reads*. GitHub
+is never that source: nodes do not read GitHub secrets, so a stale node value can
+only come from the node's own environment. There are exactly four possibilities,
+and they are distinguishable:
+
+| Source | Read by the bot? | How to recognise it |
+| --- | --- | --- |
+| hosting panel environment (Wispbyte) | yes — passed to `start-bot.js`, then to the child | `process.env` present; a restart of the **wrapper** is required, see below |
+| `./.env` (relative to the working directory) | yes — `require('dotenv').config()` in `index.js` | file present, fingerprint reported; a duplicate line means the **last** one wins |
+| `./.env.local` (and `.env.production` / `.env.development`) | **no** — this repository never loads them | file present with a *different* fingerprint, and nothing changes when you edit it |
+| `DOTENV_CONFIG_PATH` / `DOTENV_CONFIG_OVERRIDE` | yes — dotenv reads these itself | a non-default dotenv path, or `.env` beating the panel |
+
+Ask the node, without a secret in sight:
+
+```bash
+node scripts/deploy-control.js audit --cwd /path/to/app --url http://<node>:<port>
+```
+
+```text
+variable: DEPLOYMENT_CONTROL_SECRET
+process.env: absent
+.env (loaded): present fingerprint 74786fa1 line 3
+.env.local (NOT loaded by index.js): present fingerprint 4b0d2f74 line 1
+effective: .env fingerprint 74786fa1
+live receiver http://sn1:8790: node=sn1 control=DEPLOYMENT_CONTROL_SECRET fingerprint 74786fa1 pid=1234 up=3m startedAt=…
+live receiver uses the effective value: yes
+smallest fix: .env.local is never read — move its value into .env or the panel, then restart the whole process.
+```
+
+The `audit` command is local and unsigned: it reads the files, reports the
+**source**, the **line number**, any duplicate declaration, any second file
+holding a different value, and then compares that with the **running** receiver's
+published fingerprint, `pid` and `startedAt`. It prints the smallest fix.
+
+**The restart trap.** `npm start` runs `start-bot.js`, which spawns `index.js`
+with `spawn(..., { env: process.env })`. The child inherits the environment
+snapshot taken when the **wrapper** started. `start-bot.js` also re-spawns the
+child after a crash. So:
+
+- killing/restarting only the bot **child** re-uses the old environment — the
+  panel value you just changed is never seen;
+- the whole `start-bot.js` process (or the panel's "restart app" action) must
+  restart for a panel change to take effect;
+- editing `.env` does **not** need a wrapper restart (the child re-reads it), but
+  it does need the child to restart.
+
+If `audit` shows the sources already resolve to the expected value while the
+live receiver still reports the old fingerprint — with an old `pid`/`startedAt` —
+the process did not restart. That is the answer, and the fix is a real restart,
+not another secret edit.
+
+The same one-line summary is printed at every startup:
+
+```text
+[DEPLOY] control secret sources — process.env absent · .env fingerprint 707e482a · effective: .env fingerprint 707e482a
+```
+
+so the node's own log shows the source of the value it is verifying with.
+
+#### Rotating both secrets
+
+Treat any secret that has appeared in a terminal, a chat, a screenshot, a log or
+an issue as compromised. There is **no automatic rotation** here: nothing rotates
+a secret for you, and nothing should — a background rotation would need the
+credential it is replacing and would silently drift from the node configuration.
+
+Generate two **independent** values (never reuse one for both roles, never reuse
+a previous value):
+
+```bash
+# 32 random bytes, URL-safe: 43 characters, no quotes, no newline
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+```
+
+Run it twice — once for `DEPLOYMENT_CONTROL_SECRET`, once for
+`DEPLOYMENT_WEBHOOK_SECRET`. Never paste either into a commit, an issue, a log
+or this repository.
+
+| Secret | Location | Scope | Why it belongs there |
+| --- | --- | --- | --- |
+| `DEPLOYMENT_CONTROL_SECRET` | GitHub → Settings → Secrets and variables → Actions → **Repository secrets** | repository | `release` has no `environment:`; an environment copy is invisible to it |
+| `DEPLOYMENT_CONTROL_SECRET` | Each node's environment — panel variable **and** `.env`, same value | sn1, sn2, sn3 | the receiver verifies registration with it |
+| `DEPLOYMENT_WEBHOOK_SECRET` | GitHub → **Repository secrets**, or the `production` environment only | one scope only | `deploy` records the approval and starts the rollout |
+| `DEPLOYMENT_WEBHOOK_SECRET` | Each node's environment | sn1, sn2, sn3 | `/deploy` and `/deploy/approve` verify with it |
+| `DEPLOY_CONTROL_URL` | Repository **variable** | repository | not a secret; RELEASE needs it |
+
+Order matters, because a receiver resolves both secrets **once at startup**:
+
+1. Set the two new values on all three nodes (panel + `.env`).
+2. Restart each receiver. A new environment value is invisible to a running
+   process — this is the single most common "I set it but it still fails".
+3. Confirm each node reports the new fingerprints:
+   `node scripts/deploy-control.js identity --url http://<node>:<port>`
+4. Only then set the GitHub secrets to the same values, at the prompt:
+   `gh secret set DEPLOYMENT_CONTROL_SECRET --repo ProjectHub-fie/PrimeBot`
+   `gh secret set DEPLOYMENT_WEBHOOK_SECRET --repo ProjectHub-fie/PrimeBot`
+5. Delete any environment-scoped duplicate so the repository value is the only
+   one: `gh secret delete DEPLOYMENT_CONTROL_SECRET --env production --repo ProjectHub-fie/PrimeBot`
+   and check Settings → Environments → `production` → Secrets.
+6. Prove it without deploying: `check-secret` prints `secret matches` per host,
+   and the next RELEASE run prints `mode: dual_secret` with a fingerprint equal
+   to each node's.
+
+Between steps 2 and 4 the nodes and GitHub hold different values, so a release
+attempt fails with the preflight mismatch above. That is expected, and far
+better than a silent `401`. Rotate when no release is in flight.
+
 `missing_auth_headers` in the receiver log is not a failed deployment. It is the
 expected response to an **unsigned** request, historically the `probe` command's
 unsigned `POST /deploy/prepare`. `probe` now uses the unauthenticated
@@ -294,7 +452,7 @@ dashboard. It is the deployment receiver inside the bot process on every node
 | --- | --- | --- | --- |
 | `/deploy/prepare` | POST | HMAC-SHA256, `DEPLOYMENT_CONTROL_SECRET` | Register/refresh a release (`READY` only after GitHub verifies the tag and run) |
 | `/deploy/release?releaseId=…` | GET | HMAC-SHA256, `DEPLOYMENT_CONTROL_SECRET` | Read a release back (read-only) |
-| `/deploy/identity` | GET | none (fingerprints only) | Node id/role, which variable supplied the control secret, truncated secret fingerprints |
+| `/deploy/identity` | GET | none (fingerprints only) | Node id/role, which variable supplied the control secret, `credentialMode` (`dual_secret` \| `webhook_fallback`), `fingerprintAlgorithm: sha256:8`, presence booleans and the two truncated fingerprints |
 | `/deploy/approve` | POST | HMAC-SHA256, `DEPLOYMENT_WEBHOOK_SECRET` | Record the verified `production` approval |
 | `/deploy` | POST | HMAC-SHA256, `DEPLOYMENT_WEBHOOK_SECRET` | Start the rollout |
 | `/health` | GET | HMAC-SHA256 | Running SHA / node id |

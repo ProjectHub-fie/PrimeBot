@@ -13,6 +13,10 @@
 
 const path = require('path');
 const { normalizeNodeRole, resolveNodeIdentity } = require('../nodeIdentity');
+const {
+    resolveSecret, credentialMode, MIN_SECRET_LENGTH: SECRET_MIN,
+    CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
+} = require('./secrets');
 
 const DEFAULTS = Object.freeze({
     port: 8790,
@@ -27,7 +31,7 @@ const DEFAULTS = Object.freeze({
     deployWorkflow: 'release-deploy.yml',
 });
 
-const MIN_SECRET_LENGTH = 16;
+const MIN_SECRET_LENGTH = SECRET_MIN;
 
 function toInt(value, fallback) {
     const n = Number.parseInt(value, 10);
@@ -84,24 +88,38 @@ function resolveDeploymentConfig(env = process.env) {
     const identity = resolveNodeIdentity(env);
     const explicitNodeId = String(env.DEPLOYMENT_NODE_ID || '').trim().toLowerCase();
     const nodeId = explicitNodeId || identity.role;
-    // Trim both: a panel/GitHub value saved with a trailing newline must not
-    // become a different HMAC key from the other side. `firstNonBlank` already
-    // trims; using it for the webhook secret too keeps the two roles consistent.
-    const secret = firstNonBlank(env.DEPLOYMENT_WEBHOOK_SECRET) || '';
+    // Both secrets resolve through one helper so the receiver, the client and
+    // the startup log agree on the canonical value, the fingerprint and — just
+    // as important — WHICH variable supplied it. A blank control secret falls
+    // back to the webhook secret, and that fallback must be reported, not
+    // hidden: the fingerprint an operator compares is then the webhook
+    // secret's, which reads like a wrong control secret.
+    const webhookResolved = resolveSecret(env, WEBHOOK_SECRET_VAR);
     // Registration is a different capability from deploying: the RELEASE
     // section gets its own secret so the section that prepares a release never
     // holds the credential that can ask a node to deploy.
-    const explicitControlSecret = firstNonBlank(env.DEPLOYMENT_CONTROL_SECRET);
-    const controlSecret = explicitControlSecret || secret;
+    const controlResolved = resolveSecret(env, CONTROL_SECRET_VAR, { fallbackVar: WEBHOOK_SECRET_VAR });
+    const secret = webhookResolved.value;
+    const controlSecret = controlResolved.value;
     const stageOrder = parseStageOrder(env.DEPLOYMENT_STAGE_ORDER);
     const repoDir = path.resolve(env.DEPLOYMENT_REPO_DIR || path.join(__dirname, '..', '..'));
 
     const problems = [];
+    const warnings = [];
     if (requested) {
         if (secret.length < MIN_SECRET_LENGTH) {
             problems.push(`DEPLOYMENT_WEBHOOK_SECRET must be at least ${MIN_SECRET_LENGTH} characters`);
         }
-        if (controlSecret && controlSecret.length < MIN_SECRET_LENGTH) {
+        // A control secret that is present but unusable is a configuration
+        // error, not a fallback: silently switching the registration key to the
+        // webhook secret is exactly how a 401 becomes unexplainable.
+        if (controlResolved.issues.includes('too_short') || controlResolved.issues.includes('blank')) {
+            problems.push(`DEPLOYMENT_CONTROL_SECRET is set but is blank or shorter than ${MIN_SECRET_LENGTH} characters — fix it or unset it (unset means it falls back to DEPLOYMENT_WEBHOOK_SECRET)`);
+        }
+        if (controlResolved.fallback) {
+            warnings.push('DEPLOYMENT_CONTROL_SECRET is unset — release registration falls back to DEPLOYMENT_WEBHOOK_SECRET. Set a separate control secret on this node and in GitHub to keep registration separate from deployment.');
+        }
+        if (controlSecret.length < MIN_SECRET_LENGTH) {
             problems.push(`DEPLOYMENT_CONTROL_SECRET must be at least ${MIN_SECRET_LENGTH} characters`);
         }
         if (!stageOrder.includes(nodeId)) {
@@ -122,10 +140,17 @@ function resolveDeploymentConfig(env = process.env) {
         role: identity.role,
         secret,
         controlSecret,
-        // Which variable actually supplied the key. Logged at startup (with a
+        // Which variable actually supplied each key. Logged at startup (with a
         // fingerprint only) so an operator can see a fallback immediately.
-        secretSource: 'DEPLOYMENT_WEBHOOK_SECRET',
-        controlSecretSource: explicitControlSecret ? 'DEPLOYMENT_CONTROL_SECRET' : 'DEPLOYMENT_WEBHOOK_SECRET',
+        secretSource: webhookResolved.source,
+        controlSecretSource: controlResolved.source,
+        controlSecretPresent: controlResolved.present && !controlResolved.fallback,
+        webhookSecretPresent: webhookResolved.present,
+        controlSecretFallback: controlResolved.fallback,
+        controlSecretIssues: controlResolved.issues,
+        webhookSecretIssues: webhookResolved.issues,
+        credentialMode: credentialMode(controlResolved),
+        warnings,
         port: toInt(env.DEPLOYMENT_PORT, DEFAULTS.port),
         bind: String(env.DEPLOYMENT_BIND || DEFAULTS.bind),
         repoDir,
