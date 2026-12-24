@@ -246,6 +246,7 @@ jobs:
           node scripts/deploy-control.js resolve-run \
             --sha "$COMMIT_SHA" \
             --repo "${{ github.repository }}" \
+            --exclude-run-id "${{ github.run_id }}" \
             --wait-ms 420000 \
             --poll-ms 15000 \
             --output "$GITHUB_OUTPUT"

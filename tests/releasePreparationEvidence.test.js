@@ -235,6 +235,36 @@ test('the resolver needs a token, a repo and a valid sha', async () => {
     })).reason, 'no_verification_workflow_configured');
 });
 
+test('the asking run is excluded, so it can never wait for itself', async () => {
+    const api = apiStub([
+        run({
+            id: 8001, path: '.github/workflows/release-deploy.yml',
+            created_at: '2026-12-24T09:00:00Z', run_started_at: '2026-12-24T09:00:00Z',
+        }),
+        run({
+            id: 8002, path: '.github/workflows/release-deploy.yml', status: 'in_progress', conclusion: null,
+            created_at: '2026-12-24T10:00:00Z', run_started_at: '2026-12-24T10:00:00Z',
+        }),
+    ]);
+    // With the current run excluded, the earlier completed success is the
+    // evidence — no 7-minute wait for a run that is waiting for itself.
+    const excluded = await resolveVerificationRun({
+        repo: REPO, token: 't', commitSha: SHA, workflowFiles: ['release-deploy.yml'],
+        excludeRunIds: [8002], api, waitMs: 0,
+    });
+    assert.equal(excluded.ok, true);
+    assert.equal(excluded.runId, 8001);
+
+    // Without the exclusion the resolver would sit on itself and time out —
+    // which is the failure mode this guards.
+    const included = await resolveVerificationRun({
+        repo: REPO, token: 't', commitSha: SHA, workflowFiles: ['release-deploy.yml'],
+        api, waitMs: 0,
+    });
+    assert.equal(included.ok, false);
+    assert.equal(included.reason, 'verification_run_in_progress');
+});
+
 // ── 3. The receiver: evidence in, provenance recorded ────────────────────
 
 function configFor() {
@@ -384,6 +414,8 @@ test('registration never sends this run as the verification run', () => {
     assert.match(src, /--verification-workflow "\$VERIFICATION_WORKFLOW"/);
     assert.match(src, /id: evidence/);
     assert.match(src, /scripts\/deploy-control\.js resolve-run/);
+    // The current run must be excluded from its own candidate list.
+    assert.match(src, /resolve-run[\s\S]{0,200}--exclude-run-id "\$\{\{\s*github\.run_id\s*\}\}"/);
     assert.match(src, /--run-id "\$\{\{\s*github\.run_id\s*\}\}"/);
 });
 

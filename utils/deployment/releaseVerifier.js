@@ -249,6 +249,7 @@ async function verifyDeployApproval({
  */
 async function resolveVerificationRun({
     repo, token, commitSha, workflowFiles = DEFAULT_VERIFICATION_WORKFLOWS,
+    excludeRunIds = [],
     api = githubJson, diag = null, waitMs = 0, pollMs = 5000,
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.() || resolve),
     now = () => Date.now(),
@@ -262,6 +263,15 @@ async function resolveVerificationRun({
         .filter(Boolean);
     if (!files.length) return { ok: false, reason: 'no_verification_workflow_configured' };
 
+    // The run asking the question must never be a candidate: it is still
+    // `in_progress`, so "waiting for the newest run" would mean waiting for
+    // itself for the full timeout and then failing. `release-deploy.yml` is in
+    // the allowlist (a previous successful release run is genuine evidence), so
+    // this exclusion is load-bearing, not cosmetic.
+    const excluded = new Set(
+        (Array.isArray(excludeRunIds) ? excludeRunIds : [excludeRunIds])
+            .map(Number).filter((id) => Number.isFinite(id) && id > 0),
+    );
     const deadline = now() + Math.max(0, Number(waitMs) || 0);
     for (;;) {
         const candidates = [];
@@ -274,6 +284,7 @@ async function resolveVerificationRun({
             if (!res.ok || !res.body) continue;
             for (const run of Array.isArray(res.body.workflow_runs) ? res.body.workflow_runs : []) {
                 if (normalizeSha(run.head_sha) !== sha) continue;
+                if (excluded.has(Number(run.id))) continue;
                 candidates.push({ ...run, __workflow: file });
             }
         }
@@ -282,7 +293,7 @@ async function resolveVerificationRun({
                 ok: false,
                 reason: 'no_verification_run_for_sha',
                 detail: `no run of ${files.join(', ')} exists for ${sha.slice(0, 12)}`,
-                hint: `Create one first: gh workflow run ${files[files.length - 1]} --ref ${sha}`
+                hint: `Create one first: gh workflow run primebot-tests.yml --ref ${sha}`
                     + ' (or wait for the push-triggered CI run to finish), then dispatch this workflow again.',
             };
         }

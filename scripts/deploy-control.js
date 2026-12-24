@@ -639,8 +639,16 @@ async function main() {
         console.log(`commit:    ${targetSha}`);
         console.log(`repository: ${repo}`);
         console.log(`candidate workflows: ${workflows.join(', ')}`);
+        // The run that asked is still in progress, so it is never evidence.
+        const excludeRunIds = [args['exclude-run-id'], process.env.GITHUB_RUN_ID]
+            .filter((value) => value != null && String(value).trim() !== '')
+            .flatMap((value) => String(value).split(','))
+            .map((value) => Number(String(value).trim()))
+            .filter((value) => Number.isFinite(value) && value > 0);
+        if (excludeRunIds.length) console.log(`excluding this run: ${excludeRunIds.join(', ')}`);
         const resolved = await resolveVerificationRun({
-            repo, token, commitSha: targetSha, workflowFiles: workflows, waitMs, pollMs,
+            repo, token, commitSha: targetSha, workflowFiles: workflows,
+            excludeRunIds, waitMs, pollMs,
         });
         if (!resolved.ok) {
             console.log(`verification run: NOT AVAILABLE (${resolved.reason})`);

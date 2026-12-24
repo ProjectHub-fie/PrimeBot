@@ -312,7 +312,11 @@ it tags anything:
    **never** fall back to an older passing run (re-running a broken commit must
    not resurrect a stale pass);
 4. still queued/running → wait up to 7 minutes, then refuse
-   `verification_run_in_progress`.
+   `verification_run_in_progress`;
+5. the run asking the question is excluded (`--exclude-run-id "${{ github.run_id }}"`).
+   `release-deploy.yml` is in the allowlist, so without that exclusion the newest
+   candidate would be the current run and RELEASE would spend the whole timeout
+   waiting for itself.
 
 The node re-verifies the id it is handed (conclusion, `head_sha`, repository,
 workflow allowlist), so a caller can choose *which* completed run to point at but
