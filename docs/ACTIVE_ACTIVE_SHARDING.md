@@ -45,7 +45,11 @@ SHARD_MAX_PER_NODE=0              # 0 = SHARD_COUNT (no artificial cap)
 SHARD_MAX_CPU_PCT=85
 SHARD_MAX_RAM_PCT=85
 SHARD_ADD_DELAY_MS=750
-SHARD_RECONCILE_INTERVAL_MS=30000
+SHARD_RECONCILE_INTERVAL_MS=10000
+SHARD_FULL_RECONCILE_INTERVAL_MS=30000   # full re-plan cadence on a stable idle fleet
+SHARD_RENEW_INTERVAL_MS=20000            # lease renew on the cheap tick (lease/3)
+SHARD_DEGRADED_GRACE_MS=60000            # how long a shard may wait for soft capacity
+SHARD_RECONNECT_FAILURE_THRESHOLD=3      # recoverable closes before ownership is released
 SHARD_FAILOVER_ENABLED=true
 SHARD_FAIL_OPEN=false
 ```
@@ -55,6 +59,16 @@ Set it to the maximum number of shards one host may carry; a failed host's
 shards are distributed only to survivors with free capacity. When no survivor
 has capacity the cluster logs `capacity_exhausted` and keeps existing healthy
 ownership instead of overloading a node.
+
+`SHARD_MAX_CPU_PCT` / `SHARD_MAX_RAM_PCT` are **soft** signals, not a veto. If
+every alive node is above them, a shard that has been claimable for
+`SHARD_DEGRADED_GRACE_MS` is taken by the least-loaded alive node that is still
+below its **hard** shard cap (a "degraded takeover"). This is deliberate: a shard
+nobody serves is an outage, while a shard served by a busy node is only slower.
+The grace window stops a momentary spike from migrating work, and degraded
+claims share the `SHARD_RECOVERY_BATCH` budget so they cannot storm. Recovery
+(handing preferred shards back) still waits for the returning node to be under
+the soft thresholds.
 
 ## Ownership model
 
@@ -113,6 +127,19 @@ At no point can two hosts serve the same shard: the atomic claim and the
 fencing epoch prevent it. A node whose heartbeat reports a different
 `SHARD_COUNT` than the cluster is refused ownership until its configuration is
 fixed.
+
+## Reconciliation cost
+
+The reconcile loop ticks every `SHARD_RECONCILE_INTERVAL_MS` (10 s). A tick is
+**cheap** (renew the lease at most every `SHARD_RENEW_INTERVAL_MS`, no registry
+reads) unless a full re-plan is due: the fleet is churning, the bot is handling
+activity, this node owns no shards, or
+`SHARD_FULL_RECONCILE_INTERVAL_MS` has elapsed. A full re-plan takes one
+snapshot of `bot_shard_assignment` + `bot_node_status` and shares it between
+ownership verification and the claim, so it reads the registry twice rather than
+three times. Failover speed is unchanged while the bot is in use; on a quiet,
+stable fleet the loop stops waking the database every 10 s. See
+`docs/CPU_FAILOVER_INVESTIGATION.md`.
 
 ## Background jobs
 

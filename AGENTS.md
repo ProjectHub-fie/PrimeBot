@@ -3397,3 +3397,42 @@ guess an emoji id** and never substitute an unrelated Unicode emoji.
   deployment. A set `DEPLOYMENT_CONTROL_SECRET` always wins over the
   `DEPLOYMENT_WEBHOOK_SECRET` fallback, so setting GitHub's control secret to
   the webhook secret only works when the node control secret is unset.
+
+## Cluster CPU + failover: soft vs hard capacity, cheap reconcile
+
+Investigation and full numbers: `docs/CPU_FAILOVER_INVESTIGATION.md`.
+
+- **Soft capacity must never veto failover.** `fleetPlan.classifyNode` exposes
+  `overCapacity` (CPU/RAM above `SHARD_MAX_CPU_PCT` / `SHARD_MAX_RAM_PCT`) and
+  `overShards` (at the hard `SHARD_MAX_PER_NODE` cap) separately. `accepting`
+  honours both; `degradedEligible` honours only the hard cap. When NO node is
+  `accepting`, an unserved shard is taken by the least-loaded alive node below
+  its hard cap — but only after `SHARD_DEGRADED_GRACE_MS` past lease expiry, and
+  only within the `SHARD_RECOVERY_BATCH` budget. Before this, a fleet near its
+  CPU limit left a dead node's shards assigned to it forever ("failover never
+  completes"). Recovery (handing preferred shards back) still requires
+  `reclaimReady`, i.e. under the soft thresholds — recovery waits for capacity.
+- **Reconcile is two-tier.** `runtime.reconcile()` runs a full plan (one
+  `loadSnapshot()` shared by `verifyOwnership` + `claim({ snapshot })`) only
+  when the fleet is churning, the bot is busy, the node owns no shards, or
+  `SHARD_FULL_RECONCILE_INTERVAL_MS` elapsed. Otherwise it is a cheap tick that
+  renews the lease at most every `SHARD_RENEW_INTERVAL_MS` (lease/3) and does
+  no registry reads. Never reintroduce a per-tick double read: it was ~96k
+  queries/day across three nodes and kept Neon from ever suspending.
+- **`shardDisconnect` is not "fatal".** discord.js re-emits it for recoverable
+  closes and reconnects them itself. `utils/sharding/closeCodes.js` classifies
+  them; `runtime.noteShardDisconnect` releases ownership only for fatal codes
+  (4004/4010/4011/4012/4013/4014), graceful closes (1000/1001), or after
+  `SHARD_RECONNECT_FAILURE_THRESHOLD` consecutive recoverable failures. Releasing
+  on every close caused a release→adopt→re-claim loop and CPU spikes.
+- **Forced GC is opt-in and slow.** `start-bot.js` passes `--expose-gc`; index.js
+  runs `global.gc()` only when `BOT_GC_ENABLED` is not false, every
+  `BOT_GC_INTERVAL_MS` (default 5 min). A 30 s forced GC on a CPU-throttled host
+  was a permanent, event-loop-blocking tax.
+- **CPU sampling is cached.** `runtime.cpuPercent()` reuses the last reading
+  inside `CPU_SAMPLE_MIN_WINDOW_MS` (1 s). Calling it twice in one tick measured
+  a few ms and reported a huge percentage, which then falsely pushed a node over
+  the soft threshold and fed the failover deadlock above.
+- **Tests:** `tests/shardingCpuProtection.test.js` (12). `shardFailover`
+  scenario E still pins "a CPU-blocked node takes nothing new inside the grace
+  window".
