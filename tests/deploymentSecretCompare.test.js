@@ -43,7 +43,10 @@ async function cli(args, env = {}) {
 }
 
 /** A receiver-shaped stub for `/deploy/identity` only (no signing anywhere). */
-async function identityStub({ nodeId = 'sn1', control, variable = 'DEPLOYMENT_CONTROL_SECRET', mode = 'dual_secret' } = {}) {
+async function identityStub({
+    nodeId = 'sn1', control, variable = 'DEPLOYMENT_CONTROL_SECRET', mode = 'dual_secret',
+    legacy = false, algorithm = 'sha256:8',
+} = {}) {
     const server = http.createServer((req, res) => {
         if (req.method === 'GET' && req.url === '/deploy/identity') {
             res.writeHead(200, { 'content-type': 'application/json' });
@@ -52,7 +55,10 @@ async function identityStub({ nodeId = 'sn1', control, variable = 'DEPLOYMENT_CO
                 nodeId,
                 role: nodeId,
                 credentialMode: mode,
-                fingerprintAlgorithm: 'sha256:8',
+                // A pre-#193 receiver omits fingerprintAlgorithm entirely; it
+                // still publishes the fingerprint, which is what an operator
+                // upgrading a fleet needs to read.
+                ...(legacy ? {} : { fingerprintAlgorithm: algorithm }),
                 controlSecretSource: variable,
                 controlSecretPresent: Boolean(control),
                 webhookSecretPresent: true,
@@ -250,4 +256,51 @@ test('compare needs a target url instead of guessing one', async () => {
     const out = await cli(['compare'], { DEPLOYMENT_CONTROL_SECRET: CONTROL });
     assert.notEqual(out.code, 0);
     assert.match(out.stderr, /compare needs --url/);
+});
+
+// ── 3. Mixed-version fleets (the upgrade case) ────────────────────────────
+
+test('compare reads a receiver that predates the fingerprintAlgorithm field', async () => {
+    // The production fleet ran a build without that field, and `compare` used to
+    // treat it as "no identity" — blind on exactly the hosts being upgraded.
+    const node = await identityStub({ control: OTHER, legacy: true });
+    try {
+        const out = await cli(['compare', '--url', node.url], { DEPLOYMENT_CONTROL_SECRET: CONTROL });
+        assert.notEqual(out.code, 0, 'still a mismatch, but now diagnosable');
+        assert.match(out.stdout, /receiver .*\(sn1\).*fingerprint [0-9a-f]{8}/);
+        assert.match(out.stdout, /pre-fingerprintAlgorithm build/);
+        assert.match(out.stderr, /MISMATCH — this job signs with [0-9a-f]{8}/);
+        assertNoSecret(out.stdout + out.stderr);
+    } finally {
+        await node.close();
+    }
+});
+
+test('compare refuses a payload from a different fingerprint algorithm', async () => {
+    // A future algorithm change must never look like a match (or a mismatch)
+    // against a value hashed differently.
+    const node = await identityStub({ control: CONTROL, algorithm: 'sha512:8' });
+    try {
+        const out = await cli(['compare', '--url', node.url], { DEPLOYMENT_CONTROL_SECRET: CONTROL });
+        assert.notEqual(out.code, 0);
+        assert.match(out.stdout, /no identity/, 'not compared');
+    } finally {
+        await node.close();
+    }
+});
+
+test('a webhook-fallback receiver is reported with its own fingerprint, not the control one', async () => {
+    // The real sn2 case: no control secret on the node, so it verifies with the
+    // deploy secret — a THIRD fingerprint in a fleet that should hold one.
+    const node = await identityStub({ control: WEBHOOK, variable: 'DEPLOYMENT_WEBHOOK_SECRET', mode: 'webhook_fallback' });
+    try {
+        const out = await cli(['compare', '--url', node.url], { DEPLOYMENT_CONTROL_SECRET: CONTROL });
+        assert.notEqual(out.code, 0);
+        assert.match(out.stdout, /receiver .*DEPLOYMENT_WEBHOOK_SECRET fingerprint [0-9a-f]{8}/);
+        assert.match(out.stdout, new RegExp(secrets.fingerprint(WEBHOOK)));
+        assert.notEqual(secrets.fingerprint(WEBHOOK), secrets.fingerprint(CONTROL));
+        assertNoSecret(out.stdout + out.stderr);
+    } finally {
+        await node.close();
+    }
 });
