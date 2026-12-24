@@ -42,6 +42,15 @@ const DEFAULTS = Object.freeze({
     gatewayLostTimeoutMs: 90000,
     shardAddDelayMs: 500,
     reconcileIntervalMs: 10000,
+    fullReconcileIntervalMs: 30000,
+    // How long a shard may stay claimable with no node under its soft CPU/RAM
+    // threshold before an alive-but-hot node takes it anyway (so a shard is
+    // never dark forever, and a momentary spike never migrates work).
+    degradedGraceMs: 60000,
+    // Lease renewal cadence on the cheap tick. Must be well under the lease so
+    // a single missed renew cannot expire ownership: lease/3 by default.
+    renewIntervalMs: 0,
+    disconnectFailureThreshold: 3,
     failoverEnabled: true,
     // 'active-active' (alias 'dynamic') | 'static'
     mode: 'active-active',
@@ -177,6 +186,35 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
             5000,
             toInt(env.SHARD_RECONCILE_INTERVAL_MS, DEFAULTS.reconcileIntervalMs) || heartbeatMs,
         ),
+        // A full re-plan (both registry reads + claims) is expensive. It runs
+        // every tick while the fleet is churning or the bot is in use, and drops
+        // to this cadence on an idle, stable fleet where only the lease renew
+        // needs to happen. The lease is still renewed every `reconcileIntervalMs`,
+        // so ownership can never lapse between full sweeps.
+        fullReconcileIntervalMs: Math.max(
+            5000,
+            toInt(env.SHARD_FULL_RECONCILE_INTERVAL_MS, DEFAULTS.fullReconcileIntervalMs),
+        ),
+        degradedGraceMs: Math.max(0, toInt(env.SHARD_DEGRADED_GRACE_MS, DEFAULTS.degradedGraceMs)),
+        // A cheap tick renews at most this often. The loop still ticks quickly
+        // (in-memory only) so failover detection is unchanged, but the lease
+        // UPDATE is not repeated on every 10s tick.
+        renewIntervalMs: (() => {
+            const explicit = toInt(env.SHARD_RENEW_INTERVAL_MS, 0);
+            const floor = Math.max(5000, Math.floor(leaseMs / 3));
+            return Math.min(Math.max(explicit > 0 ? explicit : floor, 5000), Math.max(5000, heartbeatMs));
+        })(),
+        // A recoverable gateway close is left to discord.js to reconnect. Only
+        // after this many consecutive failures (inside the window) does the node
+        // release the shard so a healthy peer can take it.
+        disconnectFailureThreshold: Math.max(
+            1,
+            toInt(env.SHARD_RECONNECT_FAILURE_THRESHOLD, DEFAULTS.disconnectFailureThreshold),
+        ),
+        disconnectFailureWindowMs: Math.max(
+            5000,
+            toInt(env.SHARD_RECONNECT_FAILURE_WINDOW_MS, Math.max(leaseMs, 60000)),
+        ),
         // Every timing value the fleet relies on, plus why a value was adjusted.
         // `reclaimAfterMs` is when a dead node's shard actually becomes
         // claimable: the lease must lapse first, even though the node is
@@ -193,6 +231,14 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
             reconcileIntervalMs: Math.max(
                 5000,
                 toInt(env.SHARD_RECONCILE_INTERVAL_MS, DEFAULTS.reconcileIntervalMs) || heartbeatMs,
+            ),
+            fullReconcileIntervalMs: Math.max(
+                5000,
+                toInt(env.SHARD_FULL_RECONCILE_INTERVAL_MS, DEFAULTS.fullReconcileIntervalMs),
+            ),
+            disconnectFailureThreshold: Math.max(
+                1,
+                toInt(env.SHARD_RECONNECT_FAILURE_THRESHOLD, DEFAULTS.disconnectFailureThreshold),
             ),
             recoveryStabilityMs,
             recoveryBatch,

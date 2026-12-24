@@ -44,7 +44,9 @@ function classifyNode(row, config, now = Date.now()) {
     if (!row) {
         return {
             role: null, nodeName: null, ageMs: null, alive: false, stable: false,
-            accepting: false, reclaimReady: false, configMatches: true, known: false, reason: 'missing',
+            accepting: false, degradedEligible: false, reclaimReady: false,
+            configMatches: true, known: false, reason: 'missing',
+            overCapacity: false, overShards: false,
             shardCount: 0, maxShards: config.maxPerNode,
             cpuPercent: null, ramPercent: null, shardIds: null,
         };
@@ -71,7 +73,13 @@ function classifyNode(row, config, now = Date.now()) {
     const stable = stableAge == null ? true : stableAge >= config.recoveryStabilityMs;
     const overCpu = cpu != null && cpu > config.maxCpuPercent;
     const overRam = ramPercent != null && ramPercent > config.maxRamPercent;
+    // A hard-shard cap is a correctness limit (one process can only serve so
+    // many sessions); CPU/RAM are soft limits. The two must never be collapsed:
+    // refusing failover because a survivor is over its soft CPU threshold leaves
+    // the dead node's shards unserved forever, which is strictly worse than
+    // serving them slowly.
     const overShards = shardCount >= maxShards;
+    const overCapacity = overCpu || overRam;
     let reason = 'ok';
     if (!alive) reason = 'unhealthy';
     else if (!configMatches) reason = 'config_mismatch';
@@ -86,11 +94,17 @@ function classifyNode(row, config, now = Date.now()) {
         ageMs,
         alive,
         stable,
+        overCapacity,
+        overShards,
         // A node may serve NEW (unowned/failover) shards as soon as it is alive
         // and under capacity. Reclaiming a preferred shard from a temporary
         // owner additionally requires `reclaimReady` (the stability window).
-        accepting: alive && configMatches && !overCpu && !overRam && !overShards,
-        reclaimReady: alive && configMatches && stable && !overCpu && !overRam && !overShards,
+        accepting: alive && configMatches && !overCapacity && !overShards,
+        // Degraded takeover: alive, config-matching, below the HARD shard cap,
+        // but above the soft CPU/RAM threshold. Used only when no `accepting`
+        // node exists and a shard would otherwise be unserved.
+        degradedEligible: alive && configMatches && !overShards,
+        reclaimReady: alive && configMatches && stable && !overCapacity && !overShards,
         configMatches,
         reason,
         shardCount,
@@ -159,6 +173,7 @@ function planFleet({ assignments = [], nodes = [], plan, config, now = Date.now(
     const handovers = [];
     const failovers = [];
     const capacityExhausted = [];
+    const degradedTakeovers = [];
 
     const preferredRoleFor = (shardId) => {
         for (const role of order) {
@@ -201,6 +216,39 @@ function planFleet({ assignments = [], nodes = [], plan, config, now = Date.now(
             }).role;
         }
         return candidates.reduce((a, b) => (score(a) <= score(b) ? a : b)).role;
+    };
+
+    /**
+     * Last resort when NO node is under its soft CPU/RAM threshold: pick the
+     * least-loaded ALIVE node that is still below its HARD shard cap. Serving an
+     * otherwise-unserved shard on a busy node is better than not serving it at
+     * all, and this is what stops "a survivor exists but failover never
+     * completes" when the whole fleet is near its CPU limit.
+     *
+     * Hard-cap and liveness rules are still enforced, so this can never
+     * overload a node or resurrect a dead one.
+     */
+    const chooseDegradedOwner = (preferredRole, { excludeRole = null } = {}) => {
+        let best = null;
+        for (const role of order) {
+            if (role === excludeRole) continue;
+            const state = stateByRole.get(role);
+            if (!state || !state.degradedEligible) continue;
+            if ((simulated.get(role) || 0) >= state.maxShards) continue;
+            const score = loadScore(state, simulated.get(role) || 0);
+            if (!best || score < best.score) best = { role, score, state };
+        }
+        if (!best) return null;
+        // Prefer the deterministic owner when it is itself eligible: a degraded
+        // return to the preferred node is still the best eventual outcome.
+        if (preferredRole) {
+            const prefState = stateByRole.get(preferredRole);
+            if (prefState && prefState.degradedEligible
+                && (simulated.get(preferredRole) || 0) < prefState.maxShards) {
+                return preferredRole;
+            }
+        }
+        return best.role;
     };
 
     // A node publishes the shards it actually serves. `null` means "unknown"
@@ -274,6 +322,35 @@ function planFleet({ assignments = [], nodes = [], plan, config, now = Date.now(
             ? currentRole : null;
         const target = chooseOwner(shardId, preferredRole, { excludeRole });
         if (!target) {
+            // No node is under the soft CPU/RAM threshold. Before declaring the
+            // shard blocked, try a degraded takeover — but only once the shard
+            // has been claimable for `degradedGraceMs`. The grace window means a
+            // one-off temperature spike never shifts work onto an already-hot
+            // node (which is how a failover becomes a cascade), while a shard
+            // that would otherwise stay dark forever is still rescued.
+            const claimableForMs = row == null || row.ageMs == null ? Infinity : Number(row.ageMs) - config.leaseMs;
+            const graceElapsed = claimableForMs >= (config.degradedGraceMs || 0);
+            const degraded = graceElapsed ? chooseDegradedOwner(preferredRole, { excludeRole }) : null;
+            if (degraded) {
+                targets.set(shardId, degraded);
+                simulated.set(degraded, (simulated.get(degraded) || 0) + 1);
+                degradedTakeovers.push({
+                    shardId,
+                    fromRole: currentRole,
+                    toRole: degraded,
+                    reason: !currentState || !currentState.alive ? 'degraded_owner_unhealthy' : 'degraded_owner_not_serving',
+                });
+                if (row && currentRole && currentRole !== degraded) {
+                    failovers.push({
+                        shardId,
+                        fromRole: currentRole,
+                        toRole: degraded,
+                        reason: !currentState || !currentState.alive ? 'owner_unhealthy' : 'owner_not_serving',
+                        degraded: true,
+                    });
+                }
+                continue;
+            }
             capacityExhausted.push({
                 shardId,
                 preferredRole,
@@ -327,6 +404,10 @@ function planFleet({ assignments = [], nodes = [], plan, config, now = Date.now(
         handovers,
         failovers,
         capacityExhausted,
+        degradedTakeovers,
+        // Fast membership test for the coordinator (degraded claims still count
+        // against the per-tick recovery batch so they cannot storm).
+        degradedShards: new Set(degradedTakeovers.map(entry => entry.shardId)),
         states: stateByRole,
         preferred,
         shardCount,
