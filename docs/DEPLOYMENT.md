@@ -257,8 +257,15 @@ would then be able to both register a release and ask a node to deploy.
 
 | Request | Signed with |
 | --- | --- |
-| `POST /deploy/prepare`, `GET /deploy/release` | `DEPLOYMENT_CONTROL_SECRET` |
-| `POST /deploy/approve`, `POST /deploy` | `DEPLOYMENT_WEBHOOK_SECRET` |
+| `POST /deploy/prepare`, `GET /deploy/release` | `DEPLOYMENT_CONTROL_SECRET` **only** |
+| `POST /deploy/approve`, `POST /deploy` | `DEPLOYMENT_CONTROL_SECRET` **or** `DEPLOYMENT_WEBHOOK_SECRET` |
+
+The rollout accepts either credential, control first, so one correctly-configured
+value can drive the whole pipeline and an existing two-secret deployment keeps
+working. The permission is one-way: holding the deploy secret still cannot
+register a release. `deploy-control.js approve|deploy` therefore signs with the
+control secret whenever it is usable and names the variable it used
+(`signed with DEPLOYMENT_CONTROL_SECRET`).
 
 The running receiver publishes this map itself, at `GET /deploy/identity` →
 `signing.control` / `signing.rollout` (variable name, endpoint names and an 8-char
@@ -273,7 +280,19 @@ never `bad_signature`.
 The signature is `HMAC-SHA256(secret, "<timestamp>\n<nonce>\n<body>")`, lowercase
 hex, sent as `x-primebot-signature` with `x-primebot-timestamp` and
 `x-primebot-nonce`; the receiver trims surrounding whitespace from its own copy
-before using it as the key, accepts a ±5 min window and burns the nonce. Both
+before using it as the key, accepts a ±5 min window and burns the nonce.
+
+**One normalization function, and it is not negotiable.** `fingerprint()`, the HMAC
+key, `canonicalize()` and `redact()` all derive their input from
+`utils/deployment/secrets.js` → `canonicalize()` (`String(value).trim()`), and
+`utils/deployment/auth.js` imports it rather than trimming on its own. So a secret
+saved with a trailing newline has the **same fingerprint** and the **same HMAC key**
+as the clean value — padding can never explain "identical values, different
+fingerprints", and chasing it there wastes an afternoon. `deploy-control.js
+fingerprint` says when padding is nevertheless present (`control issues:
+trimmed_whitespace`) so the paste can be cleaned up, and a `401` now returns the
+fingerprint the node verifies with plus the variable name, so both sides of a
+mismatch appear in one run log. Both
 sides use `utils/deployment/auth.js`, so the format cannot drift — and
 `tests/deploymentSecretCompare.test.js` recomputes the digest with plain `crypto`
 to prove it independently.
@@ -301,6 +320,20 @@ different value. Registration will be rejected with 401 bad_signature.
 
 `compare` signs nothing, registers nothing and prints no value; it exits non-zero
 on a mismatch, so it is safe to run in a terminal or as a workflow step.
+
+Registration is only half of it: `/deploy/approve` and `/deploy` verify the **other**
+variable, so a wrong deploy secret fails after a successful registration — mid
+rollout. Check it the same way, before approving anything:
+
+```bash
+node scripts/deploy-control.js check-secret --webhook --url http://<node>:<port>
+```
+
+It signs `POST /deploy/approve` with a release id that can never exist
+(`__secret_check_nonexistent__`, real ids are `<sha12>-r<run>`). A node that
+verifies the value answers `404 release_not_prepared`; a node that does not
+answers `401 bad_signature`. Nothing is approved, deployed or written — the
+binding is checked and refused, nothing else.
 
 **GitHub scope rule — the trap.** An environment secret shadows the repository
 secret **only inside a job that declares `environment:`**. The RELEASE job does not

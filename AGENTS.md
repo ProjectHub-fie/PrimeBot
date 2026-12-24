@@ -3441,6 +3441,19 @@ the environment copy cannot fix RELEASE; it can never see it.
 - Fingerprints (and the identity payload) are 8 hex chars, presence booleans and
   variable names — never a value, never a full hash. Rotation is manual and
   documented in `docs/DEPLOYMENT.md` ("Rotating both secrets").
+- **The rollout accepts the control secret too**: `/deploy/prepare` and
+  `/deploy/release` verify `DEPLOYMENT_CONTROL_SECRET` only (holding the deploy
+  secret can never register a release), while `/deploy/approve` and `/deploy`
+  accept control-then-deploy via `rolloutCredentials()`, so one value can drive
+  the whole pipeline. `deploy-control.js approve|deploy` signs with the control
+  secret when usable and prints which variable signed.
+- **Normalization is already shared — do not "fix" a padded secret.** `fingerprint()`,
+  the HMAC key and `redact()` all use `secrets.canonicalize()` (`trim()`), and
+  `auth.js` imports it instead of trimming itself. A trailing newline therefore
+  yields the SAME fingerprint and the SAME HMAC key; a reported mismatch means the
+  values genuinely differ (or came from a different scope). `fingerprint` prints
+  `control issues: trimmed_whitespace` when padding exists, and a `401` returns the
+  node's verifying `{variable, fingerprint}` so both sides land in one run log.
 - **`deploy-control.js compare --url …` is the bad_signature triage**: it prints the
   fingerprint this job signs with, each receiver's verifying fingerprint + mode, and
   a `MISMATCH` verdict naming the exact entry to fix (the **repository** secret, plus

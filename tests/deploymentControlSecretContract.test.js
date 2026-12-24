@@ -268,13 +268,22 @@ test('no control-API code path can reach the deploy secret', () => {
         assert.equal(/fallbackVar/.test(code), false, `${file} must not ask for a fallback secret`);
     }
 
-    // And the receiver verifies /deploy/prepare with `config.controlSecret` only.
+    // And the receiver verifies /deploy/prepare with `config.controlSecret` only:
+    // holding the rollout credential must never register a release.
     const receiver = fs.readFileSync(path.join(__dirname, '..', 'utils', 'deployment', 'receiver.js'), 'utf8');
-    const controlAuth = receiver.match(/authorize\(req, res, config\.controlSecret\)/g) || [];
+    const controlAuth = receiver.match(/authorize\(req, res, \[\{ variable: CONTROL_SECRET_VAR, value: config\.controlSecret \}\]\)/g) || [];
     assert.equal(controlAuth.length, 2, 'both control endpoints (/deploy/prepare, /deploy/release)');
-    // The rollout endpoints call `authorize(req, res)` with no argument, whose
-    // default is the webhook secret — they can never see the control secret.
-    const rolloutAuth = receiver.match(/authorize\(req, res\)/g) || [];
+    // The rollout endpoints take the control secret AND the deploy secret, so one
+    // configured value can drive the whole pipeline. The permissive direction is
+    // one-way: control → rollout yes, deploy → registration no.
+    const rolloutAuth = receiver.match(/authorize\(req, res, rolloutCredentials\(\)\)/g) || [];
     assert.equal(rolloutAuth.length, 2, 'both rollout endpoints (/deploy, /deploy/approve)');
-    assert.match(receiver, /const auth = authenticate\(req, body, secret\);/);
+    const helper = receiver.match(/function rolloutCredentials\(\) \{([\s\S]*?)\n    \}/);
+    assert.ok(helper, 'rolloutCredentials must exist');
+    assert.match(helper[1], /CONTROL_SECRET_VAR/, 'rollout accepts the control secret');
+    assert.match(helper[1], /WEBHOOK_SECRET_VAR/, 'and still accepts the deploy secret');
+    // Each candidate is verified with its own value; no candidate can borrow
+    // another's, and `authenticate` passes the value straight to verifyRequest.
+    assert.match(receiver, /const attempt = authenticate\(req, body, candidate\.value\);/);
+    assert.match(receiver, /function authenticate\(req, body, secret = config\.secret\) \{[\s\S]*?verifyRequest\(\{\s*secret,/);
 });

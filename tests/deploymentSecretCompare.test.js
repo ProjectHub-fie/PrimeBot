@@ -24,7 +24,7 @@ const { promisify } = require('node:util');
 
 const run = promisify(execFile);
 const secrets = require('../utils/deployment/secrets');
-const { signRequest, verifyRequest } = require('../utils/deployment/auth');
+const { signRequest, verifyRequest, redact } = require('../utils/deployment/auth');
 const { createDeploymentReceiver } = require('../utils/deployment/receiver');
 const { resolveDeploymentConfig } = require('../utils/deployment/config');
 
@@ -86,7 +86,7 @@ function assertNoSecret(text) {
 
 // ── 1. Which secret signs registration ────────────────────────────────────
 
-test('only DEPLOYMENT_CONTROL_SECRET signs registration; the webhook secret signs rollout', () => {
+test('registration is control-only; the rollout accepts the control secret and the deploy secret', () => {
     const cfg = {
         ...resolveDeploymentConfig({
             DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1',
@@ -112,13 +112,19 @@ test('only DEPLOYMENT_CONTROL_SECRET signs registration; the webhook secret sign
                 assert.deepEqual(payload.signing.control.endpoints, ['POST /deploy/prepare', 'GET /deploy/release']);
                 assert.equal(payload.signing.control.variable, 'DEPLOYMENT_CONTROL_SECRET');
                 assert.deepEqual(payload.signing.rollout.endpoints, ['POST /deploy/approve', 'POST /deploy']);
-                assert.equal(payload.signing.rollout.variable, 'DEPLOYMENT_WEBHOOK_SECRET');
+                assert.match(payload.signing.rollout.variable, /DEPLOYMENT_CONTROL_SECRET/);
+                assert.match(payload.signing.rollout.variable, /DEPLOYMENT_WEBHOOK_SECRET/);
 
                 // In dual_secret mode the two fingerprints are different keys,
                 // and the control one is the control variable's — not a fallback.
                 assert.equal(payload.signing.control.fingerprint, secrets.fingerprint(CONTROL));
                 assert.equal(payload.controlSecretSource, 'DEPLOYMENT_CONTROL_SECRET');
-                assert.notEqual(payload.signing.control.fingerprint, payload.signing.rollout.fingerprint);
+                const rolloutFingerprints = Object.fromEntries(
+                    payload.signing.rollout.fingerprints.map((f) => [f.variable, f.fingerprint]),
+                );
+                assert.equal(rolloutFingerprints.DEPLOYMENT_CONTROL_SECRET, secrets.fingerprint(CONTROL));
+                assert.equal(rolloutFingerprints.DEPLOYMENT_WEBHOOK_SECRET, secrets.fingerprint(WEBHOOK));
+                assert.notEqual(secrets.fingerprint(CONTROL), secrets.fingerprint(WEBHOOK));
 
                 // Registration accepts the control secret and rejects the deploy one.
                 const controlHeaders = signRequest({ secret: CONTROL, body: '' }).headers;
@@ -302,5 +308,239 @@ test('a webhook-fallback receiver is reported with its own fingerprint, not the 
         assertNoSecret(out.stdout + out.stderr);
     } finally {
         await node.close();
+    }
+});
+
+// ── 4. The rollout credential is checked separately ───────────────────────
+
+test('check-secret --webhook probes the approve path', async () => {
+    // Registration succeeding proves nothing about the rollout, so the deploy
+    // credential can be checked on its own before an approval is attempted.
+    const cfg = {
+        ...resolveDeploymentConfig({
+            DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1',
+            DEPLOYMENT_CONTROL_SECRET: CONTROL, DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK,
+        }),
+        port: 0, bind: '127.0.0.1',
+    };
+    let approved = 0;
+    const receiver = createDeploymentReceiver({
+        config: cfg,
+        coordinator: { recordApproval: async () => { approved += 1; return {}; } },
+        store: { consumeNonce: async () => true, getRelease: async () => null, audit: async () => {} },
+        logger: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
+        verifyRelease: async () => ({ ok: true }),
+    });
+    await new Promise((resolve) => receiver.server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${receiver.server.address().port}`;
+    try {
+        const ok = await cli(['check-secret', '--webhook', '--url', url], { DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK });
+        assert.equal(ok.code, 0, ok.stderr);
+        assert.match(ok.stdout, /DEPLOYMENT_WEBHOOK_SECRET matches/);
+
+        // A value neither endpoint accepts is a real mismatch.
+        const wrong = await cli(['check-secret', '--webhook', '--url', url], {
+            DEPLOYMENT_WEBHOOK_SECRET: 'neither-endpoint-accepts-this-value',
+        });
+        assert.notEqual(wrong.code, 0);
+        assert.match(wrong.stdout, /DEPLOYMENT_WEBHOOK_SECRET does NOT match/);
+
+        const missing = await cli(['check-secret', '--webhook', '--url', url], {});
+        assert.notEqual(missing.code, 0);
+        assert.match(missing.stderr, /DEPLOYMENT_WEBHOOK_SECRET is missing or shorter than 16 characters/);
+
+        // Nothing was approved: the probe release id cannot exist.
+        assert.equal(approved, 0);
+        assertNoSecret(ok.stdout + ok.stderr + wrong.stdout + wrong.stderr);
+    } finally {
+        await receiver.stop();
+    }
+});
+
+test('the control secret IS accepted by the approve endpoint (one value, whole pipeline)', async () => {
+    const cfg = {
+        ...resolveDeploymentConfig({
+            DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1',
+            DEPLOYMENT_CONTROL_SECRET: CONTROL, DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK,
+        }),
+        port: 0, bind: '127.0.0.1',
+    };
+    const receiver = createDeploymentReceiver({
+        config: cfg,
+        coordinator: {},
+        store: { consumeNonce: async () => true, getRelease: async () => null, audit: async () => {} },
+        logger: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
+        verifyRelease: async () => ({ ok: true }),
+    });
+    await new Promise((resolve) => receiver.server.listen(0, '127.0.0.1', resolve));
+    const { port } = receiver.server.address();
+    try {
+        const body = JSON.stringify({ releaseId: '__x__', commitSha: '0'.repeat(40) });
+        const { signRequest: sign } = require('../utils/deployment/auth');
+        const res = await fetch(`http://127.0.0.1:${port}/deploy/approve`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', ...sign({ secret: CONTROL, body }).headers },
+            body,
+        });
+        // Authenticated, then refused for the only reason that matters: the
+        // release does not exist. Nothing was approved.
+        assert.equal(res.status, 404);
+        assert.equal((await res.json()).error, 'release_not_prepared');
+    } finally {
+        await receiver.stop();
+    }
+});
+
+
+/** The wire headers, mapped onto verifyRequest's parameters. */
+function verifyFromHeaders(headers, body) {
+    return {
+        body,
+        timestamp: headers['x-primebot-timestamp'],
+        nonce: headers['x-primebot-nonce'],
+        signature: headers['x-primebot-signature'],
+    };
+}
+
+// ── 5. One normalization function for fingerprint, HMAC and redaction ─────
+
+test('padding never changes the fingerprint, the HMAC key or what redaction removes', () => {
+    // The single most likely "the values are identical but the fingerprints
+    // differ" story is an invisible newline from a paste. It cannot be the
+    // cause here, and this test is the proof: every consumer derives its input
+    // from `secrets.canonicalize`.
+    const base = 'abcdefghijklmnop1234';
+    const variants = {
+        clean: base,
+        leading: `   ${base}`,
+        trailing: `${base}   `,
+        newline: `${base}\n`,
+        crlf: `${base}\r\n`,
+        tab: `\t${base}\t`,
+        everything: ` \r\n\t${base}\t\r\n `,
+    };
+    const expected = secrets.fingerprint(base);
+    for (const [name, value] of Object.entries(variants)) {
+        assert.equal(secrets.canonicalize(value), base, `${name}: canonical form`);
+        assert.equal(secrets.fingerprint(value), expected, `${name}: same fingerprint`);
+
+        const signed = signRequest({ secret: value, body: '{"a":1}' });
+        const verified = verifyRequest({ secret: base, ...verifyFromHeaders(signed.headers, '{"a":1}') });
+        assert.equal(verified.ok, true, `${name}: padded signer verifies against the clean value`);
+
+        const cleaned = redact(`token ${base} here`, value);
+        assert.equal(cleaned.includes(base), false, `${name}: redaction uses the same normalization`);
+    }
+
+    // A value that is only whitespace is not a secret at all.
+    assert.equal(secrets.fingerprint('   \n\t'), null);
+    assert.equal(verifyRequest({
+        secret: '   ',
+        timestamp: String(Date.now()),
+        nonce: 'a'.repeat(32),
+        signature: 'f'.repeat(64),
+    }).reason, 'secret_unconfigured');
+});
+
+test('the HMAC path delegates to the shared normalizer instead of trimming on its own', () => {
+    // Structural half of the previous test: if `auth.js` ever grew its own
+    // `.trim()` (or stopped importing `canonicalize`) the two could drift while
+    // every behavioural test above still passed.
+    const fs = require('node:fs');
+    const authSource = fs.readFileSync(path.join(__dirname, '..', 'utils', 'deployment', 'auth.js'), 'utf8');
+    const secretsSource = fs.readFileSync(path.join(__dirname, '..', 'utils', 'deployment', 'secrets.js'), 'utf8');
+    assert.match(authSource, /const \{[^}]*canonicalize[^}]*\} = require\('\.\/secrets'\)/);
+    assert.equal(/\.trim\(\)/.test(authSource), false, 'auth.js must not normalize by itself');
+    assert.match(authSource, /function normalizeSecret\(value\) \{\s*return canonicalize\(value\);/);
+    // And the fingerprint hashes exactly that value.
+    assert.match(secretsSource, /function fingerprint\(value\) \{\s*const canonical = canonicalize\(value\);/);
+});
+
+// ── 6. Approval authentication ────────────────────────────────────────────
+
+test('approve signs with the control secret when both credentials are present', async () => {
+    // The rollout used to require the deploy secret; a correctly configured
+    // control secret now drives the whole pipeline, so approval must not fail
+    // just because the webhook secret was never set in GitHub.
+    const captured = [];
+    const server = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (chunk) => { body += chunk; });
+        req.on('end', () => {
+            captured.push({ headers: req.headers, body });
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, approver: 'environment', status: 'APPROVED' }));
+        });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const out = await cli([
+            'approve', '--url', url,
+            '--release-id', 'abc123def456-r7',
+            '--sha', 'f'.repeat(40),
+            '--deploy-run-id', '42',
+        ], { DEPLOYMENT_CONTROL_SECRET: CONTROL, DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK });
+        assert.equal(out.code, 0, out.stderr);
+        assert.equal(captured.length, 1);
+
+        const { headers, body } = captured[0];
+        const asControl = verifyRequest({ secret: CONTROL, ...verifyFromHeaders(headers, body) });
+        const asDeploy = verifyRequest({ secret: WEBHOOK, ...verifyFromHeaders(headers, body) });
+        assert.equal(asControl.ok, true, 'signed with DEPLOYMENT_CONTROL_SECRET');
+        assert.equal(asDeploy.ok, false, 'not signed with DEPLOYMENT_WEBHOOK_SECRET');
+        assert.match(out.stdout, /signed with DEPLOYMENT_CONTROL_SECRET/);
+
+        // It still falls back to the deploy secret when no control secret exists.
+        const fallback = await cli([
+            'approve', '--url', url,
+            '--release-id', 'abc123def456-r8',
+            '--sha', 'f'.repeat(40),
+            '--deploy-run-id', '43',
+        ], { DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK });
+        assert.equal(fallback.code, 0, fallback.stderr);
+        const second = captured[1];
+        assert.equal(verifyRequest({ secret: WEBHOOK, ...verifyFromHeaders(second.headers, second.body) }).ok, true);
+        assert.match(fallback.stdout, /signed with DEPLOYMENT_WEBHOOK_SECRET/);
+        assertNoSecret(out.stdout + out.stderr + fallback.stdout + fallback.stderr);
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
+
+test('a 401 names the fingerprint this node verifies with', async () => {
+    // The run log must show both sides of a mismatch; otherwise an operator has
+    // to visit a node to learn what it expects.
+    const cfg = {
+        ...resolveDeploymentConfig({
+            DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1',
+            DEPLOYMENT_CONTROL_SECRET: CONTROL, DEPLOYMENT_WEBHOOK_SECRET: WEBHOOK,
+        }),
+        port: 0, bind: '127.0.0.1',
+    };
+    const receiver = createDeploymentReceiver({
+        config: cfg,
+        coordinator: {},
+        store: { consumeNonce: async () => true, getRelease: async () => null, audit: async () => {} },
+        logger: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
+        verifyRelease: async () => ({ ok: true }),
+    });
+    await new Promise((resolve) => receiver.server.listen(0, '127.0.0.1', resolve));
+    const { port } = receiver.server.address();
+    try {
+        const body = JSON.stringify({ releaseId: 'x', commitSha: 'a'.repeat(40) });
+        const signed = signRequest({ secret: 'a-value-the-node-does-not-hold', body });
+        const res = await fetch(`http://127.0.0.1:${port}/deploy/prepare`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', ...signed.headers },
+            body,
+        });
+        assert.equal(res.status, 401);
+        const payload = await res.json();
+        assert.equal(payload.error, 'bad_signature');
+        assert.deepEqual(payload.verify, [{ variable: 'DEPLOYMENT_CONTROL_SECRET', fingerprint: secrets.fingerprint(CONTROL) }]);
+        assert.match(payload.hint, /different value than this node verifies/);
+    } finally {
+        await receiver.stop();
     }
 });

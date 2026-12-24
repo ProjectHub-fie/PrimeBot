@@ -27,7 +27,7 @@ const path = require('path');
 const { signRequest, redact } = require('../utils/deployment/auth');
 const {
     resolveSecret, resolveControlSecret, describeSecret, compareFingerprints, credentialMode,
-    fingerprint: secretFingerprint, CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
+    fingerprint: secretFingerprint, inspect, CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
 } = require('../utils/deployment/secrets');
 const { auditSecretSources } = require('../utils/deployment/envSources');
 
@@ -268,10 +268,16 @@ async function main() {
     // No fallback: a control command that signed with the deploy secret would be
     // indistinguishable from a wrong control secret on the node.
     const controlResolved = resolveControlSecret(process.env);
-    // Registration and the read-only status view are control operations;
-    // approving and deploying are not.
-    const isControl = command === 'prepare' || command === 'status' || command === 'check-secret';
-    const chosen = isControl ? controlResolved : webhookResolved;
+    // Registration and the read-only status view are control operations and
+    // verify the control secret only. The rollout commands sign with the control
+    // secret when it is usable — the receiver accepts it on /deploy/approve and
+    // /deploy — and fall back to the deploy secret so a two-secret deployment
+    // keeps working.
+    const isControlOnly = command === 'prepare' || command === 'status' || command === 'check-secret';
+    const isRollout = command === 'approve' || command === 'deploy';
+    const chosen = isControlOnly
+        ? controlResolved
+        : (isRollout && controlResolved.usable ? controlResolved : webhookResolved);
     const deploySecret = webhookResolved.value;
     const controlSecret = controlResolved.value;
     const secret = chosen.value;
@@ -382,6 +388,15 @@ async function main() {
         console.log(`control: ${describeSecret(controlResolved)}`);
         console.log(`webhook: ${describeSecret(webhookResolved)}`);
         console.log(`mode: ${credentialMode(controlResolved, webhookResolved)}`);
+        // `fingerprint()` hashes the CANONICAL value, so padding never changes
+        // it — which is exactly why a fingerprint that differs between two
+        // people who "pasted the same thing" is worth reporting loudly: the
+        // value really differs, or it came from a different scope. The issues
+        // below say when a paste accident is the likely cause.
+        for (const [label, resolved] of [['control', controlResolved], ['webhook', webhookResolved]]) {
+            if (!resolved.present || !resolved.issues || !resolved.issues.length) continue;
+            console.log(`${label} issues: ${resolved.issues.join(', ')}`);
+        }
         if (!controlResolved.usable) {
             warn(`this job resolved no usable ${CONTROL_SECRET_VAR} — there is no fallback, so registration`
                 + ` cannot be signed. RELEASE runs outside the \`production\` environment, so`
@@ -497,30 +512,46 @@ async function main() {
         // Signed read of a deliberately nonexistent release. A 404
         // `release_not_prepared` proves the HMAC matched; 401 `bad_signature`
         // proves it did not. Nothing is written and no release is registered.
-        if (!secretReady) fail(`${secretName} is missing or shorter than 16 characters`);
+        //
+        // `--webhook` checks the OTHER credential — the one `/deploy/approve` and
+        // `/deploy` verify — because registration succeeding says nothing about
+        // the rollout path, and a wrong deploy secret used to surface as a 401 in
+        // the middle of a rollout.
+        const webhookMode = args.webhook === true || String(args.kind || '').toLowerCase() === 'webhook';
+        const checkName = webhookMode ? WEBHOOK_SECRET_VAR : CONTROL_SECRET_VAR;
+        const checkResolved = webhookMode ? webhookResolved : controlResolved;
+        if (!checkResolved.usable) fail(`${checkName} is missing or shorter than 16 characters`);
         const urls = controlUrls(args.url || process.env.DEPLOY_CONTROL_URL);
-        const fingerprint = secretFingerprint(secret);
+        const fingerprint = secretFingerprint(checkResolved.value);
+        // A release id that can never exist: real ids are `<sha12>-r<run>`.
+        const probeRelease = '__secret_check_nonexistent__';
+        const probeSha = '0'.repeat(40);
+        const probePayload = { releaseId: probeRelease, commitSha: probeSha };
         let matched = false;
         for (const base of urls) {
-            const result = await get(`${base}/deploy/release?releaseId=__secret_check__`, secret, { soft: true });
+            const result = webhookMode
+                ? await post(`${base}/deploy/approve`, probePayload, checkResolved.value, { soft: true })
+                : await get(`${base}/deploy/release?releaseId=${probeRelease}`, checkResolved.value, { soft: true });
             if (result.networkError) {
                 console.error(`${base}: unreachable (${result.networkError})`);
                 continue;
             }
             const error = result.body && result.body.error;
-            if (result.status === 401 && error === 'bad_signature') {
-                console.log(`${base}: secret does NOT match (local fingerprint ${fingerprint || 'unknown'})`);
+            if (result.status === 401 && (error === 'bad_signature' || error === 'missing_auth_headers')) {
+                console.log(`${base}: ${checkName} does NOT match (local fingerprint ${fingerprint || 'unknown'})`);
                 continue;
             }
+            // Authenticated and refused for the only reason we want: the release
+            // does not exist. Nothing was approved, deployed or written.
             if (result.status === 404 && error === 'release_not_prepared') {
-                console.log(`${base}: secret matches (fingerprint ${fingerprint || 'unknown'})`);
+                console.log(`${base}: ${checkName} matches (fingerprint ${fingerprint || 'unknown'})`);
                 matched = true;
                 continue;
             }
             console.log(`${base}: unexpected response ${result.status} ${error || ''}`.trim());
         }
         if (!matched) {
-            fail('no host accepted the secret — set the same DEPLOYMENT_CONTROL_SECRET on the node and in GitHub');
+            fail(`no host accepted ${checkName} — set the same ${checkName} on the node and in GitHub`);
         }
         return;
     }
@@ -663,7 +694,7 @@ async function main() {
         if (!result.ok) {
             fail(`approval rejected (${result.status}): ${explainRejection(result, { secretName, secret })}`);
         }
-        console.log(`approval recorded for ${releaseId} by ${result.body.approver} (${sha})`);
+        console.log(`approval recorded for ${releaseId} by ${result.body.approver} (${sha}, signed with ${secretName})`);
         return;
     }
 
