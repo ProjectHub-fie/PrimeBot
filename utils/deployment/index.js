@@ -10,7 +10,9 @@
  * Everything is wrapped: a deployment problem must never take the bot down.
  */
 
+const path = require('path');
 const { resolveDeploymentConfig } = require('./config');
+const { auditSecretSources, describeAudit } = require('./envSources');
 const { secretFingerprint } = require('./auth');
 const { DeploymentCoordinator, DeploymentError, NODE_STATUS } = require('./coordinator');
 const { createDeploymentReceiver } = require('./receiver');
@@ -47,12 +49,42 @@ async function startDeployment({ client = null, shardRuntime = null, config = re
     }
     if (!config.enabled) return null;
 
-    const fingerprint = secretFingerprint(config.controlSecret);
+    // The SAME expression `authenticate()`/`authorize()` verify with
+    // (`config.controlSecret || config.secret`), so the fingerprint printed here
+    // can never describe a different value than the HMAC actually uses.
+    const verifySecret = config.controlSecret || config.secret;
+    const fingerprint = secretFingerprint(verifySecret);
     const source = config.controlSecretSource || 'DEPLOYMENT_CONTROL_SECRET';
+    const mode = config.credentialMode || (config.controlSecretFallback ? 'webhook_fallback' : 'dual_secret');
     const logLine = typeof logger.log === 'function' ? logger.log.bind(logger) : () => {};
-    logLine(`[DEPLOY] receiver on ${config.bind}:${config.port} — control secret from ${source}${fingerprint ? ` (fingerprint ${fingerprint})` : ''}`);
-    if (source === 'DEPLOYMENT_WEBHOOK_SECRET') {
-        logger.warn('[DEPLOY] DEPLOYMENT_CONTROL_SECRET is unset — release registration falls back to DEPLOYMENT_WEBHOOK_SECRET. Set a separate control secret on this node and in GitHub to keep registration separate from deployment.');
+    // The source + 8-char fingerprint is what an operator compares with the
+    // GitHub step of the same run (`deploy-control.js fingerprint`); the
+    // fallback is named in the line itself so it cannot be misread as a value
+    // mismatch. Never the secret.
+    logLine(`[DEPLOY] receiver on ${config.bind}:${config.port} — control secret from ${source}`
+        + `${config.controlSecretFallback ? ' (fallback)' : ''}${fingerprint ? ` (fingerprint ${fingerprint})` : ''} · mode ${mode}`);
+    for (const warning of config.warnings || []) logger.warn(`[DEPLOY] ${warning}`);
+
+    // Which source actually supplied the value (panel env vs .env), with an
+    // 8-char fingerprint and never a value. This is what answers "why does the
+    // node still report the old fingerprint after a restart": a value in `.env`
+    // (or a file dotenv never loads) survives every restart.
+    try {
+        const audit = auditSecretSources({
+            env: process.env, cwd: config.repoDir, name: 'DEPLOYMENT_CONTROL_SECRET',
+        });
+        logLine(`[DEPLOY] control secret sources — ${describeAudit(audit)}`);
+        for (const conflict of audit.conflicts) {
+            logger.warn(`[DEPLOY] ${audit.variable} also set by ${conflict.source} (fingerprint ${conflict.fingerprint}) — not the value in use${/NOT loaded/.test(conflict.source) ? ' (that file is never read)' : ''}`);
+        }
+        if (audit.duplicateInLoadedFile) {
+            logger.warn(`[DEPLOY] ${audit.variable} appears more than once in ${path.basename(audit.overrides.dotenvPath)} — dotenv keeps the LAST declaration; remove the stale one.`);
+        }
+        if (audit.overrides.override) {
+            logger.warn('[DEPLOY] DOTENV_CONFIG_OVERRIDE is set — .env wins over the panel environment. Unset it unless that is intended.');
+        }
+    } catch (err) {
+        logger.warn(`[DEPLOY] control secret source audit failed: ${err.message}`);
     }
 
     const coordinator = new DeploymentCoordinator({ store, config, logger });

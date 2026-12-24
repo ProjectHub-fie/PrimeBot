@@ -17,10 +17,18 @@
  *       --sha <40-hex> [--expect-ready] [--summary]
  *   node scripts/deploy-control.js check-secret --url <control>
  *   node scripts/deploy-control.js identity --url <control>
+ *   node scripts/deploy-control.js fingerprint [--expect-control]
+ *   node scripts/deploy-control.js audit [--cwd <dir>]
  */
 
 const fs = require('fs');
-const { signRequest, redact, secretFingerprint } = require('../utils/deployment/auth');
+const path = require('path');
+const { signRequest, redact } = require('../utils/deployment/auth');
+const {
+    resolveSecret, describeSecret, compareFingerprints, credentialMode, fingerprint: secretFingerprint,
+    CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
+} = require('../utils/deployment/secrets');
+const { auditSecretSources } = require('../utils/deployment/envSources');
 
 const TIMEOUT_MS = 20_000;
 
@@ -77,6 +85,69 @@ function controlUrls(raw) {
 }
 
 /**
+ * Ask a receiver which secret it verifies with, WITHOUT signing anything.
+ *
+ * `/deploy/identity` is unauthenticated and publishes only the variable name
+ * and an 8-char fingerprint, so this cannot leak a credential and cannot be
+ * used as an authorization check. Returns null when the host predates the
+ * endpoint or does not declare the fingerprint scheme — in that case the
+ * signed call decides, exactly as before.
+ */
+async function readIdentity(base) {
+    try {
+        const res = await fetch(`${base}/deploy/identity`, {
+            headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) return null;
+        const body = await res.json();
+        if (!body || body.fingerprintAlgorithm !== 'sha256:8') return null;
+        return body;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Refuse to send a request that is certain to fail with `401 bad_signature`,
+ * and say exactly which variable each side used. This turns the failure the
+ * operator actually hit — "GitHub 8a80e3d8, node 707e482a" — into a named
+ * cause instead of a signature error.
+ *
+ * Fails the process when every reachable host proved a mismatch; otherwise
+ * returns and lets the signed request decide. A host that cannot answer the
+ * identity probe is never treated as evidence of a mismatch.
+ */
+async function preflightSecrets(bases, resolved) {
+    if (!resolved.usable) return false;          // the missing-variable path speaks first
+    const mismatches = [];
+    let matched = 0;
+    for (const base of bases) {
+        const identity = await readIdentity(base);
+        if (!identity) continue;                  // older build / unreachable: not a verdict
+        const verdict = compareFingerprints(resolved, identity.controlSecretFingerprint);
+        if (verdict === 'match') { matched++; continue; }
+        if (verdict === 'mismatch') mismatches.push({ base, identity });
+    }
+    if (matched > 0 || mismatches.length === 0) return false;
+
+    const lines = mismatches.map(({ base, identity }) => {
+        const nodeSource = identity.credentialMode === 'webhook_fallback'
+            ? `${WEBHOOK_SECRET_VAR} (fallback — ${CONTROL_SECRET_VAR} is unset on the node)`
+            : `${identity.controlSecretSource || CONTROL_SECRET_VAR}`;
+        return `  ${base} (${identity.nodeId || '?'}) verifies with ${nodeSource}`
+            + ` fingerprint ${identity.controlSecretFingerprint || 'none'}`;
+    });
+    fail('secret mismatch — refusing to sign a request that would fail with 401 bad_signature.'
+        + `\n  GitHub (this job): ${describeSecret(resolved)}`
+        + `\n${lines.join('\n')}`
+        + `\n  Fix: put the SAME ${CONTROL_SECRET_VAR} value on every node (its environment AND its`
+        + ' .env, then restart the receiver) and in GitHub — and keep the GitHub copy at the'
+        + ' REPOSITORY level, because RELEASE runs outside the `production` environment.'
+        + '\n  Verify with: node scripts/deploy-control.js identity --url <node>');
+}
+
+/**
  * A warning that renders as an Actions annotation on a runner and as plain text
  * anywhere else. Registration is skippable; approval and deployment are not.
  */
@@ -97,13 +168,19 @@ function explainRejection(result, { secretName = 'DEPLOYMENT_CONTROL_SECRET', se
     const detail = `${error || 'unknown_error'}${reason ? ` — ${reason}` : ''}`;
     if (result.status === 401 && error === 'bad_signature') {
         const fingerprint = secretFingerprint(secret);
-        const fallback = secretName === 'DEPLOYMENT_CONTROL_SECRET'
-            ? ' (the receiver falls back to DEPLOYMENT_WEBHOOK_SECRET when it is unset)'
+        const fallback = secretName === WEBHOOK_SECRET_VAR
+            ? `\n  ${CONTROL_SECRET_VAR} is unset in this job, so the signature used ${WEBHOOK_SECRET_VAR}`
+                + ' (the receiver falls back the same way when its control secret is unset).'
             : '';
         return `${detail}\n  The receiver's ${secretName} does not match the value this job signed with.`
             + `\n  GitHub secret: ${secretName}${fingerprint ? ` (local fingerprint ${fingerprint})` : ''}`
-            + `\n  Node environment variable: ${secretName}${fallback}.`
-            + '\n  Set the same value on both sides, then restart the receiver.';
+            + `\n  Node environment variable: ${secretName}${fallback}`
+            + '\n  Set the same value on both sides, then restart the receiver.'
+            + `\n  The receiver verifies with ${WEBHOOK_SECRET_VAR} only when its own`
+            + ` ${CONTROL_SECRET_VAR} is unset; compare both sides with`
+            + ' `node scripts/deploy-control.js identity --url <node>`.'
+            + `\n  ${CONTROL_SECRET_VAR} must be a REPOSITORY secret: RELEASE runs outside the`
+            + ' `production` environment, so an environment secret is invisible to it.';
     }
     if (result.status === 404 && error === 'not_found') {
         return `${detail}\n  The receiver has no such endpoint: the host is running a build older than this workflow.`
@@ -171,14 +248,141 @@ async function main() {
     // Registration and deployment are separate capabilities with separate
     // secrets; `prepare` prefers the control secret and `approve` requires the
     // deploy secret, so the RELEASE section never holds the deploy credential.
-    const deploySecret = String(process.env.DEPLOYMENT_WEBHOOK_SECRET || '').trim();
-    const controlSecret = String(process.env.DEPLOYMENT_CONTROL_SECRET || '').trim() || deploySecret;
+    // Both secrets resolve through the module the receiver also uses, so the
+    // value, the canonical form, the fingerprint and — importantly — WHICH
+    // variable supplied it are identical on both sides.
+    const webhookResolved = resolveSecret(process.env, WEBHOOK_SECRET_VAR);
+    const controlResolved = resolveSecret(process.env, CONTROL_SECRET_VAR, { fallbackVar: WEBHOOK_SECRET_VAR });
     // Registration and the read-only status view are control operations;
     // approving and deploying are not.
     const isControl = command === 'prepare' || command === 'status' || command === 'check-secret';
-    const secret = isControl ? controlSecret : deploySecret;
-    const secretName = isControl ? 'DEPLOYMENT_CONTROL_SECRET' : 'DEPLOYMENT_WEBHOOK_SECRET';
-    const secretReady = secret.length >= 16;
+    const chosen = isControl ? controlResolved : webhookResolved;
+    const deploySecret = webhookResolved.value;
+    const controlSecret = controlResolved.value;
+    const secret = chosen.value;
+    const secretName = chosen.source;
+    const secretReady = chosen.usable;
+
+    if (command === 'audit') {
+        // Local only, no network and no signature: which SOURCE supplied the
+        // value this process would verify with, plus every source that holds a
+        // DIFFERENT value. This is the command that answers "why does the node
+        // still report the old fingerprint after a restart".
+        const audit = auditSecretSources({
+            env: process.env, cwd: args.cwd ? String(args.cwd) : process.cwd(), name: CONTROL_SECRET_VAR,
+        });
+        const cfg = require('../utils/deployment/config').resolveDeploymentConfig(process.env);
+        const verifierFingerprint = secretFingerprint(cfg.controlSecret || cfg.secret);
+
+        console.log(`variable: ${audit.variable}`);
+        console.log(`working directory: ${audit.cwd}`);
+        console.log(`dotenv path: ${audit.overrides.dotenvPath}${audit.overrides.dotenvPathIsDefault ? '' : ' (from DOTENV_CONFIG_PATH)'}`);
+        console.log(`precedence: ${audit.overrides.override
+            ? 'DOTENV_CONFIG_OVERRIDE is ON — the file beats the panel'
+            : 'panel/process.env beats the file (dotenv default)'}`);
+        console.log(`process.env: ${audit.processEnv.present
+            ? `present fingerprint ${audit.processEnv.fingerprint}`
+            : (audit.processEnv.blank ? 'present but BLANK' : 'absent')}`);
+        for (const file of audit.files) {
+            const label = `${file.file}${file.loaded ? ' (loaded)' : ' (NOT loaded by index.js)'}`;
+            const state = !file.exists
+                ? 'missing'
+                : (file.present
+                    ? `present fingerprint ${file.fingerprint}${file.line ? ` line ${file.line}` : ''}`
+                        + `${file.duplicates > 1 ? ` — ${file.duplicates} declarations, last wins` : ''}`
+                    : `no ${audit.variable}`);
+            console.log(`${label}: ${state}`);
+        }
+        console.log(`effective: ${audit.effective.fingerprint
+            ? `${audit.effective.source} fingerprint ${audit.effective.fingerprint}`
+            : 'nothing configured'}`);
+        console.log(`config in THIS shell: ${verifierFingerprint
+            ? `${describeSecret({
+                source: cfg.controlSecretSource || CONTROL_SECRET_VAR,
+                fallback: cfg.controlSecretFallback === true,
+                fingerprint: verifierFingerprint,
+            })} · mode ${cfg.credentialMode}`
+            : 'no receiver secret — the panel exports it only to the bot process, not to your shell'}`);
+        if (cfg.problems && cfg.problems.length) console.log(`configuration problems: ${cfg.problems.join('; ')}`);
+
+        // What the RUNNING process actually verifies with. A pid + uptime here
+        // is what separates "the value never changed" from "the process never
+        // restarted".
+        if (args.url) {
+            const urls = controlUrls(args.url);
+            for (const base of urls) {
+                const identity = await readIdentity(base);
+                if (!identity) {
+                    console.log(`${base}: no identity (older build, or the receiver is not listening)`);
+                    continue;
+                }
+                console.log(`live receiver ${base}: node=${identity.nodeId || '?'} role=${identity.role || '?'}`
+                    + ` control=${identity.controlSecretSource || '?'}${identity.credentialMode === 'webhook_fallback' ? ' (fallback)' : ''}`
+                    + ` fingerprint=${identity.controlSecretFingerprint || 'none'}`
+                    + ` pid=${identity.pid || '?'} up=${identity.uptimeSeconds == null ? '?' : `${Math.round(identity.uptimeSeconds / 60)}m`}`
+                    + ` startedAt=${identity.startedAt || '?'}`);
+                if (audit.effective.fingerprint && identity.controlSecretFingerprint) {
+                    const same = identity.controlSecretFingerprint === audit.effective.fingerprint;
+                    console.log(`live receiver uses the effective value: ${same ? 'yes' : 'NO'}`
+                        + `${same ? '' : ' — the running process has not picked up the sources above'}`);
+                }
+            }
+        }
+        console.log(`resolution of truth: GitHub must hold the same value as the receiver (${audit.effective.fingerprint || verifierFingerprint || 'none'}).`);
+
+        const notLoaded = audit.conflicts.filter(c => /NOT loaded/.test(c.source));
+        const stale = audit.conflicts.filter(c => !/NOT loaded/.test(c.source));
+        if (!audit.effective.fingerprint) {
+            console.log(`smallest fix: set ${audit.variable} in the panel (or .env), then restart the whole process.`);
+        } else if (notLoaded.length) {
+            console.log(`smallest fix: ${notLoaded.map(c => c.source.replace(' (NOT loaded)', '')).join(', ')}`
+                + ` is never read — move its value into ${path.basename(audit.overrides.dotenvPath)} or the panel,`
+                + ' then restart the whole process.');
+        } else if (audit.duplicateInLoadedFile) {
+            const loaded = audit.files.find(f => f.loaded);
+            console.log(`smallest fix: remove the stale duplicate of ${audit.variable} in ${loaded.file}`
+                + ` (last declaration at line ${loaded.line} wins) and restart the whole process.`);
+        } else if (audit.overrides.override) {
+            console.log('smallest fix: unset DOTENV_CONFIG_OVERRIDE so the panel value wins, then restart.');
+        } else if (stale.length) {
+            console.log(`smallest fix: ${audit.variable} is set in two places with different values`
+                + ` (${audit.effective.source} wins). Set both to the same value or remove one.`);
+        } else {
+            console.log(`smallest fix: the sources on this host resolve to ${audit.effective.source}.`
+                + ' If the running receiver reports a different fingerprint, the process did not restart'
+                + ' with this environment — restart the whole wrapper, not only the bot child'
+                + ' (start-bot.js spawns the child with its own environment snapshot).'
+                + ` If GitHub\'s fingerprint differs instead, update the REPOSITORY secret ${audit.variable}`
+                + ` (gh secret set ${audit.variable} --repo <owner>/<repo>).`);
+        }
+        return;
+    }
+
+    if (command === 'fingerprint') {
+        // No network, no signature: prints the source and the 8-char fingerprint
+        // of what THIS job would sign with. The workflow runs it in both
+        // sections so one run's log shows whether RELEASE (repository scope)
+        // and DEPLOYMENT (environment scope) resolved the same value.
+        console.log(`control: ${describeSecret(controlResolved)}`);
+        console.log(`webhook: ${describeSecret(webhookResolved)}`);
+        console.log(`mode: ${credentialMode(controlResolved)}`);
+        if (controlResolved.fallback) {
+            warn(`this job resolved no ${CONTROL_SECRET_VAR} — it would sign with ${WEBHOOK_SECRET_VAR}.`
+                + ` RELEASE runs outside the \`production\` environment, so ${CONTROL_SECRET_VAR} must be a`
+                + ' REPOSITORY secret (environment secrets are invisible there).');
+        }
+        if (args['expect-control'] === true) {
+            if (!controlResolved.present) {
+                fail(`${CONTROL_SECRET_VAR} is not set in this job, and it must be a repository secret.`
+                    + `\n  Set it with: gh secret set ${CONTROL_SECRET_VAR} --repo ${process.env.GITHUB_REPOSITORY || '<owner>/<repo>'}`
+                    + `\n  The node's receiver must hold the SAME value in its own ${CONTROL_SECRET_VAR}.`);
+            }
+            if (!controlResolved.usable) {
+                fail(`${CONTROL_SECRET_VAR} is set but is blank or shorter than 16 characters.`);
+            }
+        }
+        return;
+    }
 
     if (command === 'probe') {
         // Checks that a host exposes the control endpoints, before anything is
@@ -315,11 +519,18 @@ async function main() {
         const hasUrl = [].concat(rawUrl).some(value => String(value).split(',').some(part => part.trim()));
         const missing = !hasUrl ? 'DEPLOY_CONTROL_URL' : (!secretReady ? secretName : null);
         if (missing) {
-            if (!optional) fail(`${missing} is missing — pass --url and a secret of at least 16 characters`);
+            const why = missing === 'DEPLOY_CONTROL_URL'
+                ? 'DEPLOY_CONTROL_URL is missing — pass --url and a secret of at least 16 characters'
+                : `${chosen.name} is missing or shorter than 16 characters`
+                    + (chosen.fallback
+                        ? ` — this job has no usable ${WEBHOOK_SECRET_VAR} to fall back to`
+                        : '');
+            if (!optional) fail(why);
             warn(`${missing} is not set — release not registered; it cannot be deployed until it is`);
             return;
         }
         const bases = controlUrls(rawUrl);
+        if (args['skip-preflight'] !== true) await preflightSecrets(bases, chosen);
         const failed = String(args.status || '').toLowerCase() === 'failed';
         let manifest = null;
         if (args.manifest && args.manifest !== true) {
@@ -390,6 +601,7 @@ async function main() {
         // rollout state and whether the persistent lock was released.
         if (!secretReady) fail(`${secretName} is missing or shorter than 16 characters`);
         const bases = controlUrls(args.url || process.env.DEPLOY_CONTROL_URL);
+        if (args['skip-preflight'] !== true) await preflightSecrets(bases, chosen);
         const query = `?releaseId=${encodeURIComponent(releaseId)}`;
         const failures = [];
         let result = null;
@@ -444,7 +656,7 @@ async function main() {
         return;
     }
 
-    fail(`unknown command "${command || ''}" — use "prepare", "approve", "status" or "probe"`);
+    fail(`unknown command "${command || ''}" — use "prepare", "approve", "status", "probe", "identity", "fingerprint" or "audit"`);
 }
 
 if (require.main === module) {
