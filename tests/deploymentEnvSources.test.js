@@ -232,22 +232,27 @@ test('audit is local only: no network and no signature', async () => {
 // ── The fingerprint describes the value the verifier uses ──────────────────
 
 test('the startup fingerprint is derived from the value the verifier actually uses', () => {
-    // A node with only the webhook secret: the receiver verifies with it, so the
-    // reported fingerprint must be the webhook secret's — not `null` for an
-    // unset control secret.
+    // Exactly one variable: the control secret is what registration is verified
+    // with, and there is no fallback to the deploy secret.
     const config = resolveDeploymentConfig({
+        DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1',
+        DEPLOYMENT_WEBHOOK_SECRET: NEW_VALUE, DEPLOYMENT_CONTROL_SECRET: OLD_VALUE,
+    });
+    assert.equal(config.controlSecret, OLD_VALUE);
+    assert.notEqual(config.controlSecret, config.secret, 'the two capabilities stay separate');
+    assert.equal(fingerprint(config.controlSecret), fingerprint(OLD_VALUE));
+
+    const missing = resolveDeploymentConfig({
         DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1', DEPLOYMENT_WEBHOOK_SECRET: NEW_VALUE,
     });
-    const verifyValue = config.controlSecret || config.secret;
-    assert.equal(verifyValue, NEW_VALUE);
-    assert.equal(fingerprint(verifyValue), fingerprint(NEW_VALUE));
+    assert.equal(missing.controlSecret, '', 'never borrowed from the deploy secret');
+    assert.equal(missing.enabled, false);
 
     // And the source file must compute it the same way (never from a single field
     // that may be undefined), so the logged fingerprint cannot describe a
     // different value than `authenticate()`/`authorize()` verify with.
     const source = fs.readFileSync(path.join(__dirname, '..', 'utils', 'deployment', 'index.js'), 'utf8');
-    assert.match(source, /const verifySecret = config\.controlSecret \|\| config\.secret;/,
-        'the logged value is the one the verifier uses, not a single field');
-    assert.match(source, /secretFingerprint\(verifySecret\)/);
+    assert.match(source, /secretFingerprint\(config\.controlSecret\)/,
+        'the logged fingerprint is the control secret the verifier uses — one variable, no fallback');
     assert.match(source, /describeAudit/, 'the startup log reports the variable source');
 });

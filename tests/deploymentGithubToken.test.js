@@ -19,9 +19,11 @@ const SECRET = 'k'.repeat(40);
 const TOKEN = 'ghp_thisIsTheRealTokenValue0123456789';
 const SHA = 'c'.repeat(40);
 
+const CONTROL = 'c'.repeat(40);
 const baseEnv = {
     DEPLOYMENT_ENABLED: 'true',
     DEPLOYMENT_WEBHOOK_SECRET: SECRET,
+    DEPLOYMENT_CONTROL_SECRET: CONTROL,
     NODE_ROLE: 'sn1',
 };
 
@@ -53,16 +55,20 @@ test('surrounding whitespace is trimmed from the token, inner content is kept', 
     assert.equal(config.githubToken, TOKEN);
 });
 
-test('the control secret is trimmed and its source is reported', () => {
-    const explicit = configWith({ DEPLOYMENT_CONTROL_SECRET: `  ${'c'.repeat(40)}\n` });
-    assert.equal(explicit.controlSecret, 'c'.repeat(40));
+test('the control secret is trimmed, its source is reported, and it never falls back', () => {
+    const explicit = configWith({ DEPLOYMENT_CONTROL_SECRET: `  ${CONTROL}\n` });
+    assert.equal(explicit.controlSecret, CONTROL);
     assert.equal(explicit.controlSecretSource, 'DEPLOYMENT_CONTROL_SECRET');
 
-    const fallback = configWith({});
-    assert.equal(fallback.controlSecret, SECRET);
-    assert.equal(fallback.controlSecretSource, 'DEPLOYMENT_WEBHOOK_SECRET');
-    assert.equal(fallback.secret, SECRET);
-    assert.equal(fallback.secretSource, 'DEPLOYMENT_WEBHOOK_SECRET');
+    // No fallback: an unset control secret leaves the receiver with nothing to
+    // verify registration with, so it fails fast instead of borrowing the
+    // deploy secret (which would make the two capabilities indistinguishable).
+    const missing = configWith({ DEPLOYMENT_CONTROL_SECRET: '' });
+    assert.equal(missing.controlSecret, '');
+    assert.equal(missing.secret, SECRET, 'the deploy secret is still its own value');
+    assert.equal(missing.enabled, false);
+    assert.ok(missing.problems.some(p => /DEPLOYMENT_CONTROL_SECRET is required/.test(p)));
+    assert.equal(missing.credentialMode, 'unconfigured');
 });
 
 test('a whitespace webhook secret is trimmed too', () => {
@@ -229,7 +235,7 @@ test('a registration without a token logs the missing token and the node', async
     }, async (receiver, logger) => {
         const res = await fetch(`http://127.0.0.1:${receiver.server.address().port}/deploy/prepare`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', ...signedHeaders({ secret: SECRET, body }) },
+            headers: { 'content-type': 'application/json', ...signedHeaders({ secret: CONTROL, body }) },
             body,
         });
         assert.equal(res.status, 409);
@@ -256,7 +262,7 @@ test('a successful GitHub check is logged with its status only', async () => {
     }, async (receiver, logger) => {
         await fetch(`http://127.0.0.1:${receiver.server.address().port}/deploy/prepare`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', ...signedHeaders({ secret: SECRET, body }) },
+            headers: { 'content-type': 'application/json', ...signedHeaders({ secret: CONTROL, body }) },
             body,
         });
         const text = logger.lines.map(l => l.text).join('\n');
