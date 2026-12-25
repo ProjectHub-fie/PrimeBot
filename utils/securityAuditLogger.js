@@ -764,9 +764,10 @@ class SecurityAuditLogger {
     _withTimeout(promise, ms) {
         if (!promise || typeof promise.then !== 'function') return Promise.resolve(null);
         let timer = null;
+        // Ref'd on purpose: if the wrapped promise hangs, this timer is what
+        // ends the wait and lets the queue move on.
         const timeout = new Promise((resolve) => {
             timer = setTimeout(() => resolve(null), ms);
-            if (timer && typeof timer.unref === 'function') timer.unref();
         });
         return Promise.race([promise, timeout]).finally(() => {
             if (timer) clearTimeout(timer);
@@ -794,10 +795,9 @@ class SecurityAuditLogger {
 
     _sleep(ms) {
         const wait = Number.isFinite(ms) ? Math.max(0, ms) : 0;
-        return new Promise((resolve) => {
-            const handle = this._sleepFn(resolve, wait);
-            if (handle && typeof handle.unref === 'function') handle.unref();
-        });
+        // Ref'd on purpose: the backoff between retries is awaited work. Unref'd,
+        // a quiet process exits during the backoff and the retry never happens.
+        return new Promise((resolve) => this._sleepFn(resolve, wait));
     }
 
     _warnUnconfigured() {

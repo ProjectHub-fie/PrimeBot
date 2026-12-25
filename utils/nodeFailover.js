@@ -465,10 +465,9 @@ async function waitForNodeInactive(role, { timeoutMs = 15000, intervalMs = 250 }
             return true; // never block a takeover on a status read failure
         }
         if (Date.now() >= deadline) return false;
-        await new Promise((resolve) => {
-            const timer = setTimeout(resolve, intervalMs);
-            timer.unref?.();
-        });
+        // Ref'd on purpose: this timer IS the work being awaited. Unref'd, an
+        // idle process would exit mid-wait and the takeover would never happen.
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
     }
 }
 

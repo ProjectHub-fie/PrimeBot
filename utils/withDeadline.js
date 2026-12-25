@@ -21,7 +21,9 @@ function withDeadline(promise, ms, message) {
             err.status = 504;
             reject(err);
         }, Math.max(1, Number(ms) || 1000));
-        if (timer.unref) timer.unref();
+        // Ref'd on purpose: when the wrapped promise never settles, this timer
+        // is the only thing that can reject. Unref'd, an idle process exits
+        // first and the caller waits forever (this cancelled CI tests).
     });
     return Promise.race([promise, timeout]).finally(() => {
         if (timer) clearTimeout(timer);

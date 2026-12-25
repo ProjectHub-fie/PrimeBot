@@ -623,9 +623,11 @@ async function main() {
         const token = String(args.token || deploymentConfig.githubToken || '');
         if (!repo.includes('/')) fail('--repo must be owner/name');
         if (!token) {
-            warn('no GitHub token configured (DEPLOYMENT_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN), so no run can'
-                + ' be verified. Registration will be refused by the fleet.');
-            return;
+            // Exiting 0 here would leave the step green with an empty
+            // $GITHUB_OUTPUT, and the NEXT step would report the confusing
+            // "no completed verification run was resolved". Say it here instead.
+            fail('no GitHub token configured (DEPLOYMENT_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN), so no run'
+                + ' can be verified — a missing token is not a missing CI run');
         }
         // One workflow, and never the release workflow: it prepares the release,
         // so a run of it is not independent evidence that CI passed.
@@ -654,6 +656,7 @@ async function main() {
         const resolved = await ensureVerificationRun({
             repo, token, commitSha: targetSha, workflowFiles: workflows,
             excludeRunIds, waitMs, pollMs, dispatch, dispatchRef,
+            log: (line) => console.log(line),
         });
         if (!resolved.ok) {
             console.log(`verification run: NOT AVAILABLE (${resolved.reason})`);

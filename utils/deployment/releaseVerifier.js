@@ -16,7 +16,26 @@
 
 const { normalizeSha } = require('../../shared/buildInfo');
 
-const API = 'https://api.github.com';
+const DEFAULT_API_BASE = 'https://api.github.com';
+
+/** GitHub's own API base, overridable exactly as Actions does it. */
+function apiBase() {
+    const configured = String(process.env.GITHUB_API_URL || '').trim();
+    return (configured || DEFAULT_API_BASE).replace(/\/+$/, '');
+}
+
+/**
+ * A sleep that KEEPS THE EVENT LOOP ALIVE.
+ *
+ * `setTimeout(...).unref()` here would let Node exit with code 0 while the
+ * promise is still pending — an awaited timer is the work, so it must be ref'd.
+ * That exact mistake made `resolve-run` end green after two seconds with no
+ * outputs, which the next step reported as "no completed verification run was
+ * resolved" even though the dispatch had worked.
+ */
+function sleepFor(ms) {
+    return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+}
 
 /**
  * Diagnostics are advisory: they report whether a token is present, which
@@ -46,7 +65,7 @@ async function githubJson(path, token, {
             headers['Content-Type'] = 'application/json';
             init.body = JSON.stringify(body);
         }
-        const res = await fetch(`${API}${path}`, init);
+        const res = await fetch(`${apiBase()}${path}`, init);
         if (!res.ok) {
             note(diag, { check, ok: false, status: res.status, unauthorized: res.status === 401 });
             return { ok: false, status: res.status, body: null };
@@ -294,9 +313,10 @@ async function resolveVerificationRun({
     repo, token, commitSha, workflowFiles = DEFAULT_VERIFICATION_WORKFLOWS,
     excludeRunIds = [],
     api = githubJson, diag = null, waitMs = 0, pollMs = 5000,
-    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.() || resolve),
+    sleep = sleepFor, log = null,
     now = () => Date.now(),
 }) {
+    const say = typeof log === 'function' ? log : () => {};
     const sha = normalizeSha(commitSha);
     if (!token) return { ok: false, reason: 'github_token_unconfigured' };
     if (!repo || !repo.includes('/')) return { ok: false, reason: 'github_repo_unconfigured' };
@@ -393,6 +413,12 @@ async function resolveVerificationRun({
                     + ' wait for it to finish, then dispatch this workflow again.',
             };
         }
+        const settled = candidates.filter(run => run.status === 'completed');
+        say(`poll: ${sha.slice(0, 12)} ${files.join(',')} → ${candidates.length} run(s)`
+            + (candidates.length
+                ? ` · newest ${candidates[0].id} ${candidates[0].status}`
+                    + `/${settled.length ? candidates[0].conclusion || 'unknown' : '—'}`
+                : ''));
         candidates.sort((a, b) => {
             const left = String(a.run_started_at || a.created_at || '');
             const right = String(b.run_started_at || b.created_at || '');
@@ -514,10 +540,11 @@ async function ensureVerificationRun({
     excludeRunIds = [], waitMs = 0, pollMs = 5000,
     dispatch = false, dispatchRef = null,
     api = githubJson, diag = null,
-    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.() || resolve),
+    sleep = sleepFor, log = null,
     now = () => Date.now(),
 }) {
-    const base = { repo, token, commitSha, workflowFiles, excludeRunIds, api, diag, pollMs, sleep, now };
+    const say = typeof log === 'function' ? log : () => {};
+    const base = { repo, token, commitSha, workflowFiles, excludeRunIds, api, diag, pollMs, sleep, now, log: say };
     const existing = await resolveVerificationRun({ ...base, waitMs });
     if (existing.ok || !dispatch || existing.reason !== 'no_verification_run_for_sha') return existing;
 
@@ -528,7 +555,12 @@ async function ensureVerificationRun({
     if (!ref.ok) return ref;
 
     const posted = await dispatchWorkflow({ repo, token, workflowFile: workflow, ref: ref.branch, api, diag });
-    if (!posted.ok) return posted;
+    if (!posted.ok) {
+        say(`dispatch FAILED: ${workflow} on ${ref.branch} → ${posted.reason}`);
+        return posted;
+    }
+    say(`dispatched ${workflow} on ${ref.branch} (branch of ${String(commitSha).slice(0, 12)});`
+        + ' waiting for the run to appear…');
 
     const dispatched = { workflow, ref: ref.branch };
     const deadline = now() + Math.max(0, Number(waitMs) || 0);
@@ -537,7 +569,10 @@ async function ensureVerificationRun({
         // dispatched is `queued`, so it must be WAITED for. Only the empty case
         // needs this outer loop, to cover the seconds before GitHub lists it.
         const res = await resolveVerificationRun({ ...base, waitMs: Math.max(0, deadline - now()) });
-        if (res.ok) return { ...res, dispatched };
+        if (res.ok) {
+            say(`run ${res.runId} completed/success for ${String(res.run.headSha || commitSha).slice(0, 12)}`);
+            return { ...res, dispatched };
+        }
         if (res.reason !== 'no_verification_run_for_sha') {
             // Failed, cancelled, in progress at the deadline, auth…: final.
             return { ...res, dispatched };
@@ -584,7 +619,7 @@ function pick(run) {
 
 module.exports = {
     verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval,
-    resolveVerificationRun, ensureVerificationRun, findBranchForSha, dispatchWorkflow,
+    resolveVerificationRun, ensureVerificationRun, findBranchForSha, dispatchWorkflow, sleepFor,
     workflowMatcher, sanitizeVerificationWorkflows,
     DEFAULT_VERIFICATION_WORKFLOWS, RELEASE_WORKFLOW_FILE,
     githubJson, githubStatusHint, pick, tagName,

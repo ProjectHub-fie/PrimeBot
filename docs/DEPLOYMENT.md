@@ -358,6 +358,26 @@ branch or tag, never a SHA) and fails with `no_branch_for_sha` — release the
 branch head instead. If the branch moves between the lookup and the dispatch, the
 new run belongs to a different commit and is rejected as evidence.
 
+**The wait is real (and it was not).** The first shipped version of this step
+called the dispatch correctly and then exited **green after two seconds with an
+empty `$GITHUB_OUTPUT`**, so the next step reported
+`no completed verification run was resolved` — the confusing message that started
+this investigation. The cause was a sleep between polls built on
+`setTimeout(...).unref()`: an unref'd timer does not keep the Node event loop
+alive, so with nothing else pending the process ended with code 0 while the wait
+promise was still pending. A timer that is *awaited* must be ref'd. The CLI now
+also fails (instead of returning 0) when no token is configured, so a green step
+with no outputs cannot happen again. Regression tests run the real CLI in a
+subprocess (`tests/resolveRunProcess.test.js`) — in-process tests cannot catch
+this, because the test runner keeps the event loop alive.
+
+Every poll is logged with the run id, the SHA, the status and the conclusion:
+
+```
+poll: c398625e5b9d primebot-tests.yml → 1 run(s) · newest 51728216827 in_progress/—
+run 51728216827 completed/success for c398625e5b9d
+```
+
 Dispatching is the one write RELEASE needs: the job holds `actions: write`
 (`contents: write` is for the tag). It is used for that single
 `POST /actions/workflows/primebot-tests.yml/dispatches` — nothing is cancelled,

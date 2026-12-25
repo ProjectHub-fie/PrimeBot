@@ -3484,6 +3484,22 @@ the environment copy cannot fix RELEASE; it can never see it.
   write RELEASE holds besides `contents: write`). `--exclude-run-id` keeps the
   registering run out of its own candidates. Tests:
   `tests/ciVerificationDispatch.test.js`.
+- **An awaited timer must be ref'd — this caused a production release failure.**
+  `resolve-run` dispatched `primebot-tests.yml` correctly, then exited green after
+  ~2s with an empty `$GITHUB_OUTPUT` (the next step reported "no completed
+  verification run was resolved") because its poll sleep was
+  `setTimeout(...).unref()`: an unref'd timer does not keep the event loop alive,
+  so the process ends with code 0 while the awaited promise is pending. Fixed in
+  `utils/deployment/releaseVerifier.js` `sleepFor()` (exported, ref'd), and the
+  same defect was fixed in `utils/withDeadline.js`, `utils/nodeFailover.js`
+  `waitForNodeInactive` and `utils/securityAuditLogger.js` `_sleep`/`_withTimeout`.
+  Rule: unref only BACKGROUND/repeating timers; anything awaited must be ref'd.
+  `resolve-run` also `fail()`s (exit 1) when no token is configured instead of
+  returning 0 with no outputs. Tests must run the CLI in a SUBPROCESS to catch
+  this class (`tests/resolveRunProcess.test.js`, `tests/awaitedTimers.test.js`) —
+  node:test keeps the loop alive, so in-process tests pass either way. GitHub API
+  base is overridable via `GITHUB_API_URL` (as Actions itself does) for those
+  subprocess tests.
 - **The rollout accepts the control secret too**: `/deploy/prepare` and
   `/deploy/release` verify `DEPLOYMENT_CONTROL_SECRET` only (holding the deploy
   secret can never register a release), while `/deploy/approve` and `/deploy`
