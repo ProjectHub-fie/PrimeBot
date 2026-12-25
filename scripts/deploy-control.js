@@ -641,11 +641,20 @@ async function main() {
         // is the only way a dispatch-only CI workflow can ever provide it.
         const dispatch = args.dispatch === true || String(process.env.DEPLOY_DISPATCH_CI || '') === 'true';
         const dispatchRef = args.ref ? String(args.ref) : null;
+        // Optional manual override (the workflow's `verification_run_id` input).
+        // Blank is the normal case: the run is resolved automatically. When it is
+        // set it is VALIDATED (exact SHA, CI workflow, completed, success) and
+        // only used if it really is evidence — never taken on trust.
+        const preferredRunId = args['prefer-run-id'] != null && args['prefer-run-id'] !== true
+            ? String(args['prefer-run-id']).trim()
+            : String(process.env.EXPLICIT_RUN_ID || '').trim();
 
         console.log(`commit:    ${targetSha}`);
         console.log(`repository: ${repo}`);
         console.log(`candidate workflows: ${workflows.join(', ')}`);
         console.log(`dispatch if missing: ${dispatch ? `yes${dispatchRef ? ` (ref ${dispatchRef})` : ''}` : 'no'}`);
+        console.log(`run resolution: ${preferredRunId ? `preferred run ${preferredRunId} if it is valid evidence, else automatic`
+            : 'automatic (no run id needed)'}`);
         // The run that asked is still in progress, so it is never evidence.
         const excludeRunIds = [args['exclude-run-id'], process.env.GITHUB_RUN_ID]
             .filter((value) => value != null && String(value).trim() !== '')
@@ -656,10 +665,15 @@ async function main() {
         const resolved = await ensureVerificationRun({
             repo, token, commitSha: targetSha, workflowFiles: workflows,
             excludeRunIds, waitMs, pollMs, dispatch, dispatchRef,
+            preferredRunId: preferredRunId || null,
             log: (line) => console.log(line),
         });
         if (!resolved.ok) {
+            if (resolved.code) console.log(`error:   ${resolved.code}`);
             console.log(`verification run: NOT AVAILABLE (${resolved.reason})`);
+            if (resolved.runId) {
+                console.log(`run:     ${resolved.runId} ${resolved.run ? `${resolved.run.status}/${resolved.run.conclusion || '—'}` : ''}`.trimEnd());
+            }
             if (resolved.detail) console.log(`detail: ${resolved.detail}`);
             if (resolved.hint) console.log(`next:   ${resolved.hint}`);
             fail(`cannot prove ${targetSha.slice(0, 12)} passed CI: ${resolved.reason}`);

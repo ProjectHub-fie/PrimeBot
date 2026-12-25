@@ -47,7 +47,7 @@ on:
         # run's own id: a workflow cannot verify itself while it is still
         # running — that is exactly the
         # `release_not_verified — workflow_run_not_successful:in_progress` bug.
-        description: Completed successful workflow run id to use as release evidence (optional)
+        description: Optional. Leave blank — the completed successful CI run for this commit is resolved automatically (dispatched if missing).
         required: false
         default: ''
         type: string
@@ -247,13 +247,19 @@ jobs:
           EXPLICIT_RUN_ID: ${{ inputs.verification_run_id }}
         run: |
           set -euo pipefail
+          # No run id is needed: the evidence run is resolved automatically
+          # (and dispatched when this commit has none). The optional input is
+          # validated if present — it can only NARROW the choice, never widen
+          # what counts as evidence.
           if [ -n "${EXPLICIT_RUN_ID:-}" ]; then
-            echo "::warning::ignoring verification_run_id input; resolving the completed run for this commit instead"
+            echo "optional run id ${EXPLICIT_RUN_ID}: used only if it is a completed successful"
+            echo "  primebot-tests.yml run for $COMMIT_SHA; otherwise resolved automatically"
           fi
           node scripts/deploy-control.js resolve-run \
             --sha "$COMMIT_SHA" \
             --repo "${{ github.repository }}" \
             --exclude-run-id "${{ github.run_id }}" \
+            --prefer-run-id "${EXPLICIT_RUN_ID:-}" \
             --dispatch \
             --wait-ms 1800000 \
             --poll-ms 20000 \
@@ -559,6 +565,11 @@ jobs:
           DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL || secrets.NODE_SN1_DEPLOY_URL }}
           RELEASE_ID: ${{ needs.release.outputs.release_id }}
           COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+          # The evidence run resolved in RELEASE. Passing it keeps this retry
+          # from asking the receiver to verify a release it has already verified
+          # (that omission was `release_not_verified — workflow_run_id_missing`).
+          VERIFICATION_RUN_ID: ${{ needs.release.outputs.verification_run_id }}
+          VERIFICATION_WORKFLOW: ${{ needs.release.outputs.verification_workflow }}
         run: |
           set -euo pipefail
           [ -n "$DEPLOY_CONTROL_URL" ] || { echo "::error::set DEPLOY_CONTROL_URL (repository variable, visible to RELEASE) or NODE_SN1_DEPLOY_URL (production environment secret)"; exit 1; }
@@ -567,6 +578,8 @@ jobs:
             --release-id "$RELEASE_ID" \
             --sha "$COMMIT_SHA" \
             --run-id "${{ github.run_id }}" \
+            --verification-run-id "$VERIFICATION_RUN_ID" \
+            --verification-workflow "$VERIFICATION_WORKFLOW" \
             --prepared-by "${{ github.actor }}"
 
       - name: Record the environment approval in the fleet

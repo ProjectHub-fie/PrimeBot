@@ -377,6 +377,12 @@ async function resolveVerificationRun({
             for (const run of Array.isArray(res.body.workflow_runs) ? res.body.workflow_runs : []) {
                 if (normalizeSha(run.head_sha) !== sha) continue;
                 if (excluded.has(Number(run.id))) continue;
+                // The workflow the run BELONGS to, not only the endpoint we
+                // asked: GitHub filters server-side, but a renamed workflow or
+                // an intermediary must never smuggle the release workflow (or
+                // anything else) in as CI evidence.
+                const runFile = run.path ? String(run.path).split('/').pop() : null;
+                if (runFile && !workflowMatcher(file)(runFile)) continue;
                 // Repository identity: a run of another repository is never
                 // evidence for this one, even if a proxy or stub says so.
                 if (run.repository && run.repository.full_name
@@ -438,6 +444,9 @@ async function resolveVerificationRun({
             }
             return {
                 ok: false,
+                // Stable code for callers/logs: CI ran and did not pass. The
+                // `reason` keeps the conclusion so the cause is visible.
+                code: 'verification_run_failed',
                 reason: `verification_run_not_successful:${newest.conclusion || 'unknown'}`,
                 runId: id,
                 run: pick(newest),
@@ -448,6 +457,7 @@ async function resolveVerificationRun({
         if (now() >= deadline) {
             return {
                 ok: false,
+                code: 'verification_run_in_progress',
                 reason: 'verification_run_in_progress',
                 runId: id,
                 run: pick(newest),
@@ -561,13 +571,51 @@ async function dispatchWorkflow({
 async function ensureVerificationRun({
     repo, token, commitSha, workflowFiles = DEFAULT_VERIFICATION_WORKFLOWS,
     excludeRunIds = [], waitMs = 0, pollMs = 5000,
-    dispatch = false, dispatchRef = null,
+    dispatch = false, dispatchRef = null, preferredRunId = null,
     api = githubJson, diag = null,
     sleep = sleepFor, log = null,
     now = () => Date.now(),
 }) {
     const say = typeof log === 'function' ? log : () => {};
     const base = { repo, token, commitSha, workflowFiles, excludeRunIds, api, diag, pollMs, sleep, now, log: say };
+
+    // Optional manual override. It can only NARROW the choice: the run must be
+    // the CI workflow, for this exact commit, completed and successful. When it
+    // is blank, unusable, or this very run, resolution carries on automatically
+    // — nobody has to look a run id up by hand.
+    const preferred = preferredRunId == null ? '' : String(preferredRunId).trim();
+    if (preferred) {
+        const wanted = Number(preferred);
+        if (!Number.isFinite(wanted) || wanted <= 0) {
+            say(`preferred run id "${preferred}" is not a number — resolving automatically`);
+        } else if (excludeRunIds.map(Number).includes(wanted)) {
+            say(`ignoring preferred run ${wanted}: a run cannot verify itself — resolving automatically`);
+        } else {
+            const found = await fetchRunById({ repo, token, runId: wanted, api, diag });
+            if (!found.ok) {
+                say(`preferred run ${wanted} is unusable (${found.reason}) — resolving automatically`);
+            } else {
+                const run = found.run;
+                const runSha = normalizeSha(run.head_sha);
+                const workflow = run.__workflow;
+                const isCi = workflowMatcher(sanitizeVerificationWorkflows(workflowFiles).join(','))(workflow);
+                if (runSha !== commitSha) {
+                    say(`preferred run ${wanted} is for ${runSha.slice(0, 12)}, not`
+                        + ` ${commitSha.slice(0, 12)} — resolving automatically`);
+                } else if (!isCi) {
+                    say(`preferred run ${wanted} is ${workflow || 'not a CI run'}, not`
+                        + ` ${sanitizeVerificationWorkflows(workflowFiles)[0]} — resolving automatically`);
+                } else if (run.status !== 'completed' || run.conclusion !== 'success') {
+                    say(`preferred run ${wanted} is ${run.status}/${run.conclusion || '—'}, not`
+                        + ' completed/success — resolving automatically');
+                } else {
+                    say(`using preferred run ${wanted} (${workflow}, completed/success for ${runSha.slice(0, 12)})`);
+                    return { ok: true, runId: wanted, workflow, run: pick(run), reused: true };
+                }
+            }
+        }
+    }
+
     const existing = await resolveVerificationRun({ ...base, waitMs });
     if (existing.ok || !dispatch || existing.reason !== 'no_verification_run_for_sha') return existing;
 
@@ -613,6 +661,31 @@ async function ensureVerificationRun({
         }
         await sleep(Math.min(pollMs, Math.max(0, deadline - now())));
     }
+}
+
+/**
+ * Read one run by id. Used to validate the optional manual `verification_run_id`
+ * input instead of ignoring it: a caller-supplied run is accepted ONLY when it
+ * is real evidence — the CI workflow, the exact commit, completed and successful
+ * — so the input can narrow the choice but never widen what counts.
+ */
+async function fetchRunById({ repo, token, runId, api = githubJson, diag = null }) {
+    const id = Number(runId);
+    if (!Number.isFinite(id) || id <= 0) return { ok: false, reason: 'invalid_run_id' };
+    const res = await api(`/repos/${repo}/actions/runs/${id}`, token, { diag, check: 'run_lookup' });
+    if (!res || !res.ok) {
+        return {
+            ok: false,
+            reason: `github_verification_unavailable:${(res && res.status) || 'network'}`,
+            detail: `could not read run ${id}`,
+        };
+    }
+    const run = res.body || {};
+    const owner = run.repository && run.repository.full_name;
+    if (owner && String(owner).toLowerCase() !== String(repo).toLowerCase()) {
+        return { ok: false, reason: 'run_repository_mismatch', detail: `run ${id} belongs to ${owner}` };
+    }
+    return { ok: true, run: { ...run, __workflow: run.path ? String(run.path).split('/').pop() : null } };
 }
 
 /** Both checks, tag first (it fails fastest). */

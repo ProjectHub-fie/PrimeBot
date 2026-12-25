@@ -41,6 +41,22 @@ guide: `docs/DEPLOYMENT.md`.
   tag, SHA, run id — never `inputs`, never a second dispatch) and sits behind
   `environment: production` (required reviewers). That is the approval gate —
   `tests/deploymentWorkflow.test.js` asserts all of it.
+- **The verification run id is resolved automatically; never ask for one.**
+  `verification_run_id` stays an optional `workflow_dispatch` input (blank is the
+  normal path). RELEASE passes it as `--prefer-run-id`: it is used only when
+  `/actions/runs/{id}` shows the CI workflow, the exact SHA, `completed` and
+  `success`; otherwise resolution is automatic, so the input can narrow the choice
+  but never widen it (and the release run's own id is always excluded).
+  `resolveVerificationRun` checks each listed run's own `path`, not just the
+  workflow endpoint. Failure codes: `verification_run_failed`,
+  `verification_run_in_progress`, `dispatched_run_not_found`,
+  `github_verification_unavailable:<status>`. **DEPLOY's idempotent
+  re-registration must pass `--verification-run-id "$VERIFICATION_RUN_ID"`** —
+  omitting it produced the reported `release_not_verified —
+  workflow_run_id_missing` *after* approval; the receiver additionally falls back
+  to the evidence stored for the same release+commit (still re-verified against
+  GitHub), while a first registration still requires the id. Tests:
+  `tests/verificationRunAutoResolve.test.js`.
 - **CI evidence is the release-critical suite, not the full suite.**
   `primebot-tests.yml` has two jobs: `release-critical` (always runs; the
   release waits on it) and `full-suite` (`if: inputs.suite != 'release-critical'`,
