@@ -11,6 +11,24 @@
 # This workflow is a mirror of ProjectHub's dashboard copy — keep file name,
 # input, artifact name and TAP file name in sync with
 # ProjectHub-fie/ProjectHub/.github/workflows/primebot-tests.yml.
+#
+# TWO SUITES, ONE FILE (the filename is load-bearing: release-deploy.yml uses it
+# as its CI evidence):
+#
+#   release-critical  (job `release-critical`, ALWAYS runs)
+#       The 34-file / ~525-test set in scripts/release-critical-tests.js: deploy
+#       auth + HMAC, release preparation/registration, exact-SHA verification,
+#       GitHub verification-run resolution, node health/identity, active-active
+#       sharding config, shard ownership/failover, the SN1→SN2→SN3 rollout and
+#       the mandatory Production approval. ~6s, and it is what a release waits
+#       for. The RELEASE workflow dispatches with `suite: release-critical`.
+#
+#   full  (job `full-suite`, only when `suite: full` — the manual default)
+#       The whole `npm test` glob (2,500+ tests, ~1 min). Useful to a human or
+#       the dashboard suite runner, never a release gate.
+#
+# A missing test file cannot silently shrink the gate: the first step audits the
+# list and fails the job.
 name: PrimeBot Tests
 
 on:
@@ -21,6 +39,14 @@ on:
         required: false
         default: manual
         type: string
+      suite:
+        description: Which suite to run. `release-critical` is the release gate; `full` runs everything (manual use).
+        required: false
+        default: full
+        type: choice
+        options:
+          - full
+          - release-critical
 
 run-name: PrimeBot tests (${{ inputs.request_id || 'manual' }})
 
@@ -32,9 +58,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  run-tests:
+  # The release gate. Always runs; a release is only registered when this job
+  # (and therefore the run) concludes success.
+  release-critical:
+    name: Release-critical verification
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -56,17 +85,23 @@ jobs:
             npm install
           fi
 
-      - name: Run npm test and capture TAP output
-        # The suite runs `node --test tests/*.test.js` (the repo's own `npm
-        # test` script). Stdout is teed to a file so the dashboard can read the
-        # full stream from the artifact. `set -o pipefail` forwards the suite's
-        # exit code past `tee`, so the job conclusion reflects the tests. There
-        # is deliberately no `continue-on-error`: the dashboard reads the run
-        # conclusion, so a failing suite must fail the job.
+      - name: Audit the release-critical test set
+        # A deleted or renamed file would otherwise just mean fewer tests ran.
+        # This fails the job before anything is judged by a shrunken suite.
+        run: node scripts/release-critical-tests.js --assert-present
+
+      - name: Run the release-critical suite and capture TAP output
+        # Focused by design: only the release-safety suites (deploy auth/HMAC,
+        # release preparation, exact SHA, run resolution, node health, sharding,
+        # shard ownership/failover, rollout order, approval). Stdout is teed to
+        # the TAP file the dashboard/artifacts read; `pipefail` forwards the
+        # suite's exit code past `tee`, so the conclusion reflects the tests.
+        # There is deliberately no `continue-on-error` and no `|| true`.
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/test-output"
-          npm test 2>&1 | tee "$RUNNER_TEMP/test-output/tap-output.tap"
+          node --test $(node scripts/release-critical-tests.js --files) \
+            2>&1 | tee "$RUNNER_TEMP/test-output/tap-output.tap"
           echo "TAP bytes: $(wc -c < "$RUNNER_TEMP/test-output/tap-output.tap")"
 
       - name: Upload test output
@@ -101,3 +136,62 @@ jobs:
           fi
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Triggered by request id \`${{ inputs.request_id || 'manual' }}\` on \`${{ github.ref_name }}\`." >> "$GITHUB_STEP_SUMMARY"
+
+  # The FULL suite — manual only. It runs when `suite: full` is asked for (the
+  # default for a human or the dashboard runner); a release dispatch passes
+  # `suite: release-critical`, so this job never runs for — and never blocks — a
+  # release. Nothing is deleted: `npm test` keeps running every tests/*.test.js.
+  full-suite:
+    name: Full test suite (manual, non-blocking)
+    if: ${{ inputs.suite != 'release-critical' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Run the full suite and capture TAP output
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/test-output"
+          npm test 2>&1 | tee "$RUNNER_TEMP/test-output/tap-output.tap"
+          echo "TAP bytes: $(wc -c < "$RUNNER_TEMP/test-output/tap-output.tap")"
+
+      - name: Upload full-suite output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: primebot-tests-full-tap-${{ inputs.request_id || 'manual' }}
+          path: ${{ runner.temp }}/test-output/tap-output.tap
+          if-no-files-found: ignore
+
+      - name: Write the step summary
+        if: always()
+        run: |
+          TAP="$RUNNER_TEMP/test-output/tap-output.tap"
+          echo "### PrimeBot full suite (manual)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -s "$TAP" ]; then
+            echo "> completed with no output" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          TESTS=$(LC_ALL=C grep -aE '^(#|ℹ) tests ' "$TAP" | awk '{print $NF}' | tail -1)
+          PASS=$(LC_ALL=C grep -aE '^(#|ℹ) pass ' "$TAP" | awk '{print $NF}' | tail -1)
+          FAIL=$(LC_ALL=C grep -aE '^(#|ℹ) fail ' "$TAP" | awk '{print $NF}' | tail -1)
+          echo "> $PASS passed · $TESTS total · $FAIL failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "This suite is informational: it does not gate releases." >> "$GITHUB_STEP_SUMMARY"

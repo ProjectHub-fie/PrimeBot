@@ -279,12 +279,14 @@ test('a missing run is dispatched on the branch holding the SHA, then verified',
     });
     assert.equal(res.ok, true);
     assert.equal(res.runId, 2005);
-    assert.deepEqual(res.dispatched, { workflow: CI, ref: 'main' }, 'main is preferred');
+    assert.deepEqual(res.dispatched.workflow, CI, 'main is preferred');
+    assert.deepEqual(res.dispatched.ref, 'main');
 
     const posts = api.dispatches();
     assert.equal(posts.length, 1);
     assert.match(posts[0].path, /\/actions\/workflows\/primebot-tests\.yml\/dispatches$/);
-    assert.deepEqual(posts[0].body, { ref: 'main' });
+    // The evidence run asks for the release-critical suite, not the full one.
+    assert.deepEqual(posts[0].body, { ref: 'main', inputs: { suite: 'release-critical' } });
 });
 
 test('dispatch falls back to the only branch when main is not the head', async () => {
@@ -452,11 +454,30 @@ test('findBranchForSha prefers main and reports every branch', async () => {
     assert.match(api.calls[0].path, new RegExp(`/commits/${SHA}/branches-where-head$`));
 });
 
+test('a workflow that declares no suite input still gets dispatched (422 fallback)', async () => {
+    // GitHub answers 422 "Unexpected inputs provided" when the workflow file at
+    // that ref has no such input (an older checkout, or the dashboard mirror).
+    // The dispatch must degrade to a bare { ref } instead of failing the release.
+    const calls = [];
+    const api = async (path, token, opts = {}) => {
+        calls.push({ path, body: opts.body, method: opts.method });
+        if (calls.length === 1) return { ok: false, status: 422, body: { message: 'Unexpected inputs provided' } };
+        return { ok: true, status: 204, body: null };
+    };
+    const res = await dispatchWorkflow({
+        repo: 'o/r', token: 't', workflowFile: 'primebot-tests.yml', ref: 'main', api,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(calls.length, 2, 'one retry');
+    assert.deepEqual(calls[0].body, { ref: 'main', inputs: { suite: 'release-critical' } });
+    assert.deepEqual(calls[1].body, { ref: 'main' });
+});
+
 test('dispatchWorkflow posts the ref and treats 204 as success', async () => {
     const api = fakeGithub();
     const res = await dispatchWorkflow({ repo: REPO, token: 't', workflowFile: CI, ref: 'main', api });
     assert.equal(res.ok, true);
-    assert.deepEqual(api.calls[0].body, { ref: 'main' });
+    assert.deepEqual(api.calls[0].body, { ref: 'main', inputs: { suite: 'release-critical' } });
     assert.equal(api.calls[0].method, 'POST');
 });
 

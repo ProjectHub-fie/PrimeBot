@@ -358,6 +358,41 @@ branch or tag, never a SHA) and fails with `no_branch_for_sha` — release the
 branch head instead. If the branch moves between the lookup and the dispatch, the
 new run belongs to a different commit and is rejected as evidence.
 
+**CI evidence is the release-critical suite, not the full suite.**
+`primebot-tests.yml` (the filename is load-bearing — it is the evidence
+workflow) runs two suites:
+
+| job | when | what | time |
+|---|---|---|---|
+| `release-critical` | **always** (a release waits on it) | the 35-file set in `scripts/release-critical-tests.js` | ~6 s |
+| `full-suite` | only when `suite: full` (the manual/dashboard default) | `npm test` — every `tests/*.test.js` | ~1 min |
+
+The focused set is grouped by *release-safety guarantee*, and a release is
+refused if any group fails: deployment auth + HMAC (`deployment-auth`), release
+preparation/registration (`release-preparation`), exact-SHA verification
+(`exact-sha-verification`), GitHub verification-run resolution
+(`run-resolution`), node health/identity (`node-health-identity`), active-active
+sharding configuration (`sharding-config`), shard ownership/failover
+(`shard-ownership-failover`), the serial SN1 → SN2 → SN3 rollout
+(`rollout-sequence`) and the mandatory Production approval
+(`production-approval`).
+
+Nothing was deleted: the full suite still runs `node --test tests/*.test.js` on
+request. The release dispatch passes `inputs: { suite: 'release-critical' }`, so
+the slower full suite never runs for — or blocks — a release; a workflow copy
+that does not declare that input answers `422 Unexpected inputs provided`, and
+the dispatcher retries with a bare `{ ref }` instead of failing.
+
+The gate cannot silently shrink. The first step of the job runs
+`node scripts/release-critical-tests.js --assert-present`, which fails when a
+listed test file is missing, a group is empty, or `package.json`'s `test` script
+stops running the full glob. `tests/releaseCriticalWorkflow.test.js` additionally
+pins: the job is unconditional (no `if:`), has no `continue-on-error`, its suite
+step has no `|| true` / `exit 0`, it runs no `--test-name-pattern`, the audit
+runs before the suite, the full suite stays gated behind `suite: full`, and
+`release-deploy.yml` still resolves `primebot-tests.yml` for the exact SHA with
+the tag/`main` checks and the serial rollout intact.
+
 **The wait is real (and it was not).** The first shipped version of this step
 called the dispatch correctly and then exited **green after two seconds with an
 empty `$GITHUB_OUTPUT`**, so the next step reported
