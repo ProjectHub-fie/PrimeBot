@@ -510,14 +510,37 @@ async function findBranchForSha({ repo, token, commitSha, api = githubJson, diag
     return { ok: true, branch: names.includes('main') ? 'main' : names[0], branches: names };
 }
 
+/**
+ * What the evidence dispatch asks for: the release-critical suite, not the full
+ * one. `primebot-tests.yml` always runs its release-critical job, and this input
+ * keeps the (slower, non-blocking) full suite out of a release run.
+ */
+const EVIDENCE_DISPATCH_INPUTS = Object.freeze({ suite: 'release-critical' });
+
 /** Dispatch a workflow run. `actions: write` (or a PAT with `workflow`) is required. */
-async function dispatchWorkflow({ repo, token, workflowFile, ref, api = githubJson, diag = null }) {
-    const res = await api(
+async function dispatchWorkflow({
+    repo, token, workflowFile, ref, api = githubJson, diag = null,
+    inputs = EVIDENCE_DISPATCH_INPUTS,
+}) {
+    const send = (body) => api(
         `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`,
         token,
-        { method: 'POST', body: { ref }, diag, check: 'workflow_dispatch' },
+        { method: 'POST', body, diag, check: 'workflow_dispatch' },
     );
-    if (res && res.ok) return { ok: true, workflow: workflowFile, ref };
+    let res = await send(inputs ? { ref, inputs: { ...inputs } } : { ref });
+    // 422 "Unexpected inputs provided": the workflow copy at this ref declares no
+    // `suite` input (an older checkout). Dispatch bare rather than fail — the
+    // run then executes whatever suite that file defines.
+    if (res && res.status === 422 && inputs) {
+        if (diag) diag({
+            check: 'workflow_dispatch',
+            ok: false,
+            status: 422,
+            note: 'inputs_not_declared — retrying without inputs',
+        });
+        res = await send({ ref });
+    }
+    if (res && res.ok) return { ok: true, workflow: workflowFile, ref, inputs: inputs || null };
     const status = Number(res && res.status) || 0;
     const hints = {
         403: 'The token cannot dispatch workflows: it needs `actions: write` (or a PAT with the `workflow`'
@@ -693,7 +716,7 @@ function pick(run) {
 module.exports = {
     verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval,
     resolveVerificationRun, ensureVerificationRun, findBranchForSha, dispatchWorkflow, sleepFor,
-    fetchRunById, normalizeSha,
+    EVIDENCE_DISPATCH_INPUTS,
     workflowMatcher, sanitizeVerificationWorkflows,
     DEFAULT_VERIFICATION_WORKFLOWS, RELEASE_WORKFLOW_FILE,
     githubJson, githubStatusHint, pick, tagName,

@@ -57,6 +57,27 @@ guide: `docs/DEPLOYMENT.md`.
   to the evidence stored for the same release+commit (still re-verified against
   GitHub), while a first registration still requires the id. Tests:
   `tests/verificationRunAutoResolve.test.js`.
+- **CI evidence is the release-critical suite, not the full suite.**
+  `primebot-tests.yml` has two jobs: `release-critical` (always runs; the
+  release waits on it) and `full-suite` (`if: inputs.suite != 'release-critical'`,
+  i.e. manual/dashboard only). The focused set lives in
+  `scripts/release-critical-tests.js` as nine required groups (deployment auth +
+  HMAC, release preparation, exact SHA, run resolution, node health/identity,
+  sharding config, shard ownership/failover, rollout sequence, production
+  approval) — 35 files / ~538 tests / ~6s, versus 2,500+ / ~1 min for the whole
+  glob. The filename stays `primebot-tests.yml` (it is the evidence workflow) and
+  the artifact/TAP names are unchanged (dashboard mirror contract); the new
+  `suite` input is additive with `full` as the default, and `release-deploy.yml`
+  dispatches `inputs: { suite: 'release-critical' }` (a copy that declares no such
+  input answers 422, so `dispatchWorkflow` retries bare). The gate cannot
+  silently shrink: step 1 is `node scripts/release-critical-tests.js
+  --assert-present` (fails on a missing file / empty group / changed `npm test`),
+  and `tests/releaseCriticalWorkflow.test.js` pins no-`if:`, no
+  `continue-on-error`, no `|| true`/`exit 0` in the suite step, no runtime test
+  filtering, audit-before-run, the full suite gated behind `suite: full`, and
+  `release-deploy.yml`'s exact-SHA evidence + serial rollout. Never "fix" a red
+  release by moving a failing deployment test out of the focused set — the groups
+  are release-safety guarantees.
 - **The superseded pair is deleted.** `release-prepare.yml` and
   `deploy-production.yml` must not come back: either one can register a release
   or start a rollout on its own, which is the duplication this consolidation
