@@ -240,21 +240,22 @@ test('the resolver needs a token, a repo and a valid sha', async () => {
 });
 
 test('the asking run is excluded, so it can never wait for itself', async () => {
+    // The CI workflow is the only evidence workflow (release-deploy.yml is
+    // stripped by the sole-candidate policy), so this uses real CI runs.
+    const ciRun = (overrides = {}) => run({
+        path: '.github/workflows/primebot-tests.yml', ...overrides,
+    });
     const api = apiStub([
-        run({
-            id: 8001, path: '.github/workflows/release-deploy.yml',
-            created_at: '2026-12-24T09:00:00Z', run_started_at: '2026-12-24T09:00:00Z',
-        }),
-        run({
-            id: 8002, path: '.github/workflows/release-deploy.yml', status: 'in_progress', conclusion: null,
+        ciRun({ id: 8001, created_at: '2026-12-24T09:00:00Z', run_started_at: '2026-12-24T09:00:00Z' }),
+        ciRun({
+            id: 8002, status: 'in_progress', conclusion: null,
             created_at: '2026-12-24T10:00:00Z', run_started_at: '2026-12-24T10:00:00Z',
         }),
     ]);
     // With the current run excluded, the earlier completed success is the
     // evidence — no 7-minute wait for a run that is waiting for itself.
     const excluded = await resolveVerificationRun({
-        repo: REPO, token: 't', commitSha: SHA, workflowFiles: ['release-deploy.yml'],
-        excludeRunIds: [8002], api, waitMs: 0,
+        repo: REPO, token: 't', commitSha: SHA, excludeRunIds: [8002], api, waitMs: 0,
     });
     assert.equal(excluded.ok, true);
     assert.equal(excluded.runId, 8001);
@@ -262,11 +263,20 @@ test('the asking run is excluded, so it can never wait for itself', async () => 
     // Without the exclusion the resolver would sit on itself and time out —
     // which is the failure mode this guards.
     const included = await resolveVerificationRun({
-        repo: REPO, token: 't', commitSha: SHA, workflowFiles: ['release-deploy.yml'],
-        api, waitMs: 0,
+        repo: REPO, token: 't', commitSha: SHA, api, waitMs: 0,
     });
     assert.equal(included.ok, false);
     assert.equal(included.reason, 'verification_run_in_progress');
+});
+
+test('a run of another workflow is never CI evidence, whatever the endpoint returns', async () => {
+    // The API scopes a runs list to its workflow; this asserts the resolver does
+    // not rely on that alone (a rename or an intermediary must not slip the
+    // release workflow in as evidence).
+    const api = apiStub([run({ id: 8100, path: '.github/workflows/release-deploy.yml' })]);
+    const res = await resolveVerificationRun({ repo: REPO, token: 't', commitSha: SHA, api, waitMs: 0 });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'no_verification_run_for_sha');
 });
 
 // ── 3. The receiver: evidence in, provenance recorded ────────────────────

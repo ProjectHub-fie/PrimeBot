@@ -358,6 +358,32 @@ branch or tag, never a SHA) and fails with `no_branch_for_sha` — release the
 branch head instead. If the branch moves between the lookup and the dispatch, the
 new run belongs to a different commit and is rejected as evidence.
 
+**Nobody types a run id.** The `verification_run_id` input is optional and should
+be left blank. When it is set it is *validated* first — `GET /actions/runs/{id}`
+must show the CI workflow, this exact commit, `completed` and `success` — and it
+is otherwise ignored in favour of automatic resolution, so the input can narrow
+the choice but never widen what counts as evidence. The release run's own id is
+always excluded, so a run can never verify itself.
+
+Each listed run is also checked by its **own** `path`, not just by the workflow
+endpoint that returned it: a renamed workflow or an intermediary cannot slip
+`release-deploy.yml` in as CI evidence. Failures carry a stable code —
+`verification_run_failed` (CI ran and did not pass), `verification_run_in_progress`
+(still running at the deadline), `dispatched_run_not_found`,
+`github_verification_unavailable:<status>` (the API failed — never reported as
+"no run"), `no_verification_run_for_sha`, `no_branch_for_sha`,
+`dispatch_failed:<status>`.
+
+**The post-approval re-registration carries the same id.** DEPLOY repeats
+`prepare` after the approval (idempotent, no manifest) and now passes
+`--verification-run-id` from RELEASE's output. If that value is ever absent, the
+receiver falls back to the evidence it already stored for the **same release and
+commit** and re-verifies it against GitHub, so an idempotent retry cannot fail
+for not repeating the id; a **first** registration still requires it. Omitting it
+used to fail *after* approval with `release_not_verified —
+workflow_run_id_missing`. Regression tests:
+`tests/verificationRunAutoResolve.test.js`.
+
 **The wait is real (and it was not).** The first shipped version of this step
 called the dispatch correctly and then exited **green after two seconds with an
 empty `$GITHUB_OUTPUT`**, so the next step reported

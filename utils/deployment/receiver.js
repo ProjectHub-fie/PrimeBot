@@ -248,7 +248,7 @@ function createDeploymentReceiver({
         // `Number(undefined)` is NaN, not null — an absent id must stay absent so
         // the "no evidence" branch below can answer for it.
         const hasVerification = rawVerification != null && String(rawVerification).trim() !== '';
-        const verificationRunId = hasVerification ? Number(rawVerification) : null;
+        let verificationRunId = hasVerification ? Number(rawVerification) : null;
         if (hasVerification && (!Number.isFinite(verificationRunId) || verificationRunId <= 0)) {
             return json(res, 400, { ok: false, error: 'invalid_workflow_run_id' });
         }
@@ -268,6 +268,24 @@ function createDeploymentReceiver({
                     error: 'invalid_verification_workflow',
                     allowed: verificationWorkflows,
                 });
+            }
+        }
+
+        // An idempotent RETRY (the post-approval re-registration in DEPLOY) need
+        // not repeat the evidence id: this release may already be registered and
+        // verified for the same commit. Reuse what is stored — the verifier below
+        // still re-checks the tag and the run against GitHub, so this cannot
+        // weaken verification, and a FIRST registration still needs the id.
+        if (testsPassed && config.verifyRelease && verificationRunId == null) {
+            try {
+                const stored = await store.getRelease(releaseId);
+                if (stored && stored.workflowRunId && stored.commitSha === commitSha) {
+                    verificationRunId = Number(stored.workflowRunId);
+                    log('info', `reusing stored evidence run ${verificationRunId} for ${releaseId}`
+                        + ' (idempotent re-registration)');
+                }
+            } catch (err) {
+                log('warn', `could not read the stored release ${releaseId}: ${err.message}`);
             }
         }
 
@@ -292,7 +310,13 @@ function createDeploymentReceiver({
             });
             if (!verification.ok) {
                 log('warn', `refused to register ${releaseId}: ${verification.reason}`);
-                return json(res, 409, { ok: false, error: 'release_not_verified', reason: verification.reason });
+                return json(res, 409, {
+                    ok: false,
+                    error: 'release_not_verified',
+                    reason: verification.reason,
+                    ...(verification.code ? { code: verification.code } : {}),
+                    runId: verificationRunId,
+                });
             }
         }
 

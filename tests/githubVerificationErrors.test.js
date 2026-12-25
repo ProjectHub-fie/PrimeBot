@@ -34,7 +34,24 @@ const SHA = 'a'.repeat(40);
 const OTHER_SHA = 'b'.repeat(40);
 const REPO = 'ProjectHub-fie/PrimeBot';
 
-const respondent = (status, body = null) => async () => ({ ok: status >= 200 && status < 300, status, body });
+/**
+ * GitHub scopes a runs list to the workflow in the path, so every run it returns
+ * belongs to that workflow. The stubs model that: each run's `path` is stamped
+ * with the workflow whose endpoint answered, which is what the resolver now
+ * checks as well (defence in depth against a renamed/proxied response).
+ */
+function stampRuns(body, file) {
+    if (!body || !Array.isArray(body.workflow_runs)) return body;
+    return {
+        ...body,
+        workflow_runs: body.workflow_runs.map((r) => ({ ...r, path: `.github/workflows/${file}` })),
+    };
+}
+
+const respondent = (status, body = null) => async (p) => {
+    const file = decodeURIComponent((String(p).match(/workflows\/([^/]+)\/runs/) || [])[1] || 'primebot-tests.yml');
+    return { ok: status >= 200 && status < 300, status, body: stampRuns(body, file) };
+};
 const throwing = (message = 'ECONNRESET') => async () => { throw new Error(message); };
 
 /** Answer per workflow file: `{ 'a.yml': { status, runs }, 'b.yml': … }`. */
@@ -46,7 +63,7 @@ function perWorkflow(map) {
         return {
             ok: spec.status >= 200 && spec.status < 300,
             status: spec.status,
-            body: spec.runs ? { workflow_runs: spec.runs } : null,
+            body: spec.runs ? stampRuns({ workflow_runs: spec.runs }, file) : null,
         };
     };
 }
