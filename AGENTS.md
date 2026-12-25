@@ -3469,6 +3469,21 @@ the environment copy cannot fix RELEASE; it can never see it.
   a 401/403 on any workflow wins over partial data. A 2xx with no body is
   classified as status `0`, not `:200`. `tests/githubVerificationErrors.test.js`
   pins the whole matrix.
+- **CI evidence is ONE workflow: `primebot-tests.yml`.** The repository has
+  exactly two workflows; `release-deploy.yml` is excluded structurally
+  (`sanitizeVerificationWorkflows()` + `RELEASE_WORKFLOW_FILE`) because a run of
+  the release workflow is the thing being prepared, not independent evidence, and
+  it cannot verify itself while it runs. The env var cannot re-add it, and the
+  node answers `400 invalid_verification_workflow` if a client names it.
+  `resolve-run --dispatch` creates the evidence run when the commit has none: it
+  resolves the branch holding the SHA (`branches-where-head`, preferring `main`),
+  POSTs the dispatch, then waits for the run to appear AND finish before
+  accepting `completed` + `success`. A commit that is nobody's head fails with
+  `no_branch_for_sha`, a moved branch yields `dispatched_run_not_found`, and a
+  refused dispatch is `dispatch_failed:403` (it needs `actions: write`, the only
+  write RELEASE holds besides `contents: write`). `--exclude-run-id` keeps the
+  registering run out of its own candidates. Tests:
+  `tests/ciVerificationDispatch.test.js`.
 - **The rollout accepts the control secret too**: `/deploy/prepare` and
   `/deploy/release` verify `DEPLOYMENT_CONTROL_SECRET` only (holding the deploy
   secret can never register a release), while `/deploy/approve` and `/deploy`

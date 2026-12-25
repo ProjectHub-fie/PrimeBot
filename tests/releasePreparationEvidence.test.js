@@ -230,9 +230,13 @@ test('the resolver needs a token, a repo and a valid sha', async () => {
         'github_repo_unconfigured');
     assert.equal((await resolveVerificationRun({ repo: REPO, token: 't', commitSha: 'nope', api })).reason,
         'invalid_commit_sha');
-    assert.equal((await resolveVerificationRun({
+    // An empty list cannot switch verification off: it falls back to the single
+    // CI workflow instead of searching nothing and reporting "no run".
+    const fallback = await resolveVerificationRun({
         repo: REPO, token: 't', commitSha: SHA, workflowFiles: [], api,
-    })).reason, 'no_verification_workflow_configured');
+    });
+    assert.equal(fallback.ok, true);
+    assert.equal(fallback.runId, 1001);
 });
 
 test('the asking run is excluded, so it can never wait for itself', async () => {
@@ -385,16 +389,20 @@ test('the receiver refuses an evidence workflow outside its allowlist', async ()
     }
 });
 
-test('the evidence workflow allowlist defaults to the CI workflows', () => {
+test('the evidence workflow allowlist is the CI workflow only', () => {
     const cfg = configFor();
-    assert.deepEqual(cfg.verificationWorkflows, [
-        'release-deploy.yml', 'primebot-tests.yml', 'primebot-ci.yml', 'tests.yml',
-    ]);
+    // Exactly one workflow, and never the release workflow that registers it.
+    assert.deepEqual(cfg.verificationWorkflows, ['primebot-tests.yml']);
     const overridden = resolveDeploymentConfig({
         DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1', DEPLOYMENT_WEBHOOK_SECRET: 'x'.repeat(24),
         DEPLOYMENT_VERIFICATION_WORKFLOWS: 'a.yml, b.yml',
     });
     assert.deepEqual(overridden.verificationWorkflows, ['a.yml', 'b.yml']);
+    // …but the release workflow is dropped from any list it is named in.
+    assert.deepEqual(resolveDeploymentConfig({
+        DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1', DEPLOYMENT_WEBHOOK_SECRET: 'x'.repeat(24),
+        DEPLOYMENT_VERIFICATION_WORKFLOWS: 'release-deploy.yml,primebot-tests.yml',
+    }).verificationWorkflows, ['primebot-tests.yml']);
     assert.equal(workflowMatcher(['a.yml'])('.github/workflows/a.yml'), true);
     assert.equal(workflowMatcher(['a.yml'])('.github/workflows/b.yml'), false);
 });

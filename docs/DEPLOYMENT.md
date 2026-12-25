@@ -303,20 +303,21 @@ Two facts were being conflated, and they are now separate:
 RELEASE resolves the evidence run in a step of its own (`resolve-run`) **before**
 it tags anything:
 
-1. it lists the runs of the allowlisted CI workflows
-   (`DEPLOYMENT_VERIFICATION_WORKFLOWS`, default
-   `release-deploy.yml,primebot-tests.yml,primebot-ci.yml,tests.yml`) for the
-   exact commit;
-2. the newest run for that commit wins, across all of them;
+1. it lists the runs of the ONE CI workflow — `primebot-tests.yml`
+   (`DEPLOYMENT_VERIFICATION_WORKFLOWS`, default and only value). The repository
+   has exactly two workflows, and `release-deploy.yml` is excluded structurally:
+   it prepares the release, so a run of it is not independent evidence that the
+   commit passed CI, and while it executes it cannot verify itself. Naming it in
+   the environment variable does not put it back — `sanitizeVerificationWorkflows()`
+   drops it, and the node answers `400 invalid_verification_workflow`;
+2. the newest run for that commit wins;
 3. `completed` + `success` → usable; `completed` + anything else → refuse, and
    **never** fall back to an older passing run (re-running a broken commit must
    not resurrect a stale pass);
-4. still queued/running → wait up to 7 minutes, then refuse
-   `verification_run_in_progress`;
-5. the run asking the question is excluded (`--exclude-run-id "${{ github.run_id }}"`).
-   `release-deploy.yml` is in the allowlist, so without that exclusion the newest
-   candidate would be the current run and RELEASE would spend the whole timeout
-   waiting for itself.
+4. still queued/running → wait (the step allows 30 minutes), then refuse
+   `verification_run_in_progress` if it is still unfinished;
+5. the run asking the question is excluded (`--exclude-run-id "${{ github.run_id }}"`),
+   so RELEASE can never spend the timeout waiting for itself.
 
 **Two different failures, two different words.** A read that fails is never
 evidence that a run is absent:
@@ -341,19 +342,32 @@ workflow allowlist), so a caller can choose *which* completed run to point at bu
 never *whether* an unfinished run counts. An in-progress run is never accepted
 as success — that is asserted by `tests/releasePreparationEvidence.test.js`.
 
-**Practical consequence:** a commit needs one completed successful CI run before
-it can be released. `primebot-tests.yml` is `workflow_dispatch`-only, so run it
-for the commit first:
+**The evidence run is created when it is missing.** `primebot-tests.yml` is
+`workflow_dispatch`-only, so a fresh commit usually has no run. The evidence step
+runs `resolve-run --dispatch`:
+
+1. if a completed successful run exists it is used, and nothing is dispatched;
+2. otherwise GitHub is asked which branch has this exact commit as its head
+   (`/commits/{sha}/branches-where-head`, preferring `main`), and
+   `primebot-tests.yml` is dispatched on it;
+3. the step then waits for the run to appear **and finish**, and accepts only
+   `status=completed` + `conclusion=success` for the same SHA.
+
+A commit that is nobody's head cannot be dispatched (`workflow_dispatch` takes a
+branch or tag, never a SHA) and fails with `no_branch_for_sha` — release the
+branch head instead. If the branch moves between the lookup and the dispatch, the
+new run belongs to a different commit and is rejected as evidence.
+
+Dispatching is the one write RELEASE needs: the job holds `actions: write`
+(`contents: write` is for the tag). It is used for that single
+`POST /actions/workflows/primebot-tests.yml/dispatches` — nothing is cancelled,
+re-run or deleted. A token without it fails with `dispatch_failed:403` and says
+so. Manually, the equivalent is:
 
 ```bash
 gh workflow run primebot-tests.yml --ref main     # `--ref` is a branch or tag, never a SHA
-gh run list --workflow primebot-tests.yml --limit 1
-gh workflow run release-deploy.yml --ref main
+gh workflow run release-deploy.yml --ref main     # resolves or dispatches the CI run itself
 ```
-
-RELEASE waits for an in-flight run of that commit, so dispatching both back to
-back is safe. A commit with no CI run fails at `resolve-run`, **before** a tag
-is created.
 
 > Note: `.github/workflows/Pb_test` has no `.yml` extension, so GitHub never runs
 > it. It has no effect on releases, but it is why a push alone produces no

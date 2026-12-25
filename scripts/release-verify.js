@@ -69,7 +69,8 @@ async function main() {
     const runId = Number(args['verification-run-id'] != null ? args['verification-run-id'] : args['run-id']);
     const repo = String(args.repo || process.env.GITHUB_REPOSITORY || '').trim();
     const workflow = String(
-        args['verification-workflow'] || args.workflow || 'release-deploy.yml',
+        // CI evidence comes from the CI workflow, never from the release workflow.
+        args['verification-workflow'] || args.workflow || 'primebot-tests.yml',
     ).trim();
     const token = firstNonBlank(
         process.env.DEPLOYMENT_VERIFICATION_TOKEN, process.env.GITHUB_TOKEN, process.env.GH_TOKEN,

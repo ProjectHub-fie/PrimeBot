@@ -17,6 +17,7 @@ const {
     resolveSecret, resolveControlSecret, credentialMode, MIN_SECRET_LENGTH: SECRET_MIN,
     WEBHOOK_SECRET_VAR,
 } = require('./secrets');
+const { sanitizeVerificationWorkflows } = require('./releaseVerifier');
 
 const DEFAULTS = Object.freeze({
     port: 8790,
@@ -29,10 +30,11 @@ const DEFAULTS = Object.freeze({
     githubRepo: 'ProjectHub-fie/PrimeBot',
     releaseWorkflow: 'release-deploy.yml',
     deployWorkflow: 'release-deploy.yml',
-    // Workflow files whose COMPLETED successful runs may serve as release
-    // evidence. A run cannot verify itself, so the evidence is always a
-    // different, already-finished run of the same commit.
-    verificationWorkflows: ['release-deploy.yml', 'primebot-tests.yml', 'primebot-ci.yml', 'tests.yml'],
+    // The ONE workflow whose COMPLETED successful runs may serve as release
+    // evidence. Never the release workflow: it prepares releases, so a run of it
+    // cannot be independent evidence that the commit passed CI (and while it
+    // executes it cannot verify itself).
+    verificationWorkflows: ['primebot-tests.yml'],
 });
 
 const MIN_SECRET_LENGTH = SECRET_MIN;
@@ -173,10 +175,13 @@ function resolveDeploymentConfig(env = process.env) {
         // approver, which is only acceptable for a single-owner setup.
         requireVerifiedApproval: toBool(env.DEPLOYMENT_VERIFY_APPROVAL, true),
         releaseWorkflow: firstNonBlank(env.DEPLOYMENT_RELEASE_WORKFLOW) || DEFAULTS.releaseWorkflow,
-        verificationWorkflows: (firstNonBlank(env.DEPLOYMENT_VERIFICATION_WORKFLOWS)
-            ? firstNonBlank(env.DEPLOYMENT_VERIFICATION_WORKFLOWS).split(',')
-            : DEFAULTS.verificationWorkflows
-        ).map(name => name.trim()).filter(Boolean),
+        // Sanitized, not trusted: `release-deploy.yml` is dropped even when the
+        // environment names it, and an empty result falls back to the CI workflow.
+        verificationWorkflows: sanitizeVerificationWorkflows(
+            firstNonBlank(env.DEPLOYMENT_VERIFICATION_WORKFLOWS)
+                ? firstNonBlank(env.DEPLOYMENT_VERIFICATION_WORKFLOWS).split(',')
+                : DEFAULTS.verificationWorkflows,
+        ),
         deployWorkflow: firstNonBlank(env.DEPLOYMENT_DEPLOY_WORKFLOW) || DEFAULTS.deployWorkflow,
         notifyUserId: String(env.DEPLOYMENT_NOTIFY_USER_ID || '').trim() || null,
         allowDirtyCheckout: toBool(env.DEPLOYMENT_ALLOW_DIRTY, false),

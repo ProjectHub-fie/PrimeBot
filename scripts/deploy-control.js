@@ -31,7 +31,7 @@ const {
 } = require('../utils/deployment/secrets');
 const { auditSecretSources } = require('../utils/deployment/envSources');
 const {
-    resolveVerificationRun, DEFAULT_VERIFICATION_WORKFLOWS,
+    ensureVerificationRun, DEFAULT_VERIFICATION_WORKFLOWS,
 } = require('../utils/deployment/releaseVerifier');
 
 const TIMEOUT_MS = 20_000;
@@ -627,15 +627,23 @@ async function main() {
                 + ' be verified. Registration will be refused by the fleet.');
             return;
         }
-        const workflows = args.workflows
-            ? String(args.workflows).split(',').map(name => name.trim()).filter(Boolean)
-            : DEFAULT_VERIFICATION_WORKFLOWS;
+        // One workflow, and never the release workflow: it prepares the release,
+        // so a run of it is not independent evidence that CI passed.
+        const workflows = DEFAULT_VERIFICATION_WORKFLOWS;
+        if (args.workflows) {
+            warn(`--workflows is ignored: CI evidence comes from ${workflows.join(', ')} only`);
+        }
         const waitMs = args['wait-ms'] == null ? 0 : Number(args['wait-ms']);
         const pollMs = args['poll-ms'] == null ? 15000 : Number(args['poll-ms']);
+        // `--dispatch` creates the evidence run when the commit has none, which
+        // is the only way a dispatch-only CI workflow can ever provide it.
+        const dispatch = args.dispatch === true || String(process.env.DEPLOY_DISPATCH_CI || '') === 'true';
+        const dispatchRef = args.ref ? String(args.ref) : null;
 
         console.log(`commit:    ${targetSha}`);
         console.log(`repository: ${repo}`);
         console.log(`candidate workflows: ${workflows.join(', ')}`);
+        console.log(`dispatch if missing: ${dispatch ? `yes${dispatchRef ? ` (ref ${dispatchRef})` : ''}` : 'no'}`);
         // The run that asked is still in progress, so it is never evidence.
         const excludeRunIds = [args['exclude-run-id'], process.env.GITHUB_RUN_ID]
             .filter((value) => value != null && String(value).trim() !== '')
@@ -643,15 +651,19 @@ async function main() {
             .map((value) => Number(String(value).trim()))
             .filter((value) => Number.isFinite(value) && value > 0);
         if (excludeRunIds.length) console.log(`excluding this run: ${excludeRunIds.join(', ')}`);
-        const resolved = await resolveVerificationRun({
+        const resolved = await ensureVerificationRun({
             repo, token, commitSha: targetSha, workflowFiles: workflows,
-            excludeRunIds, waitMs, pollMs,
+            excludeRunIds, waitMs, pollMs, dispatch, dispatchRef,
         });
         if (!resolved.ok) {
             console.log(`verification run: NOT AVAILABLE (${resolved.reason})`);
             if (resolved.detail) console.log(`detail: ${resolved.detail}`);
             if (resolved.hint) console.log(`next:   ${resolved.hint}`);
             fail(`cannot prove ${targetSha.slice(0, 12)} passed CI: ${resolved.reason}`);
+        }
+        if (resolved.dispatched) {
+            console.log(`dispatched: ${resolved.dispatched.workflow} on ${resolved.dispatched.ref}`
+                + ' (the commit had no completed run)');
         }
         console.log(`verification run: ${resolved.runId} (${resolved.workflow}, ${resolved.run.conclusion})`);
         console.log(`url: ${resolved.run.htmlUrl || ''}`.trimEnd());
