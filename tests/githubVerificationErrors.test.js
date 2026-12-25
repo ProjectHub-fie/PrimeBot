@@ -148,13 +148,12 @@ test('a missing body counts as no data, not as an empty run list', async () => {
 // ── Partial data: 404 tolerated, 401/403 fatal ───────────────────────────
 
 test('a 404 for a workflow this repo does not have does not fail the resolution', async () => {
-    // The real shape: `primebot-ci.yml`/`tests.yml` are in the default allowlist
-    // but do not exist here, while the CI workflow answers with no runs.
+    // A list may name more than one file; a 404 for a file this repository does
+    // not have must not fail the resolution while another file answers.
     const res = await resolve(perWorkflow({
         'primebot-tests.yml': { status: 200, runs: [] },
-        'primebot-ci.yml': { status: 404 },
-        'tests.yml': { status: 404 },
-    }), { workflowFiles: DEFAULT_VERIFICATION_WORKFLOWS });
+        'not-a-workflow.yml': { status: 404 },
+    }), { workflowFiles: ['primebot-tests.yml', 'not-a-workflow.yml'] });
     assert.equal(res.ok, false);
     assert.equal(res.reason, 'no_verification_run_for_sha');
 });
@@ -321,7 +320,8 @@ test('the workflow keeps the PAT-then-automatic-token fallback and its permissio
     );
     // Node-side verification credentials stay separate.
     assert.equal(/DEPLOYMENT_GITHUB_TOKEN[\s\S]{0,40}secrets\./.test(src), false);
-    // Permissions unchanged: actions:read for the run lookups, contents:write for the tag.
+    // Permissions: contents:write for the tag; actions:write for the run lookups
+    // plus the one dispatch that creates a missing evidence run.
     assert.match(src, /contents: write/);
-    assert.match(src, /actions: read/);
+    assert.match(src, /actions: write/);
 });
