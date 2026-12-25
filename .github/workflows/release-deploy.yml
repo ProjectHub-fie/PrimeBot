@@ -446,6 +446,33 @@ jobs:
       contents: read
       actions: read
     steps:
+      - name: Check out the approved commit
+        # FIRST step on purpose: every later step runs `node scripts/...`, and a
+        # GitHub-hosted runner starts with an EMPTY workspace. The approver
+        # lookup used to sit above this step, so it died with
+        # `Cannot find module .../scripts/release-approval.js` the first time a
+        # production deployment was actually approved (every earlier run had
+        # this job skipped by a failed preparation).
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Confirm the approved commit is checked out
+        # The rollout must run the approved tree, never whatever main is now.
+        env:
+          COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          [ "$HEAD_SHA" = "$COMMIT_SHA" ] || { echo "::error::checked out $HEAD_SHA, expected the approved $COMMIT_SHA"; exit 1; }
+
       - name: Show the approved request
         env:
           RELEASE_ID: ${{ needs.release.outputs.release_id }}
@@ -503,18 +530,6 @@ jobs:
             --sha "$COMMIT_SHA" \
             --workflow release-deploy.yml \
             --require-role admin,maintain
-
-      - name: Check out the approved commit
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.release.outputs.commit_sha }}
-          fetch-depth: 1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
 
       - name: Re-verify the release after approval
         # Approval can sit for a while: main may have moved, or the release may

@@ -839,6 +839,13 @@ inert unless enabled.
    Approving is the only authorization for a rollout.
 
 4. Watch the rollout. The job verifies, in order:
+   - the approved commit is checked out — the checkout is the **first step** of
+     SECTION 2, because a GitHub-hosted runner starts with an empty workspace and
+     every later step runs `node scripts/…`. (This used to sit below the approver
+     lookup, so the first *approved* production deployment failed with
+     `Cannot find module …/scripts/release-approval.js`: every earlier run had the
+     job skipped by a failed preparation, so the ordering bug stayed hidden.)
+     `git rev-parse HEAD` must equal the approved SHA before anything runs;
    - the handoff values arrived from RELEASE and match this run;
    - the approving account (read from GitHub's review history for this run) has
      `admin`/`maintain` permission;

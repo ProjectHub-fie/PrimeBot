@@ -123,6 +123,15 @@ guide: `docs/DEPLOYMENT.md`.
 - **DEPLOYMENT must not read RELEASE's `$RUNNER_TEMP`.** The idempotent
   re-registration after approval omits `--manifest`: the manifest file lives on
   the RELEASE runner, and the receiver preserves the stored manifest.
+- **DEPLOYMENT checks out the approved commit FIRST.** A hosted runner starts
+  with an empty workspace, and every SECTION 2 step runs `node scripts/…`, so the
+  `actions/checkout` (pinned to `needs.release.outputs.commit_sha`) must be the
+  job's first step, followed by `git rev-parse HEAD == approved SHA`. It used to
+  sit *below* `Record the approving GitHub account`, which therefore failed with
+  `Cannot find module …/scripts/release-approval.js` — invisible until the first
+  approved production run, because a failed preparation always skipped the job.
+  `tests/deploymentWorkflow.test.js` now asserts the checkout is first and that no
+  script runs before it.
 - **One job, one approval.** The deploy workflow is deliberately a single job:
   GitHub evaluates environment protection per job, so a second job referencing
   `production` would prompt for approval twice.

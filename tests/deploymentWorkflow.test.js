@@ -290,6 +290,45 @@ test('unified: DEPLOYMENT records the approver GitHub saw, and never names one',
         'the fleet reads the approval back for this very run');
 });
 
+test('unified: DEPLOYMENT checks the approved commit out before it runs any script', () => {
+    // Regression: `Record the approving GitHub account` ran
+    // `node scripts/release-approval.js` as step 3 while the checkout was
+    // step 5. A hosted runner starts with an empty workspace, so the first
+    // approved production deployment died with
+    //   Cannot find module '/home/runner/work/PrimeBot/PrimeBot/scripts/release-approval.js'
+    // Every earlier run had the job skipped by a failed preparation, which is
+    // why it survived so long.
+    // Comments are prose (they explain this outage and therefore name the very
+    // script under test); only executable lines are the contract.
+    const executable = (text) => text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+    const steps = DEPLOY.split(/\n {6}- name: /).slice(1);
+    assert.ok(steps.length > 5, 'the deploy job still has its steps');
+    const checkoutIndex = steps.findIndex((step) => /uses:\s*actions\/checkout@/.test(step));
+    assert.ok(checkoutIndex >= 0, 'DEPLOYMENT checks out the repository at all');
+    assert.equal(checkoutIndex, 0, 'the checkout is the FIRST step — nothing may run before the workspace exists');
+
+    for (const [index, step] of steps.entries()) {
+        const body = executable(step);
+        if (index < checkoutIndex) {
+            assert.equal(/node scripts\/|npm (ci|test|run)/.test(body), false,
+                'a pre-checkout step must not run repository code');
+        }
+    }
+    const firstScript = steps.findIndex((step) => /node scripts\//.test(executable(step)));
+    assert.ok(firstScript > checkoutIndex, 'no script runs before the checkout');
+    // …and the checkout is pinned to the approved commit, never main.
+    assert.match(steps[checkoutIndex], /ref:\s*\$\{\{\s*needs\.release\.outputs\.commit_sha\s*\}\}/);
+});
+
+test('unified: DEPLOYMENT proves the checked-out tree is the approved commit', () => {
+    const script = DEPLOY.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+    assert.match(script, /git rev-parse HEAD/);
+    assert.match(script, /checked out \$HEAD_SHA, expected the approved \$COMMIT_SHA/);
+    const revParseAt = script.indexOf('git rev-parse HEAD');
+    const approverAt = script.indexOf('release-approval.js');
+    assert.ok(revParseAt > 0 && revParseAt < approverAt, 'the tree is proven before scripts run');
+});
+
 test('unified: DEPLOYMENT re-verifies the release after approval', () => {
     const approvalAt = DEPLOY.indexOf('release-approval.js');
     const reverifyAt = DEPLOY.indexOf('Re-verify the release after approval');
