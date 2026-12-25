@@ -612,9 +612,6 @@ async function main() {
         return;
     }
 
-    const releaseId = requireArg(args, 'release-id');
-    const sha = requireArg(args, 'sha').toLowerCase();
-
     if (command === 'resolve-run') {
         // Find the completed run that proves this commit passed CI. This is the
         // step that makes registration possible at all: a workflow that queries
@@ -671,6 +668,9 @@ async function main() {
         }
         return;
     }
+
+    const releaseId = requireArg(args, 'release-id');
+    const sha = requireArg(args, 'sha').toLowerCase();
 
     if (command === 'prepare') {
         // `--optional` is only used to record a failed preparation, which must

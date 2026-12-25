@@ -246,6 +246,19 @@ async function verifyDeployApproval({
  *      must not resurrect a stale pass;
  *   5. still queued/running → wait up to `waitMs`, then re-read GitHub once more;
  *      if it is still unfinished, refuse with `verification_run_in_progress`.
+ *
+ * A failed GitHub read is never evidence of anything. When no run data could be
+ * fetched at all — bad token (401), insufficient permission (403), an
+ * inaccessible repository (404 on every workflow), a 5xx or a network error —
+ * the answer is `github_verification_unavailable:<status>` with a hint from
+ * `githubStatusHint()`. `no_verification_run_for_sha` is reserved for the case
+ * where GitHub DID return run data and it genuinely contains no run for this
+ * commit: reporting a credential problem as "create a CI run" sends the
+ * operator after something that may already exist.
+ *
+ * A 404 for a single workflow is tolerated when another workflow answered: the
+ * default allowlist names CI files that a repository may not have, and a
+ * missing file must not fail the whole resolution.
  */
 async function resolveVerificationRun({
     repo, token, commitSha, workflowFiles = DEFAULT_VERIFICATION_WORKFLOWS,
@@ -275,13 +288,38 @@ async function resolveVerificationRun({
     const deadline = now() + Math.max(0, Number(waitMs) || 0);
     for (;;) {
         const candidates = [];
+        // Provenance of this poll: which reads failed, and whether GitHub
+        // actually answered with run data. `no_verification_run_for_sha` is only
+        // truthful when the second one is non-zero.
+        let lastFailure = null;
+        let authFailure = null;
+        let dataResponses = 0;
         for (const file of files) {
-            const res = await api(
-                `/repos/${repo}/actions/workflows/${encodeURIComponent(file)}/runs?head_sha=${sha}&per_page=50`,
-                token,
-                { diag, check: 'verification_runs' },
-            );
-            if (!res.ok || !res.body) continue;
+            let res;
+            try {
+                res = await api(
+                    `/repos/${repo}/actions/workflows/${encodeURIComponent(file)}/runs?head_sha=${sha}&per_page=50`,
+                    token,
+                    { diag, check: 'verification_runs' },
+                );
+            } catch (err) {
+                lastFailure = { status: 0, workflow: file, error: err && err.message };
+                if (diag) diag('verification_runs', { workflow: file, error: 'network_error' });
+                continue;
+            }
+            if (!res || !res.ok || !res.body) {
+                // A 2xx with no payload is a malformed answer, not an HTTP
+                // failure: `github_verification_unavailable:200` would read as
+                // though 200 were an error.
+                const noBody = Boolean(res && res.ok);
+                const status = noBody ? 0 : (Number(res && res.status) || 0);
+                lastFailure = { status, workflow: file, noBody };
+                // 401/403 means we are blind, not that the run is absent, so it
+                // dominates any partial data from the other workflows.
+                if (status === 401 || status === 403) authFailure = authFailure || lastFailure;
+                continue;
+            }
+            dataResponses += 1;
             for (const run of Array.isArray(res.body.workflow_runs) ? res.body.workflow_runs : []) {
                 if (normalizeSha(run.head_sha) !== sha) continue;
                 if (excluded.has(Number(run.id))) continue;
@@ -289,12 +327,32 @@ async function resolveVerificationRun({
             }
         }
         if (!candidates.length) {
+            const blocked = authFailure || (dataResponses === 0 ? lastFailure : null);
+            if (blocked) {
+                const status = Number(blocked.status) || 0;
+                return {
+                    ok: false,
+                    reason: `github_verification_unavailable:${status}`,
+                    status,
+                    detail: status
+                        ? `GitHub answered ${status} for ${blocked.workflow}`
+                        : (blocked.noBody
+                            ? `GitHub answered ${blocked.workflow} with no run data`
+                            : `GitHub could not be reached for ${blocked.workflow}`
+                                + (blocked.error ? ` (${blocked.error})` : '')),
+                    hint: githubStatusHint(status)
+                        || 'GitHub returned no run data at all — check network egress and the token,'
+                            + ' then retry. Nothing was registered.',
+                };
+            }
             return {
                 ok: false,
                 reason: 'no_verification_run_for_sha',
                 detail: `no run of ${files.join(', ')} exists for ${sha.slice(0, 12)}`,
-                hint: `Create one first: gh workflow run primebot-tests.yml --ref ${sha}`
-                    + ' (or wait for the push-triggered CI run to finish), then dispatch this workflow again.',
+                // `--ref` takes a BRANCH or TAG, not a commit SHA.
+                hint: 'Create one first: gh workflow run primebot-tests.yml --ref main'
+                    + ' (use a branch or tag that points at this commit if it is not main\'s head),'
+                    + ' wait for it to finish, then dispatch this workflow again.',
             };
         }
         candidates.sort((a, b) => {

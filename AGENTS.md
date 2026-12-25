@@ -3459,6 +3459,16 @@ the environment copy cannot fix RELEASE; it can never see it.
   never runs) — a commit therefore needs one dispatched CI run before it can be
   released. `tests/releasePreparationEvidence.test.js` pins in_progress /
   completed-success / completed-failure / missing id / wrong SHA / wrong repo.
+- **A failed GitHub read is never "no run exists".** `resolveVerificationRun`
+  now keeps the last non-OK status and returns
+  `github_verification_unavailable:<status>` (with `githubStatusHint`) for
+  401/403 — and for 404/5xx/network/empty-body when nothing answered at all.
+  `no_verification_run_for_sha` is reserved for the case where GitHub returned run
+  data with no run for the commit. A 404 for one workflow is tolerated when
+  another answered (the default allowlist names CI files a repo may not have);
+  a 401/403 on any workflow wins over partial data. A 2xx with no body is
+  classified as status `0`, not `:200`. `tests/githubVerificationErrors.test.js`
+  pins the whole matrix.
 - **The rollout accepts the control secret too**: `/deploy/prepare` and
   `/deploy/release` verify `DEPLOYMENT_CONTROL_SECRET` only (holding the deploy
   secret can never register a release), while `/deploy/approve` and `/deploy`
