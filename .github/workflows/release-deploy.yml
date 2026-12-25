@@ -71,7 +71,11 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: write # push the release-<id> tag
-      actions: read # verify this run through the API
+      # `read` verifies runs through the API; `write` is what dispatching
+      # primebot-tests.yml requires when this commit has no CI run yet. It is the
+      # narrowest grant that can create the evidence run, and it is used only for
+      # that one POST — no other workflow is cancelled, re-run or deleted.
+      actions: write
     outputs:
       release_id: ${{ steps.manifest.outputs.release_id }}
       tag: ${{ steps.manifest.outputs.tag }}
@@ -224,14 +228,17 @@ jobs:
         run: node scripts/deploy-control.js fingerprint --expect-control
 
       - name: Resolve the completed run that proves this commit passed CI
-        # THE fix for `release_not_verified — workflow_run_not_successful:
-        # in_progress`. Registration used to pass `github.run_id` as the run that
-        # "must already be successful" — but that run is this one, still
-        # running, so GitHub can only ever answer `in_progress`. Evidence must be
-        # a DIFFERENT, already-completed run of the same commit.
+        # Evidence is a COMPLETED successful `primebot-tests.yml` run for this
+        # exact commit. Never `release-deploy.yml`: this run prepares the
+        # release, so a run of it is not independent evidence, and while it
+        # executes it cannot verify itself (`workflow_run_not_successful:
+        # in_progress`, the original production failure).
         #
-        # Nothing is tagged or registered when this step fails, so a commit with
-        # no completed CI run fails loudly before it can create a tag.
+        # When the commit has no CI run yet, `--dispatch` creates one on the
+        # branch that has this SHA as its head, then waits for it to finish.
+        # `--exclude-run-id` keeps this run out of its own candidate list.
+        #
+        # Nothing is tagged or registered when this step fails.
         id: evidence
         env:
           GH_TOKEN: ${{ secrets.DEPLOYMENT_VERIFICATION_TOKEN || secrets.GITHUB_TOKEN }}
@@ -247,8 +254,9 @@ jobs:
             --sha "$COMMIT_SHA" \
             --repo "${{ github.repository }}" \
             --exclude-run-id "${{ github.run_id }}" \
-            --wait-ms 420000 \
-            --poll-ms 15000 \
+            --dispatch \
+            --wait-ms 1800000 \
+            --poll-ms 20000 \
             --output "$GITHUB_OUTPUT"
 
       - name: Register the release with the fleet

@@ -30,24 +30,35 @@ function note(diag, event) {
     } catch { /* diagnostics are never load-bearing */ }
 }
 
-async function githubJson(path, token, { timeoutMs = 10_000, diag = null, check = null } = {}) {
+async function githubJson(path, token, {
+    timeoutMs = 10_000, diag = null, check = null, method = 'GET', body = null,
+} = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-        const res = await fetch(`${API}${path}`, {
-            headers: {
-                Authorization: `Bearer ${token}`,
-                Accept: 'application/vnd.github+json',
-                'User-Agent': 'PrimeBot-Deployment-Receiver',
-            },
-            signal: controller.signal,
-        });
+        const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'PrimeBot-Deployment-Receiver',
+        };
+        const init = { method, headers, signal: controller.signal };
+        if (body != null) {
+            headers['Content-Type'] = 'application/json';
+            init.body = JSON.stringify(body);
+        }
+        const res = await fetch(`${API}${path}`, init);
         if (!res.ok) {
             note(diag, { check, ok: false, status: res.status, unauthorized: res.status === 401 });
             return { ok: false, status: res.status, body: null };
         }
         note(diag, { check, ok: true, status: res.status });
-        return { ok: true, status: res.status, body: await res.json() };
+        // `workflow_dispatch` answers 204 No Content, so never assume a payload.
+        const text = await res.text().catch(() => '');
+        let parsed = null;
+        if (text) {
+            try { parsed = JSON.parse(text); } catch { parsed = null; }
+        }
+        return { ok: true, status: res.status, body: parsed };
     } catch (err) {
         note(diag, {
             check,
@@ -111,19 +122,37 @@ async function verifyReleaseTag({ repo, token, releaseId, commitSha, api = githu
     return { ok: true, tag: tagName(releaseId) };
 }
 
+/** The release workflow: it prepares releases, so it can never be their evidence. */
+const RELEASE_WORKFLOW_FILE = 'release-deploy.yml';
+
 /**
- * Workflow files whose completed runs may serve as release evidence.
+ * The CI workflow whose completed runs may serve as release evidence.
+ *
+ * Exactly one workflow, and it is deliberately NOT the release workflow. A
+ * `release-deploy.yml` run cannot prove a commit passed CI: it is the run being
+ * prepared (and, while it executes, it cannot verify itself). Admitting it as a
+ * candidate re-introduces the self-verification failure by another door, so
+ * `sanitizeVerificationWorkflows()` removes it unconditionally — a
+ * misconfiguration cannot put it back.
  *
  * The evidence run is verified by the RECEIVER against GitHub, so this list is
  * the node's policy and not the caller's: a client may pick which completed run
  * to point at, never which workflow counts as proof.
  */
-const DEFAULT_VERIFICATION_WORKFLOWS = Object.freeze([
-    'release-deploy.yml',
-    'primebot-tests.yml',
-    'primebot-ci.yml',
-    'tests.yml',
-]);
+const DEFAULT_VERIFICATION_WORKFLOWS = Object.freeze(['primebot-tests.yml']);
+
+/**
+ * Normalise a verification allowlist: trim, de-duplicate, drop the release
+ * workflow, and fall back to the single CI workflow when nothing survives.
+ */
+function sanitizeVerificationWorkflows(list) {
+    const wanted = (Array.isArray(list) ? list : [list])
+        .map(name => String(name == null ? '' : name).trim())
+        .filter(Boolean)
+        .filter(name => !name.endsWith(RELEASE_WORKFLOW_FILE));
+    const unique = [...new Set(wanted)];
+    return unique.length ? unique : [...DEFAULT_VERIFICATION_WORKFLOWS];
+}
 
 /** Accept a single workflow file name or a list (the allowlist). */
 function workflowMatcher(workflowFile) {
@@ -137,7 +166,8 @@ function workflowMatcher(workflowFile) {
 
 /** The preparation workflow run must be successful and belong to this commit. */
 async function verifyReleaseRun({
-    repo, token, workflowRunId, commitSha, workflowFile = 'release-deploy.yml', api = githubJson, diag = null,
+    repo, token, workflowRunId, commitSha, workflowFile = DEFAULT_VERIFICATION_WORKFLOWS,
+    api = githubJson, diag = null,
 }) {
     const sha = normalizeSha(commitSha);
     if (!token) {
@@ -271,9 +301,8 @@ async function resolveVerificationRun({
     if (!token) return { ok: false, reason: 'github_token_unconfigured' };
     if (!repo || !repo.includes('/')) return { ok: false, reason: 'github_repo_unconfigured' };
     if (!sha) return { ok: false, reason: 'invalid_commit_sha' };
-    const files = (Array.isArray(workflowFiles) ? workflowFiles : [workflowFiles])
-        .map(name => String(name || '').trim())
-        .filter(Boolean);
+    // Never the release workflow, always at least the one CI workflow.
+    const files = sanitizeVerificationWorkflows(workflowFiles);
     if (!files.length) return { ok: false, reason: 'no_verification_workflow_configured' };
 
     // The run asking the question must never be a candidate: it is still
@@ -297,8 +326,13 @@ async function resolveVerificationRun({
         for (const file of files) {
             let res;
             try {
+                // `{workflow_id}` accepts the FILE NAME, so no numeric workflow
+                // id lookup is needed (and a renamed file shows up as 404, which
+                // is reported as unavailable rather than as "no run"). `head_sha`
+                // filters server-side and `per_page` is GitHub's maximum, so one
+                // page is enough for a single commit.
                 res = await api(
-                    `/repos/${repo}/actions/workflows/${encodeURIComponent(file)}/runs?head_sha=${sha}&per_page=50`,
+                    `/repos/${repo}/actions/workflows/${encodeURIComponent(file)}/runs?head_sha=${sha}&per_page=100`,
                     token,
                     { diag, check: 'verification_runs' },
                 );
@@ -323,6 +357,10 @@ async function resolveVerificationRun({
             for (const run of Array.isArray(res.body.workflow_runs) ? res.body.workflow_runs : []) {
                 if (normalizeSha(run.head_sha) !== sha) continue;
                 if (excluded.has(Number(run.id))) continue;
+                // Repository identity: a run of another repository is never
+                // evidence for this one, even if a proxy or stub says so.
+                if (run.repository && run.repository.full_name
+                    && String(run.repository.full_name).toLowerCase() !== String(repo).toLowerCase()) continue;
                 candidates.push({ ...run, __workflow: file });
             }
         }
@@ -395,6 +433,130 @@ async function resolveVerificationRun({
     }
 }
 
+/**
+ * Which branch has this exact commit as its head?
+ *
+ * `workflow_dispatch` takes a BRANCH or TAG, never a commit SHA, so a commit
+ * that is nobody's head cannot be dispatched — and pretending otherwise would
+ * produce evidence for a different commit. GitHub's own endpoint answers it.
+ */
+async function findBranchForSha({ repo, token, commitSha, api = githubJson, diag = null }) {
+    const sha = normalizeSha(commitSha);
+    if (!sha) return { ok: false, reason: 'invalid_commit_sha' };
+    const res = await api(
+        `/repos/${repo}/commits/${sha}/branches-where-head`,
+        token,
+        { diag, check: 'branches_where_head' },
+    );
+    if (!res || !res.ok) {
+        const status = Number(res && res.status) || 0;
+        return {
+            ok: false,
+            reason: `github_verification_unavailable:${status}`,
+            status,
+            hint: githubStatusHint(status)
+                || 'GitHub did not answer the branch lookup — check the token and network, then retry.',
+        };
+    }
+    const names = (Array.isArray(res.body) ? res.body : [])
+        .map(branch => String((branch && branch.name) || '').trim())
+        .filter(Boolean);
+    if (!names.length) {
+        return {
+            ok: false,
+            reason: 'no_branch_for_sha',
+            detail: `${sha.slice(0, 12)} is not the head of any branch`,
+            hint: 'A workflow can only be dispatched on a branch or tag, so CI evidence cannot be created for'
+                + ' a commit that is nobody\'s head. Release the branch head instead (merge first), or run'
+                + ' primebot-tests.yml on a branch that points at this commit.',
+        };
+    }
+    return { ok: true, branch: names.includes('main') ? 'main' : names[0], branches: names };
+}
+
+/** Dispatch a workflow run. `actions: write` (or a PAT with `workflow`) is required. */
+async function dispatchWorkflow({ repo, token, workflowFile, ref, api = githubJson, diag = null }) {
+    const res = await api(
+        `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`,
+        token,
+        { method: 'POST', body: { ref }, diag, check: 'workflow_dispatch' },
+    );
+    if (res && res.ok) return { ok: true, workflow: workflowFile, ref };
+    const status = Number(res && res.status) || 0;
+    const hints = {
+        403: 'The token cannot dispatch workflows: it needs `actions: write` (or a PAT with the `workflow`'
+            + ' scope). Nothing was registered.',
+        404: `GitHub does not know ${workflowFile} in this repository (or the token cannot see it).`,
+        422: `GitHub rejected ref "${ref}" — it must be a branch or tag that exists.`,
+    };
+    return {
+        ok: false,
+        reason: `dispatch_failed:${status}`,
+        status,
+        detail: `POST dispatches for ${workflowFile} on ${ref} answered ${status || 'no response'}`,
+        hint: hints[status] || 'Dispatching the CI workflow failed — nothing was registered; retry once GitHub recovers.',
+    };
+}
+
+/**
+ * Resolve the evidence run, optionally CREATING it when the commit has none.
+ *
+ * Order: an existing completed success (or an in-flight run to wait for) is used
+ * as-is; only `no_verification_run_for_sha` triggers a dispatch, and only when
+ * the caller opts in. After dispatching, the same resolver is polled until the
+ * new run appears and finishes, so the caller never sees a "maybe" answer.
+ *
+ * `excludeRunIds` must include the calling run: it is in progress, so it can
+ * neither be evidence nor be waited for.
+ */
+async function ensureVerificationRun({
+    repo, token, commitSha, workflowFiles = DEFAULT_VERIFICATION_WORKFLOWS,
+    excludeRunIds = [], waitMs = 0, pollMs = 5000,
+    dispatch = false, dispatchRef = null,
+    api = githubJson, diag = null,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.() || resolve),
+    now = () => Date.now(),
+}) {
+    const base = { repo, token, commitSha, workflowFiles, excludeRunIds, api, diag, pollMs, sleep, now };
+    const existing = await resolveVerificationRun({ ...base, waitMs });
+    if (existing.ok || !dispatch || existing.reason !== 'no_verification_run_for_sha') return existing;
+
+    const workflow = sanitizeVerificationWorkflows(workflowFiles)[0];
+    const ref = dispatchRef
+        ? { ok: true, branch: String(dispatchRef) }
+        : await findBranchForSha({ repo, token, commitSha, api, diag });
+    if (!ref.ok) return ref;
+
+    const posted = await dispatchWorkflow({ repo, token, workflowFile: workflow, ref: ref.branch, api, diag });
+    if (!posted.ok) return posted;
+
+    const dispatched = { workflow, ref: ref.branch };
+    const deadline = now() + Math.max(0, Number(waitMs) || 0);
+    for (;;) {
+        // Hand the remaining budget to the resolver: a run that has just been
+        // dispatched is `queued`, so it must be WAITED for. Only the empty case
+        // needs this outer loop, to cover the seconds before GitHub lists it.
+        const res = await resolveVerificationRun({ ...base, waitMs: Math.max(0, deadline - now()) });
+        if (res.ok) return { ...res, dispatched };
+        if (res.reason !== 'no_verification_run_for_sha') {
+            // Failed, cancelled, in progress at the deadline, auth…: final.
+            return { ...res, dispatched };
+        }
+        if (now() >= deadline) {
+            return {
+                ok: false,
+                reason: 'dispatched_run_not_found',
+                dispatched,
+                detail: `${workflow} was dispatched on ${ref.branch} but no run for`
+                    + ` ${String(commitSha).slice(0, 12)} appeared within the wait window`,
+                hint: `Check gh run list --workflow ${workflow} --limit 5. If ${ref.branch} moved past this`
+                    + ' commit, the new run is for a different SHA — release the newer commit instead.',
+            };
+        }
+        await sleep(Math.min(pollMs, Math.max(0, deadline - now())));
+    }
+}
+
 /** Both checks, tag first (it fails fastest). */
 async function verifyRelease({ repo, token, releaseId, commitSha, workflowRunId, workflowFile, api, diag }) {
     const tag = await verifyReleaseTag({ repo, token, releaseId, commitSha, api, diag });
@@ -422,6 +584,8 @@ function pick(run) {
 
 module.exports = {
     verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval,
-    resolveVerificationRun, workflowMatcher, DEFAULT_VERIFICATION_WORKFLOWS,
+    resolveVerificationRun, ensureVerificationRun, findBranchForSha, dispatchWorkflow,
+    workflowMatcher, sanitizeVerificationWorkflows,
+    DEFAULT_VERIFICATION_WORKFLOWS, RELEASE_WORKFLOW_FILE,
     githubJson, githubStatusHint, pick, tagName,
 };

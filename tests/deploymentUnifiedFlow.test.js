@@ -236,9 +236,9 @@ test('1. a successful preparation is READY, verified and visible to Section 1', 
         // It verifies an EVIDENCE run of an allowlisted workflow — never this
         // run, which is still in progress and cannot verify itself.
         assert.equal(h.verifications.length, 1);
-        assert.deepEqual(h.verifications[0].workflowFile, [
-            'release-deploy.yml', 'primebot-tests.yml', 'primebot-ci.yml', 'tests.yml',
-        ]);
+        // CI evidence comes from the ONE CI workflow, never from the release
+        // workflow that is registering the release.
+        assert.deepEqual(h.verifications[0].workflowFile, ['primebot-tests.yml']);
         // The evidence run must be a real run id, never this run's absence.
         assert.ok(Number(h.verifications[0].workflowRunId) > 0);
         assert.equal(h.verifications[0].releaseId, RELEASE);
