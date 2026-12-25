@@ -31,7 +31,10 @@ guide: `docs/DEPLOYMENT.md`.
 - **One workflow, two sections.** `.github/workflows/release-deploy.yml` is
   `workflow_dispatch` **only** (no `push`/`pull_request`/`workflow_run`/
   `schedule`). Job `release` (SECTION 1) runs `npm ci`,
-  `scripts/validate-deployment-config.js`, `npm test`, writes the manifest
+  `scripts/validate-deployment-config.js`, the **release-critical** set (never
+  the full `npm test` glob — a 20-minute suite let an unrelated feature block a
+  release, and one failure anywhere then left the fleet unable to verify any
+  commit), writes the manifest
   (`<sha12>-r<run_number>`), pushes `release-<id>`, registers the release
   strictly (`deploy-control.js prepare`), then verifies it twice: through the
   GitHub API (`scripts/release-verify.js` → tag + run conclusion + main head)

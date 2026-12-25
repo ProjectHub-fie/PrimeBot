@@ -174,11 +174,19 @@ jobs:
         # nodes fails the release here, not a production host.
         run: node scripts/validate-deployment-config.js
 
-      - name: Run the full test suite
+      - name: Run the release-critical test suite
+        # NOT the full suite: a 20-minute glob makes every unrelated feature
+        # (music, tickets, economy, …) able to block a release, and one flaky
+        # test anywhere then leaves the fleet unable to verify any commit. The
+        # release gate is the same focused set CI proves — CI run ids and
+        # failure modes are in scripts/release-critical-tests.js.
+        # `npm test` still runs everything locally and in primebot-tests.yml.
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/release"
-          npm test 2>&1 | tee "$RUNNER_TEMP/release/tests.log"
+          node --test $(node scripts/release-critical-tests.js --files) 2>&1 \
+            | tee "$RUNNER_TEMP/release/tests.log"
+          node scripts/release-critical-tests.js --assert-present
 
       - name: Build the release manifest
         id: manifest

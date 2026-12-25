@@ -716,6 +716,7 @@ function pick(run) {
 module.exports = {
     verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval,
     resolveVerificationRun, ensureVerificationRun, findBranchForSha, dispatchWorkflow, sleepFor,
+    fetchRunById, normalizeSha,
     EVIDENCE_DISPATCH_INPUTS,
     workflowMatcher, sanitizeVerificationWorkflows,
     DEFAULT_VERIFICATION_WORKFLOWS, RELEASE_WORKFLOW_FILE,

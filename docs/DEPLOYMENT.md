@@ -392,6 +392,16 @@ workflow) runs two suites:
 | `release-critical` | **always** (a release waits on it) | the 35-file set in `scripts/release-critical-tests.js` | ~6 s |
 | `full-suite` | only when `suite: full` (the manual/dashboard default) | `npm test` — every `tests/*.test.js` | ~1 min |
 
+**The RELEASE job runs the same focused set, never the full suite.** Its former
+`Run the full test suite` step (`npm test`) made every unrelated feature able to
+block a release, and — as happened on `bbcbd6f` — a single failing test anywhere
+left the fleet unable to verify *any* commit. It now runs
+`node --test $(node scripts/release-critical-tests.js --files)` followed by
+`--assert-present`, so the manifest's `tests.passed/failed/skipped` still describe
+a real run and the focused set still cannot silently shrink. `npm test` is
+unchanged and still runs everything: locally, and in this workflow's `full-suite`
+job when explicitly requested.
+
 The focused set is grouped by *release-safety guarantee*, and a release is
 refused if any group fails: deployment auth + HMAC (`deployment-auth`), release
 preparation/registration (`release-preparation`), exact-SHA verification

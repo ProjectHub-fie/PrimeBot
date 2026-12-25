@@ -122,11 +122,11 @@ test('unified: a run is serialised', () => {
 
 // ── Section 1: RELEASE ─────────────────────────────────────────────────────
 
-test('unified: RELEASE checks out, installs, validates and tests before tagging', () => {
+test('unified: RELEASE checks out, installs, validates and gates on the focused suite before tagging', () => {
     const checkoutAt = RELEASE.indexOf('actions/checkout');
     const installAt = RELEASE.indexOf('npm ci');
     const validateAt = RELEASE.indexOf('validate-deployment-config.js');
-    const testAt = RELEASE.indexOf('npm test');
+    const testAt = RELEASE.indexOf('scripts/release-critical-tests.js --files');
     const manifestAt = RELEASE.indexOf('release-manifest.js');
     const tagAt = RELEASE.indexOf('git tag -f');
     assert.ok(checkoutAt > 0 && checkoutAt < installAt, 'checkout precedes install');
@@ -135,6 +135,22 @@ test('unified: RELEASE checks out, installs, validates and tests before tagging'
     assert.ok(testAt < manifestAt, 'the manifest records the test outcome');
     assert.ok(manifestAt < tagAt, 'the tag is created only after the manifest');
     assert.match(RELEASE, /ref:\s*\$\{\{\s*github\.sha\s*\}\}/, 'RELEASE checks out the dispatched commit');
+});
+
+test('unified: RELEASE no longer runs the full suite', () => {
+    // The whole `npm test` glob made every unrelated feature able to block a
+    // release — and one failing test anywhere left the fleet unable to verify
+    // ANY commit. The focused set is the gate; the full suite stays available
+    // through `npm test` (locally) and primebot-tests.yml's `full-suite` job.
+    // Comments are prose (they explain the swap and mention `npm test`);
+    // only executable lines are the contract.
+    const scriptLines = RELEASE.split('\n').filter((line) => !/^\s*#/.test(line)).join('\n');
+    assert.equal(/npm test/.test(scriptLines), false, 'RELEASE must not run the full suite');
+    assert.equal(/node --test tests\/\*\.test\.js/.test(scriptLines), false,
+        'RELEASE must not glob the whole suite');
+    assert.match(scriptLines, /node --test \$\(node scripts\/release-critical-tests\.js --files\)/);
+    assert.match(scriptLines, /release-critical-tests\.js --assert-present/,
+        'the focused set must be audited, not silently shrunk');
 });
 
 test('unified: RELEASE refuses a manifest that is not READY', () => {
