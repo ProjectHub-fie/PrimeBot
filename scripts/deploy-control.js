@@ -198,6 +198,26 @@ function explainRejection(result, { secretName = 'DEPLOYMENT_CONTROL_SECRET', se
             + `\n  ${CONTROL_SECRET_VAR} must be a REPOSITORY secret: RELEASE runs outside the`
             + ' `production` environment, so an environment secret is invisible to it.';
     }
+    // The evidence run is a CI run (`primebot-tests.yml`). A receiver older than
+    // r13 verifies against its own `DEPLOYMENT_RELEASE_WORKFLOW` (default
+    // `release-deploy.yml`) instead of the CI allowlist, so it can only ever
+    // accept the release run itself — which is exactly the run that must not
+    // verify itself. The id is fine; the node's expectation is stale.
+    if (reason === 'workflow_run_wrong_workflow') {
+        return `${detail}\n  The run exists, is this commit, and passed — but the node only accepts a run of`
+            + ' its configured release workflow.'
+            + '\n  Old receivers verify against DEPLOYMENT_RELEASE_WORKFLOW (release-deploy.yml),'
+            + ' not the CI workflow.'
+            + '\n  Fix without a code change: set DEPLOYMENT_RELEASE_WORKFLOW=primebot-tests.yml in'
+            + ' each node environment and restart it once, or deploy the current receiver (>= r13,'
+            + ' which uses the primebot-tests.yml evidence allowlist).'
+            + '\n  Do NOT "fix" this by letting the release run verify itself.';
+    }
+    if (reason === 'workflow_run_id_missing') {
+        return `${detail}\n  No evidence id reached the node: pass --verification-run-id (the CLI sends it'
+            + ' as both verificationRunId and workflowRunId), or let the receiver reuse the evidence'
+            + ' stored for this release and commit.`;
+    }
     if (result.status === 404 && error === 'not_found') {
         return `${detail}\n  The receiver has no such endpoint: the host is running a build older than this workflow.`
             + `\n  Update each host once (git pull to main + restart), then re-run.`;
@@ -737,10 +757,14 @@ async function main() {
         //                          itself, so it can never be evidence).
         // `--verification-run-id` falls back to `--run-id` only so an older
         // invocation keeps its old meaning instead of silently sending nothing.
-        const verificationRunId = args['verification-run-id']
-            ? Number(args['verification-run-id'])
-            : (args['run-id'] ? Number(args['run-id'])
-                : (manifest && (manifest.verificationRunId || manifest.workflowRunId)) || null);
+        // EVIDENCE only. `--run-id` is PROVENANCE (the run registering right
+        // now) and must never stand in for it: a run cannot verify itself, and
+        // that fallback turned "no evidence supplied" into the misleading
+        // `workflow_run_not_successful:in_progress` failure.
+        const evidenceArg = args['verification-run-id'];
+        const verificationRunId = evidenceArg
+            ? Number(evidenceArg)
+            : (Number((manifest && (manifest.verificationRunId || manifest.workflowRunId)) || 0) || null);
         const registeredByRunId = args['run-id']
             ? Number(args['run-id'])
             : (Number(process.env.GITHUB_RUN_ID) || null);
@@ -751,7 +775,14 @@ async function main() {
         const payload = {
             releaseId,
             commitSha: sha,
+            // Canonical evidence field (receiver >= r13 reads this first).
             verificationRunId,
+            // LEGACY MIRROR of the same value. Receivers up to r12 read ONLY
+            // `workflowRunId`, so a canonical-only body was refused with
+            // `release_not_verified — workflow_run_id_missing` even though the
+            // id was resolved and sent. Both names carry one number; a node
+            // therefore does not have to be redeployed for registration to work.
+            workflowRunId: verificationRunId,
             verificationWorkflow: args['verification-workflow'] ? String(args['verification-workflow']) : null,
             verificationRunUrl: args['verification-run-url'] || null,
             runId: registeredByRunId,

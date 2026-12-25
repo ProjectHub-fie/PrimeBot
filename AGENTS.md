@@ -44,6 +44,16 @@ guide: `docs/DEPLOYMENT.md`.
   tag, SHA, run id — never `inputs`, never a second dispatch) and sits behind
   `environment: production` (required reviewers). That is the approval gate —
   `tests/deploymentWorkflow.test.js` asserts all of it.
+- **Registration evidence is sent under two field names.** `scripts/deploy-control.js
+  prepare` writes `verificationRunId` (canonical, receiver r13+) **and**
+  `workflowRunId` (the same number, all receivers ≤ r12 read only this). The
+  production 409 `release_not_verified — workflow_run_id_missing` on an already
+  resolved run (`51760233044`) was exactly that rename: the live node predates
+  r13. Keep both keys — dropping the mirror re-breaks every un-upgraded node, and
+  the receiver's refusal is the correct behaviour, so never suppress it.
+  `--run-id` is provenance and must never stand in for evidence. Tests:
+  `tests/registrationRunIdContract.test.js` (real CLI → real receiver, plus a
+  pre-r13 receiver schema and the negative case).
 - **The verification run id is resolved automatically; never ask for one.**
   `verification_run_id` stays an optional `workflow_dispatch` input (blank is the
   normal path). RELEASE passes it as `--prefer-run-id`: it is used only when

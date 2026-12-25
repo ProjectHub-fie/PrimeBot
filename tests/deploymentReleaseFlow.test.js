@@ -456,14 +456,17 @@ test('the CLI registers a release and the receiver accepts the signature', async
 
         const out = await cli(h, [
             'prepare', '--release-id', RELEASE, '--sha', SHA,
-            '--run-id', '4242', '--manifest', manifestPath, '--prepared-by', 'github-actions',
+            // the evidence run (CI) and the registering run are different by
+            // construction — a run cannot verify itself
+            '--run-id', '4242', '--verification-run-id', '5150',
+            '--manifest', manifestPath, '--prepared-by', 'github-actions',
         ]);
         assert.equal(out.code, 0, out.stderr);
         assert.match(out.stdout, /registered .* as READY/);
 
         const release = await h.store.getRelease(RELEASE);
         assert.equal(release.status, 'READY');
-        assert.equal(release.workflowRunId, 4242);
+        assert.equal(release.workflowRunId, 5150, 'the stored run id is the verified evidence');
         assert.equal(release.preparedBy, 'github-actions');
     } finally { await h.close(); }
 });
@@ -471,7 +474,8 @@ test('the CLI registers a release and the receiver accepts the signature', async
 test('the CLI exits non-zero when the receiver rejects the call', async () => {
     const h = await harness({ verify: { ok: false, reason: 'workflow_run_not_successful:failure' } });
     try {
-        const out = await cli(h, ['prepare', '--release-id', RELEASE, '--sha', SHA, '--run-id', '4242']);
+        const out = await cli(h, ['prepare', '--release-id', RELEASE, '--sha', SHA,
+            '--run-id', '4242', '--verification-run-id', '5150']);
         assert.notEqual(out.code, 0);
         assert.match(out.stderr, /registration rejected/);
         assert.equal(await h.store.getRelease(RELEASE), null);

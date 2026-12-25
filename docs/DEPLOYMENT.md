@@ -374,6 +374,21 @@ endpoint that returned it: a renamed workflow or an intermediary cannot slip
 "no run"), `no_verification_run_for_sha`, `no_branch_for_sha`,
 `dispatch_failed:<status>`.
 
+**The id is sent under BOTH field names, and that is load-bearing.**
+`prepare` writes `verificationRunId` (canonical) *and* `workflowRunId` (the same
+number) into the payload. Receivers up to r12 read **only** `workflowRunId`; r13+
+read `verificationRunId` first and fall back to `workflowRunId`. A node therefore
+keeps registering without being redeployed. The production failure this fixed —
+release run `51760183731`, verification run `51760233044`, resolved and exported
+correctly, answered `409 release_not_verified — workflow_run_id_missing` — was
+that rename: the live node (started `2026-12-24T15:45Z`) predates r13
+(cut `2026-12-25T02:20Z`), so it never looked at `verificationRunId`. Do not
+"simplify" the payload back to one name: that breaks every node behind the
+rename, and the receiver's refusal is correct — it really saw no evidence.
+
+`--run-id` (the run registering right now) is **provenance** and is never used as
+evidence; only `--verification-run-id` or the manifest may supply the evidence id.
+
 **The post-approval re-registration carries the same id.** DEPLOY repeats
 `prepare` after the approval (idempotent, no manifest) and now passes
 `--verification-run-id` from RELEASE's output. If that value is ever absent, the
