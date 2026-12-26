@@ -203,6 +203,20 @@ function explainRejection(result, { secretName = 'DEPLOYMENT_CONTROL_SECRET', se
     // `release-deploy.yml`) instead of the CI allowlist, so it can only ever
     // accept the release run itself — which is exactly the run that must not
     // verify itself. The id is fine; the node's expectation is stale.
+    if (error === 'approval_not_verified') {
+        return `${detail}\n  The node re-reads this run's environment review from GitHub itself and rejected it.`
+            + '\n  "deploy_approval_missing" means the node\'s build only accepts a review with'
+            + ' state "approved"; a review recorded as "skipped" is the GitHub admin bypass'
+            + ' (can_admins_bypass), which only a receiver built after the approval-policy change honours.'
+            + '\n  Two ways forward, both keeping the gate:'
+            + '\n   1) no fleet change: have a required reviewer who did NOT start the run approve it, so'
+            + ' GitHub records state "approved" (with can_admins_bypass on, an admin-started run is skipped'
+            + ' instead of waiting — dispatch from a non-reviewer account if nothing waits).'
+            + '\n   2) update each host once (git pull to main + restart), which also picks up the policy'
+            + ' that records an attributable bypass as its own source "github_admin_bypass".'
+            + '\n  Check what the node runs with: node scripts/deploy-control.js identity --url <node>'
+            + ' (commitSha + approvalPolicy).';
+    }
     if (reason === 'workflow_run_wrong_workflow') {
         return `${detail}\n  The run exists, is this commit, and passed — but the node only accepts a run of`
             + ' its configured release workflow.'
@@ -525,7 +539,8 @@ async function main() {
                 continue;
             }
             reachable++;
-            console.log(`${base}: node=${body.nodeId || '?'} role=${body.role || '?'} control=${body.controlSecretSource || '?'} controlFingerprint=${body.controlSecretFingerprint || 'none'} webhookFingerprint=${body.webhookSecretFingerprint || 'none'}`);
+            console.log(`${base}: node=${body.nodeId || '?'} role=${body.role || '?'} control=${body.controlSecretSource || '?'} controlFingerprint=${body.controlSecretFingerprint || 'none'} webhookFingerprint=${body.webhookSecretFingerprint || 'none'}`
+                + ` approvalPolicy=${body.approvalPolicy || 'legacy (< policy handoff)'} build=${(body.commitSha || 'unknown').slice(0, 12)}`);
         }
         if (reachable === 0) fail('no host answered /deploy/identity');
         return;
@@ -828,16 +843,42 @@ async function main() {
     if (command === 'approve') {
         if (!secretReady) fail(`${secretName} is missing or shorter than 16 characters`);
         const base = controlUrl(args.url || process.env.DEPLOY_CONTROL_URL);
+        const deployRunId = Number(requireArg(args, 'deploy-run-id'));
+        // How the run's gate was passed — `reviewed` (a required reviewer
+        // approved) or `admin_bypass` (GitHub recorded `skipped`). The node
+        // re-reads GitHub either way; this only lets us refuse a handoff the
+        // node's build cannot honour BEFORE a doomed signed write, and it names
+        // the reason instead of leaving a bare 409.
+        const approvalMode = String(args['approval-mode'] || 'reviewed').trim().toLowerCase();
+        if (approvalMode === 'admin_bypass') {
+            const identity = await get(`${base}/deploy/identity`, null, { soft: true });
+            const policy = identity.ok && identity.body && identity.body.approvalPolicy;
+            if (policy && policy !== 'bypass_honoured') {
+                fail(`the node at ${base} runs approvalPolicy "${policy}" and would reject an`
+                    + ` admin-bypass approval (${identity.body.commitSha || 'unknown build'})`
+                    + '\n  Either have a required reviewer who did not start the run approve it'
+                    + ' (GitHub then records state "approved", which every build accepts), or update'
+                    + ' this host once (git pull to main + restart) to pick up the policy that honours'
+                    + ' an attributable bypass.');
+            }
+            if (!policy) {
+                // Older receiver: no capability field. The verify call is still
+                // authoritative, so say what to expect rather than guessing.
+                console.log('the node does not report an approvalPolicy (build older than the policy'
+                    + ' handoff) — it may reject an admin-bypass approval; see the error below if it does');
+            }
+        }
         const payload = {
             releaseId,
             commitSha: sha,
-            deployRunId: Number(requireArg(args, 'deploy-run-id')),
+            deployRunId,
         };
         const result = await post(`${base}/deploy/approve`, payload, secret);
         if (!result.ok) {
             fail(`approval rejected (${result.status}): ${explainRejection(result, { secretName, secret })}`);
         }
-        console.log(`approval recorded for ${releaseId} by ${result.body.approver} (${sha}, signed with ${secretName})`);
+        console.log(`approval recorded for ${releaseId} by ${result.body.approver}`
+            + `${approvalMode === 'admin_bypass' ? ' (admin bypass)' : ''} (${sha}, signed with ${secretName})`);
         return;
     }
 
@@ -910,4 +951,4 @@ if (require.main === module) {
     main().catch((err) => fail(err.message));
 }
 
-module.exports = { parseArgs };
+module.exports = { parseArgs, explainRejection };

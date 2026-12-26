@@ -938,6 +938,43 @@ must have the *other* required reviewer approve (dispatch as a non-reviewer so
 the run actually waits), or turn off **Allow administrators to bypass** on the
 `Production` environment. `--require-review` forces the strict check for one run.
 
+### The approval handoff (step 7 -> step 12 -> the node)
+
+Three places carry the same evidence and must agree:
+
+| stage | carries | checked by |
+|---|---|---|
+| `Record the approving GitHub account` | `approver`, `approved_at`, `approval_mode` in `GITHUB_OUTPUT` | `release-approval.js` (run id, SHA, workflow, role) |
+| `Record the environment approval in the fleet` | `--release-id`, `--sha`, `--deploy-run-id ${{ github.run_id }}`, `--approval-mode` | the node's `POST /deploy/approve` |
+| the node | re-reads `GET /repos/{repo}/actions/runs/{deployRunId}/approvals` with its own token | `verifyDeployApproval` |
+
+Nothing is lost between the steps: `tests/deployApprovalHandoff.test.js` drives
+the real CLI against a real receiver and asserts the node verifies exactly the
+`deployRunId` and `commitSha` the workflow passed. The real failure mode is a
+**build skew**, not a lost field:
+
+> `deploy-control: approval rejected (409): approval_not_verified — deploy_approval_missing`
+> (run `51907738113`, release `018664198ff6-r22`)
+
+Step 7 succeeded (`approved by rajyv13 (admin bypass)`), the request carried the
+right release, SHA and run id, and the run's review history holds one
+`{state: "skipped", user: "rajyv13"}`. The node's build predates the policy, so it
+sees "no `approved` entry" and calls it missing. To make that self-evident:
+
+* `/deploy/identity` reports `commitSha` and `approvalPolicy`
+  (`bypass_honoured` | `review_required`); `deploy-control identity --url …`
+  prints both.
+* `deploy-control approve --approval-mode admin_bypass` asks the node for its
+  policy **before** the signed write and refuses at once when the node is
+  `review_required`, naming both fixes (a real review, or a one-time host update).
+* a 409 `approval_not_verified` is explained in full instead of printed as a bare
+  reason.
+
+The policy is never relaxed to make a rollout pass: the node still re-reads
+GitHub, and a `skipped` entry is honoured only by a build made to accept an
+attributable admin bypass.
+
+
 ---
 
 ## 5. Bootstrapping a fleet that predates the control endpoints

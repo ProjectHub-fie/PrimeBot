@@ -103,6 +103,18 @@ account (`deploy_approval_unattributed`) and no entry
 node env) restores the strict refusal (`deploy_approval_bypassed`);
 `--require-review` does it for one run.
 
+**The approval handoff is step 7 -> step 12 -> the node; all three carry the same
+evidence.** Step 7 writes `approver/approved_at/approval_mode`; step 12 sends
+`--release-id/--sha/--deploy-run-id/--approval-mode`; the node re-reads
+`/runs/{deployRunId}/approvals` with its own token. A 409
+`approval_not_verified — deploy_approval_missing` *after* step 7 succeeded means the
+node's BUILD predates the policy (it accepts only `state: "approved"`), not a lost
+field — run `51907738113` was exactly that. `/deploy/identity` publishes
+`commitSha` + `approvalPolicy` (`identity --url …` prints them), and
+`approve --approval-mode admin_bypass` refuses a `review_required` node before the
+signed write. `tests/deployApprovalHandoff.test.js` pins the contract end to end
+(real CLI -> real receiver -> real verifier).
+
 ## Deployment — manual approval + SN1/SN2/SN3 rollout
 
 Releases are **prepared automatically** and **deployed manually**. Full operator

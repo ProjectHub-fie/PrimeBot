@@ -702,6 +702,13 @@ function createDeploymentReceiver({
             // restart that never happened is indistinguishable from a value
             // that never changed, otherwise.
             pid: process.pid,
+            // Which build is actually running, so "the node's approval policy is
+            // older than the workflow's" is checkable from one call instead of
+            // inferred from a 409.
+            commitSha: (() => {
+                try { return buildInfo().commitSha || null; } catch { return null; }
+            })(),
+            approvalPolicy: require('./releaseVerifier').approvalPolicy(),
             uptimeSeconds: Math.round(process.uptime()),
             startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
             controlSecretSource: source,

@@ -241,6 +241,16 @@ async function verifyReleaseRun({
  * `REQUIRE_ENVIRONMENT_REVIEW=true` to restore the strict behaviour (a bypass
  * then fails with `deploy_approval_bypassed`).
  */
+/**
+ * The approval policy this build applies, as a value a caller can compare:
+ * `bypass_honoured` (an attributable admin bypass is accepted) or
+ * `review_required` (REQUIRE_ENVIRONMENT_REVIEW is set). Published on
+ * `/deploy/identity` so a workflow can tell a stale node from a bad request.
+ */
+function approvalPolicy(env = process.env) {
+    return isStrictReviewRequired(env) ? 'review_required' : 'bypass_honoured';
+}
+
 function isStrictReviewRequired(env = process.env) {
     const raw = String(env.REQUIRE_ENVIRONMENT_REVIEW || '').trim().toLowerCase();
     return raw === '1' || raw === 'true' || raw === 'yes';
@@ -773,6 +783,7 @@ function pick(run) {
 
 module.exports = {
     verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval, isStrictReviewRequired,
+    approvalPolicy,
     resolveVerificationRun, ensureVerificationRun, findBranchForSha, dispatchWorkflow, sleepFor,
     fetchRunById, normalizeSha,
     EVIDENCE_DISPATCH_INPUTS,

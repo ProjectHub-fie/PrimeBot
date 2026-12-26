@@ -626,7 +626,8 @@ jobs:
             --url "$DEPLOY_CONTROL_URL" \
             --release-id "$RELEASE_ID" \
             --sha "$COMMIT_SHA" \
-            --deploy-run-id "${{ github.run_id }}"
+            --deploy-run-id "${{ github.run_id }}" \
+            --approval-mode "${{ steps.approval.outputs.approval_mode }}"
 
       - name: Install dependencies
         run: |
