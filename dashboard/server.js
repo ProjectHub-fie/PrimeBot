@@ -1031,6 +1031,9 @@ function sanitizeNode(node) {
         // CPU, memory) and they say nothing about who is connected.
         guildCount: node.guildCount == null ? null : Number(node.guildCount),
         cpuPercent: node.cpuPercent == null ? null : Number(node.cpuPercent),
+        // Event-loop lag is load, not identity — the CPU-saturation signal a
+        // hosting panel reacts to. Published so a stop can be explained.
+        eventLoopLagMs: node.eventLoopLagMs == null ? null : Number(node.eventLoopLagMs),
         ramMB: node.ramMB == null ? null : Number(node.ramMB),
     };
 }

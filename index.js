@@ -862,6 +862,8 @@ client.on('shardDisconnect', async (closeEvent, shardId) => {
 const nodeFailover = require('./utils/nodeFailover');
 const activityGate = require('./utils/activityGate');
 const standbyKeepAlive = require('./utils/standbyKeepAlive');
+const nodeLifecycle = require('./utils/nodeLifecycle');
+const processMetrics = require('./utils/processMetrics');
 const monitorPulse = require('./utils/monitorPulse');
 const statusWorker = require('./utils/statusWorker');
 const failoverEnabled = process.env.BOT_FAILOVER_ENABLED !== 'false';
@@ -887,6 +889,45 @@ nodeFailover.setShardProvider(() => shardRuntime.telemetry(client));
 // Reads FAILOVER_WEBHOOK_URL from env; silently no-ops when not set.
 const wh = require('./utils/webhookLogger');
 
+/**
+ * A node can be alive, logged in, and serving NOTHING: the gateway watchdog
+ * releases every shard after 90 s without a READY one, ownership can become
+ * unverifiable for a lease, or the plan can hand every shard to peers. After
+ * login the standby keep-alive is cleared (the gateway socket is the liveness
+ * guarantee), so that state had no liveness of its own and no transition record
+ * — the node simply looked idle and then vanished, which is what happened to a
+ * cluster for hours while the rest of the fleet stayed healthy.
+ *
+ * The runtime now reports each serving transition; this is the process side of
+ * that contract: stay alive, keep re-claiming (the reconcile loop does that),
+ * and leave a record that says why it stopped serving.
+ */
+function wireShardServingHook() {
+    if (!SHARDING_ENABLED) return;
+    shardRuntime.setServingHook((state) => {
+        const role = shardRuntime.identity.role;
+        if (state.serving) {
+            standbyKeepAlive.clear();
+            console.log(`[SHARD] ${role} is serving shard(s) ${state.shardIds.join(',')}.`);
+            nodeLifecycle.record('node_serving', {
+                role,
+                reason: 'serving',
+                detail: { shardIds: state.shardIds, metrics: processMetrics.snapshot() },
+            }).catch(() => {});
+            return;
+        }
+        standbyKeepAlive.arm();
+        const idleFor = shardRuntime.telemetry(client)?.idleForMs || 0;
+        console.warn(`[SHARD] ${role} serves no shards (${state.reason}${idleFor ? `, ${Math.round(idleFor / 1000)}s` : ''}) — `
+            + 'staying alive as a standby and re-claiming; do not restart this node.');
+        nodeLifecycle.record('node_idle', {
+            role,
+            reason: state.reason,
+            detail: { shardIds: state.shardIds, metrics: processMetrics.snapshot() },
+        }).catch(() => {});
+    });
+}
+
 // ── Consolidated step-down ─────────────────────────────────────────────────
 // Called from any path that determines this node should yield to another.
 // Guards against double-invocation with `steppingDown`.
@@ -909,6 +950,14 @@ async function stepDown(reason) {
     }
     await nodeFailover.markInactive(nodeFailover.NODE_ROLE).catch(() => {});
     await nodeFailover.releaseLease(nodeFailover.NODE_NAME, nodeFailover.NODE_ROLE).catch(() => {});
+    // A graceful stop must be distinguishable from a kill after the fact: this
+    // row is the difference between "the panel sent SIGTERM" and "the panel
+    // OOM-killed us". Bounded so it can never hold up the exit.
+    await nodeLifecycle.record('node_exit', {
+        role: SHARDING_ENABLED ? shardRuntime.identity.role : nodeFailover.NODE_ROLE,
+        reason,
+        detail: { signals: true, sharding: SHARDING_ENABLED, metrics: processMetrics.snapshot() },
+    }).catch(() => {});
     try { client.destroy(); } catch (_) {}
     setTimeout(() => process.exit(0), 500);
 }
@@ -1038,6 +1087,9 @@ async function connectBot(leaseAlreadyAcquired = false) {
         // once we hold the DB lease. A node that cannot get the lease never
         // touches Discord, so there is no window where two nodes both handle events.
         if (SHARDING_ENABLED) {
+            // Registered before the first claim so the boot transition (served
+            // nothing -> serving) is recorded too.
+            wireShardServingHook();
             // ── Active-active: claim this node's shards BEFORE login ───────
             // client.options.shards is read by discord.js when the gateway
             // connects, so setting it here is what limits this process to its
@@ -1572,6 +1624,27 @@ process.on('warning', (warning) => {
     statusWorker.startWorker();
     if (!failoverEnabled) {
         monitorPulse.startPulseLoop(client);
+    }
+    // Boot record: who started, and what the PREVIOUS process of this role was
+    // doing when it disappeared. Read before the first heartbeat overwrites the
+    // row, so a hard kill (no node_exit row) still carries its last CPU/RAM and
+    // the gap — the difference between "stopped for 2 minutes" and "stopped for
+    // two hours" was previously invisible.
+    {
+        const role = SHARDING_ENABLED ? shardRuntime.identity.role : nodeFailover.NODE_ROLE;
+        nodeLifecycle.previousBeat(role, { getStatus: nodeFailover.getStatus })
+            .then((previous) => nodeLifecycle.record('node_boot', {
+                role,
+                reason: 'process_start',
+                detail: {
+                    sharding: SHARDING_ENABLED,
+                    shardCount: SHARDING_ENABLED ? shardRuntime.config.shardCount : STATIC_SHARD_COUNT,
+                    explicitRole: SHARDING_ENABLED ? shardRuntime.explicitRole : null,
+                    previous,
+                    metrics: processMetrics.snapshot(),
+                },
+            }))
+            .catch(() => {});
     }
     startWithFailoverCheck();
 }

@@ -408,6 +408,7 @@ function evaluateState(pulses, lease, { assignments = [], capacity = [] } = {}) 
             recovering,
             guildCount: p?.guildCount == null ? null : Number(p.guildCount),
             cpuPercent: p?.cpuPercent == null ? null : Number(p.cpuPercent),
+            eventLoopLagMs: p?.eventLoopLagMs == null ? null : Number(p.eventLoopLagMs),
             ramMB: p?.resource?.memoryMB == null ? null : Number(p.resource.memoryMB),
             uptimeSeconds: p?.resource?.uptimeSeconds ?? null,
             lastHeartbeatAgeMs: cls.heartbeat.ageMs,

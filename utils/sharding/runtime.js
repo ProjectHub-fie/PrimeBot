@@ -59,6 +59,16 @@ function createShardRuntime({
         : null;
 
     let currentShards = [];
+    // "Serving" is a distinct fact from "owned" and from "gateway READY": it is
+    // TRUE only while this process holds at least one shard. A node can be alive,
+    // logged in and serving NOTHING (every shard given to a peer or released by
+    // the gateway watchdog); that state is exactly what let SN3 sit degraded for
+    // hours after its shards moved away, so it is tracked explicitly and
+    // reported to the process (index.js arms the standby keep-alive from it).
+    let serving = false;
+    let idleReason = null;
+    let idleSince = null;
+    let servingHook = null;
     let lastCpu = process.cpuUsage();
     let lastCpuAt = Date.now();
     let lastCpuPct = null;
@@ -87,6 +97,34 @@ function createShardRuntime({
     // registry can say this node owns shard 7 while its socket is down, and
     // that is exactly the state that makes a guild look offline.
     const gatewayState = new Map();
+
+    /**
+     * Record a serving transition and notify the process once per change.
+     *
+     * Ownership, READY and liveness are three different questions; this answers
+     * only "does this process hold a shard right now". A node that stops
+     * serving must not look healthy to itself, and it must not silently drop
+     * out of the fleet either.
+     */
+    function setServing(next, reason = null) {
+        const was = serving;
+        serving = Boolean(next);
+        if (serving) {
+            idleReason = null;
+            idleSince = null;
+        } else if (!was || reason) {
+            idleReason = reason || idleReason || 'no_shards';
+            idleSince = idleSince || Date.now();
+        }
+        if (was !== serving && typeof servingHook === 'function') {
+            try {
+                servingHook({ serving, reason: idleReason, shardIds: [...currentShards], at: Date.now() });
+            } catch (err) {
+                logger.warn('[SHARD] serving hook failed:', err.message);
+            }
+        }
+        return serving;
+    }
 
     function gatewayEntry(shardId) {
         const id = Number(shardId);
@@ -248,6 +286,12 @@ function createShardRuntime({
             shardCount: config.shardCount,
             pid: process.pid,
             version: process.env.npm_package_version || null,
+            // Serving state: a node that owns nothing must say so, with the
+            // reason, instead of looking identical to a healthy one.
+            serving,
+            idleReason: serving ? null : idleReason,
+            // Clamped: a clock that steps backwards must not report a negative idle time.
+            idleForMs: !serving && idleSince != null ? Math.max(0, Date.now() - idleSince) : 0,
             // The exact timing this process is using. The dashboard shows the
             // runtime values instead of the documented ones.
             timing: config.timing || null,
@@ -307,6 +351,7 @@ function createShardRuntime({
         if (config.isStatic) {
             const plan = planAssignment({ shardCount: config.shardCount, nodes: config.nodes, strategy: config.strategy });
             currentShards = shardsFor(plan.plan, identity.role);
+            setServing(currentShards.length > 0, currentShards.length ? null : 'no_shards');
             const label = currentShards.length ? currentShards.join(',') : 'none';
             if (currentShards.length) {
                 logger.log(`[SHARD] ${identity.role} serves shards ${label} (static plan, ${config.shardCount} total)`);
@@ -319,6 +364,7 @@ function createShardRuntime({
             await negotiateRole();
             const result = await coordinator.claim();
             currentShards = result.shardIds;
+            setServing(currentShards.length > 0, currentShards.length ? null : (result.reason || 'no_shards'));
             const label = `${result.shardIds.length ? result.shardIds.join(',') : 'none'}|${result.reason}`;
             if (label !== lastClaimLabel) {
                 lastClaimLabel = label;
@@ -340,6 +386,7 @@ function createShardRuntime({
         if (!enabled) return false;
         const count = Math.max(1, config.shardCount);
         currentShards = Array.from({ length: count }, (_, i) => i);
+        setServing(true);
         if (target && target.options) {
             target.options.shards = [...currentShards];
             target.options.shardCount = count;
@@ -545,6 +592,7 @@ function createShardRuntime({
                 }).catch(() => {});
                 await coordinator.release().catch(() => {});
                 currentShards = [];
+                setServing(false, 'gateway_lost');
                 gatewayLostSince = null;
                 gatewayBlockedUntil = Date.now() + Math.max(60000, config.heartbeatMs * 2);
             }
@@ -610,6 +658,7 @@ function createShardRuntime({
                     logger.error(`[SHARD] ownership unverifiable for ${Math.round(unverifiedMs / 1000)}s (${verification.error}) — dropping shards to avoid split-brain.`);
                     if (gatewayCapable) await gatewayController.apply([]).catch(() => {});
                     currentShards = [];
+                    setServing(false, 'ownership_unverifiable');
                 } else {
                     logger.warn(`[SHARD] ownership verification skipped (${verification.error}) — retaining last verified shards for ${Math.round((config.leaseMs - unverifiedMs) / 1000)}s.`);
                 }
@@ -663,6 +712,8 @@ function createShardRuntime({
             } else {
                 currentShards = desired;
             }
+
+            setServing(currentShards.length > 0, currentShards.length ? null : (lost.length ? 'ownership_lost' : 'no_shards'));
 
             // Preferred ownership restored: the shard is back where the plan
             // wants it, which is the end of a recovery handover.
@@ -744,6 +795,7 @@ function createShardRuntime({
 
     async function release() {
         stopLoop();
+        setServing(false, 'released');
         if (!enabled || !coordinator) return [];
         return coordinator.release().catch(() => []);
     }
@@ -772,6 +824,11 @@ function createShardRuntime({
         enabled, config, identity, coordinator,
         gateway: gatewayController,
         claim, negotiateRole, applyToClient, serveAllShards, checkStore, telemetry,
+        // The process registers one hook: called once per serving transition,
+        // so a node that stops serving can keep itself alive and say why.
+        setServingHook(fn) { servingHook = typeof fn === 'function' ? fn : null; },
+        get serving() { return serving; },
+        get idleReason() { return serving ? null : idleReason; },
         reconcile, startLoop, stopLoop, release, releaseShards, noteShardFailure, noteShardDisconnect,
         snapshot, planPreview, noteGatewayEvent, gatewayDiagnostics,
         get gatewaySupported() { return Boolean(gatewayController && gatewayController.supports()); },
