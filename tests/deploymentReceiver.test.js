@@ -168,7 +168,7 @@ async function harness({
     if (testsPassed) await coordinator.recordApproval({ releaseId: 'rel-1', approver: 'owner' });
 
     return {
-        store, coordinator, receiver, config, logger, gitCalls, restartCalls, port,
+        store, coordinator, receiver, config, logger, gitOps, gitCalls, restartCalls, port,
         url: (suffix) => `http://127.0.0.1:${port}${suffix}`,
         async close() { await receiver.stop(); },
     };
@@ -326,6 +326,39 @@ test('receiver: without a restart command the node reports RESTART_REQUIRED, nev
         assert.equal(node.status, NODE_STATUS.RESTART_REQUIRED);
         assert.notEqual(node.status, NODE_STATUS.DEPLOYED);
         assert.equal(h.store.state.status, STATUS.FAILED);
+    } finally { await h.close(); }
+});
+
+test('receiver: dirty checkout diagnostics identify the repository state and the failed rollout releases its lock', async () => {
+    const h = await harness();
+    try {
+        h.gitOps.checkoutRevision = async () => {
+            throw Object.assign(new Error('local checkout changes'), { reason: 'dirty_checkout' });
+        };
+        h.gitOps.inspectWorkingTree = async () => ({
+            repoDir: '/opt/primebot',
+            branch: 'main',
+            commitSha: SHA,
+            dirtyCount: 2,
+            dirtyFiles: ['package-lock.json', 'src/runtime.js'],
+            dirtyFilesTruncated: false,
+        });
+
+        const res = await post(h, PAYLOAD);
+        assert.equal(res.status, 500);
+        assert.equal((await res.json()).error, 'dirty_checkout');
+        assert.equal(h.store.state.status, STATUS.FAILED);
+        assert.equal(h.store.lock, null, 'a checkout refusal releases the rollout lock');
+        assert.equal((await h.store.getNode('rel-1', 'sn1')).status, NODE_STATUS.FAILED);
+
+        const diagnostic = h.logger.lines.find((line) => line.includes('"type":"checkout_refused"'));
+        assert.ok(diagnostic);
+        const record = JSON.parse(diagnostic.slice(diagnostic.indexOf('{')));
+        assert.equal(record.repoDir, '/opt/primebot');
+        assert.equal(record.branch, 'main');
+        assert.equal(record.currentCommit, SHA);
+        assert.deepEqual(record.dirtyFiles, ['package-lock.json', 'src/runtime.js']);
+        assert.equal(diagnostic.includes(SECRET), false);
     } finally { await h.close(); }
 });
 

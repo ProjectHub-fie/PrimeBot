@@ -19,6 +19,7 @@
 
 const http = require('http');
 const crypto = require('crypto');
+const path = require('path');
 const { signRequest, verifyRequest, redact, secretFingerprint } = require('./auth');
 const { CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR } = require('./secrets');
 const { DEFAULT_VERIFICATION_WORKFLOWS } = require('./releaseVerifier');
@@ -578,6 +579,29 @@ function createDeploymentReceiver({
             await git.writeReleaseMarker({ repoDir: config.repoDir, releaseId, commitSha });
             log('log', `checked out ${commitSha.slice(0, 12)} (was ${String(checkout.previousSha).slice(0, 12)})`);
         } catch (err) {
+            if (['dirty_checkout', 'checkout_recovery_required'].includes(err.reason)
+                && typeof git.inspectWorkingTree === 'function') {
+                try {
+                    const inspection = await git.inspectWorkingTree({ repoDir: config.repoDir });
+                    logStructured({
+                        type: 'checkout_refused',
+                        stage: 'rollout',
+                        repoDir: inspection.repoDir,
+                        branch: inspection.branch,
+                        currentCommit: inspection.commitSha,
+                        requestedCommit: commitSha,
+                        dirtyCount: inspection.dirtyCount,
+                        dirtyFiles: inspection.dirtyFiles,
+                        dirtyFilesTruncated: inspection.dirtyFilesTruncated,
+                    }, 'warn');
+                } catch {
+                    logStructured({
+                        type: 'checkout_diagnostics_failed',
+                        stage: 'rollout',
+                        repoDir: path.resolve(config.repoDir),
+                    }, 'warn');
+                }
+            }
             await coordinator.nodeResult({
                 releaseId, nodeId, status: NODE_STATUS.FAILED, error: err.reason || 'checkout_failed',
             });
