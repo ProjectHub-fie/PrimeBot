@@ -37,6 +37,20 @@ const { signRequest } = require('../utils/deployment/auth');
 const TERMINAL_OK = new Set(['DEPLOYED']);
 const TERMINAL_FAIL = new Set(['FAILED', 'STALE', 'RESTART_REQUIRED']);
 
+/**
+ * Did a request fail because OUR client stopped waiting?
+ *
+ * Node/undici report this as TimeoutError or AbortError with "aborted due to
+ * timeout"; a test double may only carry the message. All of them mean "we
+ * stopped listening", never "the node is down".
+ */
+function isTimeoutError(err) {
+    if (!err) return false;
+    const name = String(err.name || '');
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+    return /aborted due to timeout|timed? ?out|ECONNABORTED|operation was aborted/i.test(String(err.message || ''));
+}
+
 function nodeUrls(env = process.env) {
     const order = String(env.DEPLOYMENT_STAGE_ORDER || 'sn1,sn2,sn3')
         .split(',').map(v => v.trim().toLowerCase()).filter(Boolean);
@@ -124,7 +138,7 @@ async function runRollout({
     nodes, secret, releaseId, commitSha, workflowRunId = null, owner = 'github-actions',
     request = globalThis.fetch, sleep = sleepDefault, log = console.log,
     nodeTimeoutMs = 300_000, pollIntervalMs = 5_000, now = Date.now, skipDeployed = false,
-    abortOnFailure = false,
+    abortOnFailure = false, deployRequestTimeoutMs = 120_000,
 }) {
     const results = [];
     // Record the failure, stop the fleet and hand the same shape back.
@@ -171,25 +185,41 @@ async function runRollout({
         }
 
         log(`▶ ${node.nodeId}: requesting ${releaseId} (${commitSha.slice(0, 12)})`);
-        let response;
+        let response = null;
         try {
+            // `/deploy` is the one long request in the protocol: the node verifies
+            // the release against GitHub, fetches and checks out the commit and
+            // runs its preflight before it answers. Ten seconds of git on a panel
+            // host is normal, so this call gets its own budget.
             response = await signedFetch({
                 secret, url: `${node.url}/deploy`, method: 'POST', request,
                 payload: { releaseId, commitSha, workflowRunId, owner, nodeId: node.nodeId },
+                timeoutMs: deployRequestTimeoutMs,
             });
         } catch (err) {
-            log(`✖ ${node.nodeId}: unreachable (${err.message})`);
-            return stop(node.nodeId, { status: 'UNREACHABLE', error: err.message });
+            // A client-side timeout is NOT proof the node is unreachable: it is
+            // still staging (git fetch/checkout) and will report itself. Treating
+            // it as unreachable aborted a rollout while the node kept working.
+            if (isTimeoutError(err)) {
+                log(`… ${node.nodeId}: no answer within ${Math.round(deployRequestTimeoutMs / 1000)}s, still staging`
+                    + ' — waiting for it to report the approved commit');
+            } else {
+                log(`✖ ${node.nodeId}: unreachable (${err.message})`);
+                return stop(node.nodeId, { status: 'UNREACHABLE', error: err.message });
+            }
         }
 
-        const body = await safeJson(response);
-        if (response.status === 202 && body && body.manual) {
+        // No answer is not a result: fall through to the health wait, where the
+        // stage deadline decides and the node's own status is the only thing that
+        // can prove the deploy.
+        const body = response ? await safeJson(response) : null;
+        if (response && response.status === 202 && body && body.manual) {
             log(`⚠ ${node.nodeId}: files staged, manual restart required`);
             return stop(node.nodeId, {
                 status: 'RESTART_REQUIRED', error: body.instructions || 'manual restart required',
             }, { manual: true });
         }
-        if (!response.ok || !body || body.ok !== true) {
+        if (response && (!response.ok || !body || body.ok !== true)) {
             const error = (body && (body.error || body.reason)) || `http_${response.status}`;
             log(`✖ ${node.nodeId}: request rejected (${error})`);
             return stop(node.nodeId, { status: 'REJECTED', error });
@@ -275,6 +305,8 @@ async function main() {
         owner: args.owner || process.env.GITHUB_ACTOR || 'github-actions',
         nodeTimeoutMs: Number(process.env.DEPLOY_NODE_TIMEOUT_MS || 300_000),
         pollIntervalMs: Number(process.env.DEPLOY_POLL_INTERVAL_MS || 5_000),
+        // The node verifies, fetches and checks out before it answers /deploy.
+        deployRequestTimeoutMs: Number(process.env.DEPLOY_REQUEST_TIMEOUT_MS || 120_000),
         skipDeployed: args['skip-deployed'] === true
             || String(process.env.DEPLOY_SKIP_DEPLOYED || '') === 'true',
         abortOnFailure: args['no-abort'] !== true,
@@ -299,4 +331,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { runRollout, nodeUrls, parseArgs, signedFetch };
+module.exports = { runRollout, nodeUrls, parseArgs, signedFetch, isTimeoutError };

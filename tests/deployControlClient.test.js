@@ -86,6 +86,8 @@ test('probe uses the unauthenticated identity endpoint, not an unsigned prepare'
                     controlSecretSource: 'DEPLOYMENT_CONTROL_SECRET',
                     controlSecretFingerprint: 'aaaaaaaa',
                     webhookSecretFingerprint: 'bbbbbbbb',
+                    commitSha: 'a5c3fea242e2047527280d8f37faf57251034283',
+                    approvalPolicy: 'deploy_run_verification',
                 },
             };
         }
@@ -94,7 +96,9 @@ test('probe uses the unauthenticated identity endpoint, not an unsigned prepare'
     try {
         const out = await cli(['probe', '--url', receiver.url]);
         assert.equal(out.code, 0, out.stderr);
-        assert.match(out.stdout, /control API present \(node=sn1 role=sn1 control=DEPLOYMENT_CONTROL_SECRET\)/);
+        // The running build and its approval policy are part of the probe: a fleet on
+        // an older commit than the workflow must be visible before an approval.
+        assert.match(out.stdout, /control API present \(node=sn1 role=sn1 build=a5c3fea242e2 policy=deploy_run_verification control=DEPLOYMENT_CONTROL_SECRET\)/);
         assert.equal(seen.some((line) => line.includes('/deploy/prepare')), false);
     } finally {
         await receiver.close();

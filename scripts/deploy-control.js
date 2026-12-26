@@ -567,7 +567,14 @@ async function main() {
                 continue;
             }
             if (identity.status === 200 && identity.body && identity.body.ok) {
-                console.log(`${base}: control API present (node=${identity.body.nodeId || '?'} role=${identity.body.role || '?'} control=${identity.body.controlSecretSource || '?'})`);
+                // The running build and the approval policy belong in the probe:
+                // "the node is on an older commit than the workflow" used to be
+                // inferable only from a 409 during a rollout.
+                const body = identity.body;
+                const build = body.commitSha ? String(body.commitSha).slice(0, 12) : 'unknown';
+                const policy = body.approvalPolicy ? ` policy=${body.approvalPolicy}` : '';
+                console.log(`${base}: control API present (node=${body.nodeId || '?'} role=${body.role || '?'}`
+                    + ` build=${build}${policy} control=${body.controlSecretSource || '?'})`);
                 continue;
             }
             const result = await post(`${base}/deploy/prepare`, {}, null, { soft: true });

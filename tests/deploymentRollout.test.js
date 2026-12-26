@@ -6,7 +6,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { runRollout, nodeUrls } = require('../scripts/deploy-rollout');
+const { runRollout, nodeUrls, isTimeoutError } = require('../scripts/deploy-rollout');
 
 const SHA = 'a'.repeat(40);
 const SECRET = 's'.repeat(32);
@@ -187,4 +187,89 @@ test('rollout: requests are signed with the shared secret', async () => {
     assert.ok(headers['x-primebot-timestamp']);
     assert.ok(headers['x-primebot-nonce']);
     assert.equal(JSON.stringify(headers).includes(SECRET), false, 'the secret itself is never sent');
+});
+
+
+// ── the 20-second `/deploy` (the r33 sn1 failure) ───────────────────────────
+//
+// sn1 answered `/deploy` after 20.598s with `202 RESTART_REQUIRED`. The driver
+// gave up at 15s, logged `UNREACHABLE` and stopped the rollout, while the node
+// kept staging. A client-side timeout is us no longer listening — never proof
+// the node is down.
+
+/** The node stays silent for the deploy call, then reports DEPLOYED. */
+function slowNode({ status = null } = {}) {
+    const seen = [];
+    const fetch = async (url, options = {}) => {
+        const node = nodeOf(url);
+        seen.push(`${options.method || 'GET'} ${node}${url.endsWith('/deploy') ? '/deploy' : '/status'}`);
+        if (url.endsWith('/deploy')) {
+            const err = new Error('The operation was aborted due to timeout');
+            err.name = 'TimeoutError';
+            throw err;
+        }
+        return { ok: true, status: 200, json: async () => status || { ok: true, status: 'DEPLOYED', runningSha: SHA } };
+    };
+    return { fetch, seen };
+}
+
+test('rollout: a deploy request that times out is staged-and-waited, not unreachable', async () => {
+    const { fetch, seen } = slowNode();
+    let aborted = false;
+    const request = async (url, options) => {
+        if (url.endsWith('/deploy/abort')) aborted = true;
+        return fetch(url, options);
+    };
+    const result = await runRollout({
+        nodes: [NODES[0]], secret: SECRET, releaseId: 'rel-1', commitSha: SHA,
+        request, sleep: async () => {}, log: silent, abortOnFailure: true,
+    });
+    assert.equal(result.ok, true, 'the node proved the SHA, so the stage succeeds');
+    assert.equal(result.results.at(-1).status, 'DEPLOYED');
+    assert.equal(aborted, false, 'a slow answer must not stop the rollout');
+    assert.ok(seen.some(s => s.endsWith('/status')), 'it polls the node afterwards');
+});
+
+test('rollout: a genuinely unreachable node still fails the stage', async () => {
+    const fetch = async (url) => {
+        if (url.endsWith('/deploy')) {
+            const err = new Error('connect ECONNREFUSED 78.154.103.13:8790');
+            err.name = 'Error';
+            throw err;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, status: 'DEPLOYED', runningSha: SHA }) };
+    };
+    const result = await runRollout({
+        nodes: [NODES[0]], secret: SECRET, releaseId: 'rel-1', commitSha: SHA,
+        request: fetch, sleep: async () => {}, log: silent, abortOnFailure: false,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.results[0].status, 'UNREACHABLE');
+});
+
+test('rollout: a slow node that never reports the SHA still fails, with the node status', async () => {
+    const { fetch } = slowNode({ status: { ok: true, status: 'HEALTH_CHECK' } });
+    let clock = 0;
+    const result = await runRollout({
+        nodes: [NODES[0]], secret: SECRET, releaseId: 'rel-1', commitSha: SHA,
+        request: fetch, sleep: async () => { clock += 60_000; }, log: silent,
+        now: () => clock, nodeTimeoutMs: 120_000, abortOnFailure: false,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.results[0].status, 'TIMEOUT');
+});
+
+test('timeout classification: our client stopping is not "the node is down"', () => {
+    for (const err of [
+        Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }),
+        Object.assign(new Error('aborted'), { name: 'AbortError' }),
+        new Error('operation was aborted'),
+        new Error('socket timed out'),
+        new Error('ECONNABORTED'),
+    ]) {
+        assert.equal(isTimeoutError(err), true, err.message);
+    }
+    for (const err of [null, new Error('connect ECONNREFUSED'), new Error('getaddrinfo ENOTFOUND')]) {
+        assert.equal(isTimeoutError(err), false, err && err.message);
+    }
 });

@@ -957,6 +957,33 @@ must have the *other* required reviewer approve (dispatch as a non-reviewer so
 the run actually waits), or turn off **Allow administrators to bypass** on the
 `Production` environment. `--require-review` forces the strict check for one run.
 
+### `/deploy` is the one long request — 120 s, not 15 s
+
+The node verifies the release against GitHub, fetches and checks out the commit
+and runs its preflight **before** it answers `POST /deploy`. On r33 that took
+**20.6 s** on sn1, and the driver's 15 s request timeout cut it off — so the log
+said `sn1: unreachable (aborted due to timeout)` and the rollout aborted while sn1
+was still staging (it then answered `202 RESTART_REQUIRED` twenty seconds later).
+
+* the deploy call now has `DEPLOY_REQUEST_TIMEOUT_MS` (default **120000**); the
+  status probes keep 15 s;
+* a client-side timeout is classified as "still staging", never as unreachable:
+  the stage falls through to the health wait, where the node's own status decides.
+  A genuinely dead node still fails at `DEPLOY_NODE_TIMEOUT_MS` (5 min).
+
+A node that answers `202 RESTART_REQUIRED` staged the files but has no restart
+mechanism. On a host panel that starts the process directly (`node index.js`)
+neither exists, so set **one** of:
+
+* the panel's start command to `npm start` (the `start-bot.js` launcher — the
+  documented start path), or
+* `DEPLOYMENT_RESTART_COMMAND` in the panel's environment (no start-command
+  change), e.g. a call to the panel's restart hook.
+
+`deploy-control probe` now prints each node's running `build=<sha12>` and
+`policy=…`, so a fleet on an older commit than the workflow is visible before an
+approval rather than inferred from a 409.
+
 ### The approval self-heals one abandoned rollout (workflow)
 
 Step 12 no longer stops the run on the first refusal. The script:

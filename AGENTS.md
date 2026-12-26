@@ -103,6 +103,16 @@ account (`deploy_approval_unattributed`) and no entry
 node env) restores the strict refusal (`deploy_approval_bypassed`);
 `--require-review` does it for one run.
 
+**`/deploy` answers after git, not instantly.** The node verifies + fetches +
+checks out before responding (r33: 20.6 s on sn1), so `deploy-rollout.js` gives
+that one call `DEPLOY_REQUEST_TIMEOUT_MS` (120 s; probes stay 15 s) and treats a
+client-side timeout as **still staging** (`isTimeoutError`), falling through to the
+health wait instead of `UNREACHABLE` + abort. A node with no restart mechanism
+answers `202 RESTART_REQUIRED` (`restart: unavailable`) — fix it with `npm start`
+as the panel start command or `DEPLOYMENT_RESTART_COMMAND`, never by faking
+`DEPLOYED`. `deploy-control probe` prints `build=<sha12> policy=<approvalPolicy>`
+per node. Tests: `tests/deploymentRollout.test.js`.
+
 **Step 12 self-heals one abandoned rollout.** On a refused approval the deploy job
 now prints `deploy-control fleet-state` (log-visible: active rollout, state row,
 lock, node rows), then runs `abort --only-if-stale` and retries the SAME verified
