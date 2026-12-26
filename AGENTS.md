@@ -23,6 +23,80 @@ Three nodes (SN1/SN2/SN3) serve 12 shards **simultaneously**; ownership lives in
   && …`, the standby monitor and gateway watchdog are not started, and
   `startShardHeartbeatLoop` (no lease) is used. Don't wire the old takeover path
   back in — scenario G in `tests/shardFailover.test.js` asserts the guards.
+## A node that stops serving must not go dark (SN3 restarts)
+
+A cluster kept "stopping" while its peers stayed up. Measured
+(`/api/status/detailed`, 2026-12-26): sn1 owned `[0,3,6]` with 46 413 s uptime,
+sn2 `[1,4,7]` with 132 987 s, **sn3 `[2,5]` with 128 s** — the node with the
+smallest share (2/8 shards, 15 guilds, lowest RSS) was the one restarting, so
+load was never the explanation. The fleet could not say *why*, because:
+
+- **Serving is not ownership.** A node can be alive, logged in and holding zero
+  shards: `gatewayWatchdog` releases ALL of them after `gatewayLostTimeoutMs`
+  without a READY shard, ownership can be unverifiable for a lease, or the plan
+  hands every shard to a peer. After login the standby keep-alive is **cleared**
+  (the gateway socket is the liveness guarantee), so that state had no liveness
+  and no record — the 2026-12-25 "Degraded performance on Cluster 3" window ran
+  8 h 25 m that way.
+- **No CPU, no lag.** `monitorPulse.buildPulse()` published `cpuPercent: null`
+  unless the caller injected a sampler, and `getNodePulses()` never mapped it
+  back, so every node's CPU row was empty and an event-loop stall was invisible.
+- **No lifecycle record.** `bot_node_status` holds only the newest heartbeat, so
+  a restart overwrote the previous process's load, and a graceful `stepDown`
+  (`process.exit(0)` — which a panel reports as "crashed") left no trace.
+
+What is guaranteed now:
+
+- `utils/sharding/runtime.js` tracks `serving` (`currentShards.length > 0`,
+  separate from owned/READY), exposes `serving`/`idleReason`/`idleForMs` in
+  `telemetry()`, and calls a single `setServingHook` **once per transition**
+  (claim, gateway-lost release, unverifiable-ownership drop, reconcile, release).
+- `index.js` `wireShardServingHook()` (registered before the boot claim) arms
+  `standbyKeepAlive` the moment the node serves nothing and clears it when
+  serving resumes — the reconcile loop re-claims, the keep-alive keeps the
+  process alive, and the node logs "do not restart this node".
+- `utils/processMetrics.js` publishes real `cpuPercent` + `eventLoopLagMs`
+  (unref'd sampler, ≥1 s CPU window, several samplers never interfere because
+  `cpuUsage(prev)` takes a base). `monitorDb` persists them inside the existing
+  `detail` JSONB and maps them back — write-only telemetry is how CPU stayed null.
+- `utils/nodeLifecycle.js` writes `node_boot` / `node_exit` / `node_idle` /
+  `node_serving` into `bot_shard_events` (NULL `shard_id`, **no schema
+  change**; visible publicly in `/api/status` `shardEvents`). Interpret:
+  `node_exit` present = deliberate stop (signal/step-down); absent = killed
+  (panel OOM/CPU) — the following `node_boot` carries `gapSinceLastPulseMs` and
+  the last CPU/RAM, so a hard kill still explains itself.
+- Writes are bounded (2 s) and skipped entirely when `SEASON_DATABASE_URL`
+  is unset, so diagnostics can never delay a shutdown or fail a boot.
+
+Tests: `tests/nodeServingLiveness.test.js` (9) — the gateway-lost release
+reports `serving:false`/`reason:'gateway_lost'` with one hook call, recovery
+flips it back, the keep-alive wiring + boot/exit records, real CPU/lag in the
+pulse, the persist+read-back pair, bounded lifecycle writes, unref'd metrics,
+and the shipped 8-shard plan `{0,3,6}/{1,4,7}/{2,5}`.
+
+## A run pins its workflow definition (deploy 401/MODULE_NOT_FOUND)
+
+GitHub pins a run to the workflow file at its **head SHA**. Run `51813843063` was
+dispatched `2026-12-25T16:22Z` at `274cf3ac` (95 min before the DEPLOYMENT job
+was reordered to check out first) and approved the next morning — so it executed
+the OLD step order on the empty runner workspace and died with
+`Cannot find module .../scripts/release-approval.js`. **Re-running cannot fix it;
+only a new dispatch can.** `scripts/validate-deployment-config.js`
+`validateJobCheckoutOrder()` now fails when any job runs `node scripts/...`
+before `actions/checkout`, and RELEASE runs that validator before tagging, so a
+commit whose definition would be undeployable cannot produce a release at all.
+Remediation: `gh workflow run release-deploy.yml --ref main -f commit_sha=$(git
+rev-parse origin/main)` (see `docs/DEPLOYMENT.md`).
+
+**`deploy_approval_bypassed` ≠ missing approval.** `Production` requires the
+reviewers with `prevent_self_review: true` *and* `can_admins_bypass: true`, so a
+run dispatched by a required reviewer can never be approved by that reviewer —
+GitHub skips the gate instead and records `{state:'skipped', submitted_at:null}`.
+`verifyDeployApproval` now returns that distinct reason (never an approval), and
+`scripts/release-approval.js` `explain()` says what to change. Handle
+`skipped`, `rejected` and "no entries" separately — collapsing them is what sent
+the operator looking for a review that had been bypassed.
+
 ## Deployment — manual approval + SN1/SN2/SN3 rollout
 
 Releases are **prepared automatically** and **deployed manually**. Full operator

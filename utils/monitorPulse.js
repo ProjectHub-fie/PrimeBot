@@ -23,6 +23,7 @@
  */
 
 const { resolveNodeIdentity } = require('./nodeIdentity');
+const processMetrics = require('./processMetrics');
 
 const STARTED_AT = new Date();
 
@@ -105,7 +106,10 @@ function buildPulse(client, opts = {}) {
         shardReadyIds,
         timing,
         guildCount: clientObj.guilds?.cache?.size ?? null,
-        cpuPercent: typeof opts.cpuPercent === 'function' ? opts.cpuPercent() : null,
+        // Real load, not null: a panel kills a container for CPU starvation, and
+        // the pulse is the only record of that which survives the restart.
+        cpuPercent: typeof opts.cpuPercent === 'function' ? opts.cpuPercent() : processMetrics.cpuPercent(),
+        eventLoopLagMs: typeof opts.eventLoopLag === 'function' ? opts.eventLoopLag() : processMetrics.eventLoopLagMs(),
         pid: process.pid,
         startedAt: STARTED_AT,
         resource: {
@@ -134,6 +138,7 @@ function buildPulse(client, opts = {}) {
 // heartbeats every 30s (a failover guarantee), so Neon is kept awake regardless
 // and backing the pulse off would buy nothing but blind spots.
 const PULSE_INTERVAL_MS = parseInt(process.env.MONITOR_PULSE_INTERVAL_MS, 10) || 30000;
+processMetrics.startLagSampler();
 let pulseTimer = null;
 let pulseClient = null;
 

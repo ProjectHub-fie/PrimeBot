@@ -244,6 +244,7 @@ async function upsertNodePulse(pulse) {
         shardsTotal = 0, shardsReady = 0, shardsActive = 0,
         pid = null, startedAt = null, resource = null, detail = null,
         shardIds = null, shardReadyIds = null, timing = null,
+        cpuPercent = null, eventLoopLagMs = null,
     } = pulse;
     // Shard ownership/readiness and the effective timing are diagnostics, so
     // they ride the existing `detail` JSONB column (no extra schema for the
@@ -253,6 +254,10 @@ async function upsertNodePulse(pulse) {
         ...(Array.isArray(shardIds) ? { shardIds } : {}),
         ...(Array.isArray(shardReadyIds) ? { shardReadyIds } : {}),
         ...(timing ? { timing } : {}),
+        // Load diagnostics ride the same JSONB column: `resource` predates CPU
+        // reporting and the table must not gain a column for a diagnostic.
+        ...(cpuPercent == null ? {} : { cpuPercent }),
+        ...(eventLoopLagMs == null ? {} : { eventLoopLagMs }),
     };
     // A node's identity is its stable node_id (falling back to node_name).
     // Writing the same id from every node is what collapsed the fleet into a
@@ -305,6 +310,11 @@ async function getNodePulses() {
         shardIds: Array.isArray(r.detail && r.detail.shardIds) ? r.detail.shardIds : null,
         shardReadyIds: Array.isArray(r.detail && r.detail.shardReadyIds) ? r.detail.shardReadyIds : null,
         timing: (r.detail && r.detail.timing) || null,
+        // CPU / event-loop lag were written into `detail` (see upsertNodePulse).
+        // Without this mapping the status worker read `undefined` and the board
+        // showed an empty CPU row for every node.
+        cpuPercent: r.detail && r.detail.cpuPercent != null ? Number(r.detail.cpuPercent) : null,
+        eventLoopLagMs: r.detail && r.detail.eventLoopLagMs != null ? Number(r.detail.eventLoopLagMs) : null,
         pid: r.pid != null ? Number(r.pid) : null,
         startedAt: r.started_at,
         resource: r.resource || null,

@@ -896,6 +896,33 @@ before it tags and registers — so a commit whose definition would be
 undeployable can no longer produce a release at all. It can only still be seen
 on releases prepared before the check existed.
 
+### A bypassed gate is not an approval (`deploy_approval_bypassed`)
+
+`Production` requires reviewers with `prevent_self_review: true`, and
+`can_admins_bypass` is on. If the person who **dispatches** the run is one of
+those reviewers, GitHub will not let them approve their own run — and because an
+administrator may bypass the wait, the deployment proceeds anyway and the review
+history records a single entry:
+
+```json
+{ "state": "skipped", "submitted_at": null, "user": { "login": "rajyv13" } }
+```
+
+The verifier accepts only `state: "approved"`, so the run fails with
+`deploy_approval_bypassed` (it used to say `deploy_approval_missing`, which sent
+operators hunting for a review that GitHub had already skipped). Nobody reviewed
+that run, so it must not deploy — the gate exists precisely so the dispatcher
+cannot authorize their own release.
+
+Fix it one of three ways:
+
+* have the **other** required reviewer approve (dispatch as anyone who is not a
+  required reviewer, so the run actually waits), or
+* turn off **Allow administrators to bypass** on the `Production` environment
+  (Settings → Environments → Production), or
+* dispatch and approve with two different accounts.
+
+
 ---
 
 ## 5. Bootstrapping a fleet that predates the control endpoints
