@@ -137,7 +137,7 @@ test('the real fetch wrapper reports success and failure statuses', async () => 
     const events = [];
     const realFetch = global.fetch;
 
-    global.fetch = async () => ({ ok: false, status: 403, json: async () => ({}) });
+    global.fetch = async () => ({ ok: false, status: 403, text: async () => '{}' });
     try {
         const denied = await githubJson('/repos/o/r', TOKEN, { diag: e => events.push(e), check: 'probe' });
         assert.equal(denied.status, 403);
@@ -183,6 +183,7 @@ function fakeStore() {
         },
         async getRelease() { return null; },
         async getState() { return { releaseId: null }; },
+        async updateState() {},
         async getNode() { return null; },
         async audit() {},
     };
@@ -243,7 +244,7 @@ test('a registration without a token logs the missing token and the node', async
         assert.equal(payload.reason, 'github_token_unconfigured');
 
         const text = logger.lines.map(l => l.text).join('\n');
-        assert.match(text, /github verification release_tag: no token configured on this node/);
+        assert.match(text, /"stage":"github_verification","check":"release_tag","ok":false,"tokenConfigured":false/);
         assert.match(text, /\[DEPLOY\] sn1:/);
         assert.match(text, /token MISSING/);
     });
@@ -266,8 +267,8 @@ test('a successful GitHub check is logged with its status only', async () => {
             body,
         });
         const text = logger.lines.map(l => l.text).join('\n');
-        assert.match(text, /github verification release_tag: ok \(status 200\)/);
-        assert.match(text, /github verification release_run: ok \(status 200\)/);
+        assert.match(text, /"stage":"github_verification","check":"release_tag","ok":true,"status":200/);
+        assert.match(text, /"stage":"github_verification","check":"release_run","ok":true,"status":200/);
         assert.ok(!text.includes(TOKEN));
     });
 });

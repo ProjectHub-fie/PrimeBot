@@ -16,6 +16,7 @@ const { promisify } = require('node:util');
 
 const run = promisify(execFile);
 const { verifyRequest } = require('../utils/deployment/auth');
+const { post } = require('../scripts/deploy-control');
 const CONTROL = path.join(__dirname, '..', 'scripts', 'deploy-control.js');
 const SECRET = 's'.repeat(40);
 const RELEASE = 'abcdef123456-r7';
@@ -307,6 +308,41 @@ test('every host being unreachable is a hard failure, never a silent skip', asyn
     assert.match(out.stderr, /no control host accepted the registration/);
     assert.match(out.stderr, /127\.0\.0\.1:1/);
     assert.match(out.stderr, /127\.0\.0\.1:2/);
+    assert.match(out.stdout, /"stage":"release_registration"/);
+    assert.match(out.stdout, /"code":"ECONNREFUSED"/);
+    assert.match(out.stdout, /"retryCount":2/);
+    assert.match(out.stderr, /attempts=3/);
+});
+
+test('registration client retries and reports network timeouts without exposing credentials', async () => {
+    const originalFetch = global.fetch;
+    const originalLog = console.log;
+    const lines = [];
+    let calls = 0;
+    global.fetch = async () => {
+        calls += 1;
+        const error = new Error('request timed out');
+        error.name = 'TimeoutError';
+        error.cause = Object.assign(new Error(`connect timeout for ${SECRET}`), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+        throw error;
+    };
+    console.log = (line) => lines.push(String(line));
+    try {
+        const result = await post('https://receiver.example/deploy/prepare', {}, SECRET, {
+            soft: true, retries: 1, stage: 'release_registration',
+        });
+        assert.equal(result.timedOut, true);
+        assert.equal(result.timeoutMs, 20_000);
+        assert.equal(result.retryCount, 1);
+        assert.equal(calls, 2);
+        const output = lines.join('\n');
+        assert.match(output, /UND_ERR_CONNECT_TIMEOUT/);
+        assert.match(output, /"final":true/);
+        assert.equal(output.includes(SECRET), false);
+    } finally {
+        global.fetch = originalFetch;
+        console.log = originalLog;
+    }
 });
 
 test('a real rejection from one host is not retried on another', async () => {

@@ -299,6 +299,22 @@ test('the environment approval records the actor GitHub verified, not the payloa
     } finally { await h.close(); }
 });
 
+test('rollout re-verifies stored CI evidence, never its in-progress release run id', async () => {
+    const h = await harness();
+    try {
+        assert.equal((await h.prepare({ runId: 9001 })).status, 200);
+        assert.equal((await h.approve({})).status, 200);
+        const deploy = await h.deploy({ workflowRunId: 9001 });
+
+        assert.equal(deploy.status, 202);
+        assert.equal(h.verifications.length, 2);
+        assert.equal(h.verifications[0].workflowRunId, 4242, 'registration pins the completed CI evidence');
+        assert.equal(h.verifications[1].workflowRunId, 4242, 'rollout rechecks the pinned evidence');
+        assert.deepEqual(h.verifications[1].workflowFile, ['primebot-tests.yml']);
+        assert.notEqual(h.verifications[1].workflowRunId, 9001, 'release-deploy.yml cannot verify itself');
+    } finally { await h.close(); }
+});
+
 test('an approval GitHub never recorded is rejected', async () => {
     const h = await harness({ approval: { ok: false, reason: 'deploy_approval_missing' } });
     try {

@@ -55,12 +55,21 @@ if (SHARDING_ENABLED) {
     );
     shardRuntime.checkStore().then((check) => {
         if (check.ok) console.log(`[SHARD] Shard store ready (bot_shard_assignment)${check.store ? ` via ${check.store}` : ''}.`);
-        else console.error(
-            `[SHARD] Shard store UNAVAILABLE: ${check.error || check.reason}${check.store ? ` (store: ${check.store})` : ''} — `
-            + (SHARD_FAIL_OPEN
-                ? 'SHARD_FAIL_OPEN is set, so the primary will serve every shard itself.'
-                : 'this node will not claim shards; set SHARD_FAIL_OPEN=true on the primary only if you accept duplicate sessions.'),
-        );
+        else {
+            console.error(
+                `[SHARD] Shard store UNAVAILABLE: ${check.error || check.reason}${check.store ? ` (store: ${check.store})` : ''}. `
+                + `${check.impact || 'This node will not claim shards until the registry is reachable.'} `
+                + `Retry interval: ${check.retryIntervalMs ? `${Math.round(check.retryIntervalMs / 1000)}s` : 'next shard operation'}.`,
+            );
+            if (check.diagnostics) {
+                console.error(`[SHARD] Store connection diagnostics: ${JSON.stringify(check.diagnostics)}`);
+            }
+            if (SHARD_FAIL_OPEN) {
+                console.error('[SHARD] SHARD_FAIL_OPEN is explicitly set; the primary will serve every shard while the store is unavailable.');
+            } else {
+                console.error('[SHARD] Fail-open is disabled. Do not enable it automatically; investigate SEASON_DATABASE_URL reachability and credentials.');
+            }
+        }
     }).catch(() => {});
 } else if (shardRuntime.enabled) {
     // SHARD_MODE=static with SHARD_COUNT set: still single-active. The node that

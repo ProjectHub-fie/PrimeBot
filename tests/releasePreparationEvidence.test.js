@@ -24,6 +24,7 @@ const path = require('node:path');
 
 const {
     verifyReleaseRun, resolveVerificationRun, workflowMatcher, DEFAULT_VERIFICATION_WORKFLOWS,
+    githubJson,
 } = require('../utils/deployment/releaseVerifier');
 const { createDeploymentReceiver } = require('../utils/deployment/receiver');
 const { resolveDeploymentConfig } = require('../utils/deployment/config');
@@ -136,6 +137,88 @@ test('a run of a workflow the node does not allow is refused', async () => {
     });
     assert.equal(res.ok, false);
     assert.equal(res.reason, 'workflow_run_wrong_workflow');
+});
+
+test('the current release workflow cannot serve as evidence, even while it is in progress', async () => {
+    const res = await verifyReleaseRun({
+        repo: REPO, token: 't', workflowRunId: 1007, commitSha: SHA,
+        api: apiStub([run({
+            id: 1007, path: '.github/workflows/release-deploy.yml',
+            status: 'in_progress', conclusion: null,
+        })]),
+        workflowFile: ['release-deploy.yml'],
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'workflow_run_wrong_workflow');
+    assert.equal(res.run.status, 'in_progress');
+});
+
+test('missing repository or workflow metadata is not accepted as evidence', async () => {
+    const missingRepository = await verifyReleaseRun({
+        repo: REPO, token: 't', workflowRunId: 1008, commitSha: SHA,
+        api: apiStub([run({ id: 1008, repository: null })]),
+    });
+    assert.equal(missingRepository.reason, 'workflow_run_repository_missing');
+
+    const missingWorkflow = await verifyReleaseRun({
+        repo: REPO, token: 't', workflowRunId: 1009, commitSha: SHA,
+        api: apiStub([run({ id: 1009, path: null })]),
+    });
+    assert.equal(missingWorkflow.reason, 'workflow_run_workflow_missing');
+});
+
+test('GitHub verification emits sanitized request and decision diagnostics', async () => {
+    const events = [];
+    const api = apiStub([run()]);
+    const result = await verifyReleaseRun({
+        repo: REPO, token: 'private-token-value', workflowRunId: 1001, commitSha: SHA,
+        api, diag: (event) => events.push(event),
+    });
+    assert.equal(result.ok, true);
+    const decision = events.find((event) => event.type === 'github_verification_decision');
+    assert.equal(decision.decision, 'accept');
+    assert.equal(decision.expectedSha, SHA);
+    assert.equal(decision.actual.headSha, SHA);
+    assert.equal(JSON.stringify(events).includes('private-token-value'), false);
+});
+
+test('GitHub HTTP diagnostics include bounded response/error context without the token', async () => {
+    const originalFetch = global.fetch;
+    try {
+        const events = [];
+        global.fetch = async (_url, init) => {
+            assert.equal(init.method, 'GET');
+            return new Response('{"message":"private-token-value was rejected"}', { status: 403 });
+        };
+        const denied = await githubJson('/repos/ProjectHub-fie/PrimeBot/actions/runs/10', 'private-token-value', {
+            diag: (event) => events.push(event), check: 'release_run',
+        });
+        assert.equal(denied.status, 403);
+        assert.equal(events[0].endpointHost, 'api.github.com');
+        assert.equal(events[0].method, 'GET');
+        assert.ok(events[0].durationMs >= 0);
+        assert.match(events[0].responseBody, /\[REDACTED\]/);
+        assert.equal(JSON.stringify(events).includes('private-token-value'), false);
+
+        global.fetch = async (_url, init) => new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+                const error = new Error('operation aborted');
+                error.name = 'AbortError';
+                error.cause = Object.assign(new Error('socket timeout'), { code: 'ETIMEDOUT' });
+                reject(error);
+            }, { once: true });
+        });
+        const failures = [];
+        const timedOut = await githubJson('/repos/ProjectHub-fie/PrimeBot/actions/runs/11', 'private-token-value', {
+            diag: (event) => failures.push(event), check: 'release_run', timeoutMs: 5,
+        });
+        assert.equal(timedOut.timedOut, true);
+        assert.equal(failures[0].error.code, 'ETIMEDOUT');
+        assert.equal(failures[0].error.timeoutMs, 5);
+        assert.equal(failures[0].error.timedOut, true);
+    } finally {
+        global.fetch = originalFetch;
+    }
 });
 
 // ── 2. resolveVerificationRun: choose the evidence safely ────────────────
@@ -276,7 +359,7 @@ test('a run of another workflow is never CI evidence, whatever the endpoint retu
     const api = apiStub([run({ id: 8100, path: '.github/workflows/release-deploy.yml' })]);
     const res = await resolveVerificationRun({ repo: REPO, token: 't', commitSha: SHA, api, waitMs: 0 });
     assert.equal(res.ok, false);
-    assert.equal(res.reason, 'no_verification_run_for_sha');
+    assert.equal(res.reason, 'workflow_run_wrong_workflow');
 });
 
 // ── 3. The receiver: evidence in, provenance recorded ────────────────────
@@ -407,11 +490,11 @@ test('the evidence workflow allowlist is the CI workflow only', () => {
         DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1', DEPLOYMENT_WEBHOOK_SECRET: 'x'.repeat(24),
         DEPLOYMENT_VERIFICATION_WORKFLOWS: 'a.yml, b.yml',
     });
-    assert.deepEqual(overridden.verificationWorkflows, ['a.yml', 'b.yml']);
-    // …but the release workflow is dropped from any list it is named in.
+    assert.deepEqual(overridden.verificationWorkflows, ['primebot-tests.yml']);
+    // Runtime configuration cannot widen the evidence policy.
     assert.deepEqual(resolveDeploymentConfig({
         DEPLOYMENT_ENABLED: 'true', NODE_ROLE: 'sn1', DEPLOYMENT_WEBHOOK_SECRET: 'x'.repeat(24),
-        DEPLOYMENT_VERIFICATION_WORKFLOWS: 'release-deploy.yml,primebot-tests.yml',
+        DEPLOYMENT_VERIFICATION_WORKFLOWS: 'release-deploy.yml,other.yml',
     }).verificationWorkflows, ['primebot-tests.yml']);
     assert.equal(workflowMatcher(['a.yml'])('.github/workflows/a.yml'), true);
     assert.equal(workflowMatcher(['a.yml'])('.github/workflows/b.yml'), false);

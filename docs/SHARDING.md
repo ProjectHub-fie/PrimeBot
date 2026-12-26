@@ -204,11 +204,16 @@ so it is never silent.
 ### `[SHARD] Shard store UNAVAILABLE`
 
 The boot probe reports the registry it actually reached, so the line is now
-specific:
+specific. For a PostgreSQL timeout it also prints a credential-free connection
+diagnostic: selected URL source (`SEASON_DATABASE_URL`, fallback, or
+`DATABASE_URL`), host/port/database, SSL enabled, `connectionTimeoutMillis`, and
+pool gauges. It never prints the connection string, username, password, or query
+parameters.
 
 ```
 [SHARD] Shard store ready (bot_shard_assignment) via PostgresShardStore{claim,ensureTables,listNodes,...}.
-[SHARD] Shard store UNAVAILABLE: ECONNREFUSED 5432 (store: PostgresShardStore{...}) — this node will not claim shards; ...
+[SHARD] Shard store UNAVAILABLE: Connection terminated due to connection timeout ... Retry interval: 30s.
+[SHARD] Store connection diagnostics: {"source":"SEASON_DATABASE_URL","configured":true,"endpoint":{"host":"...","port":5432,"database":"...","ssl":true},"connectionTimeoutMs":10000,"pool":{"total":0,"idle":0,"waiting":0}}
 [SHARD] Shard store UNAVAILABLE: shard store exposes neither ensureTables() nor listNodes() (store: Object{}) — ...
 ```
 
@@ -216,6 +221,17 @@ The third form means the injected store object is not a shard store at all —
 a wiring bug, not a database problem. A line ending in `is not a function` is
 never a database failure: it means the probe called a method the store does not
 have, which is what produced the original false alarm.
+
+The PostgreSQL shard store uses the shared `createPool` factory and
+`DB_POOL_CONNECTION_TIMEOUT_MS` (default 10 seconds). A failed schema bootstrap
+clears its memoized promise, so the next store operation retries. In
+active-active mode a failed registry read/claim fails closed: no new shards are
+claimed and handovers pause; a standby retries at its shard-heartbeat cadence.
+An owner retains only its last verified shards during a transient outage and
+drops them after the ownership-verification lease if the registry remains
+unavailable. Do not turn on `SHARD_FAIL_OPEN` as an automatic recovery action:
+that can create duplicate gateway sessions. Restore database connectivity and
+let the existing claims/reconcile loop recover.
 
 ## 6. Capacity
 
