@@ -13,7 +13,7 @@
  * different epoch (or a different owner) must stop processing that shard.
  */
 
-const { seasonPool } = require('../../server/seasonDb');
+const { seasonPool, seasonPoolDiagnostics } = require('../../server/seasonDb');
 
 const DDL = [
     `CREATE TABLE IF NOT EXISTS bot_shard_assignment (
@@ -105,6 +105,13 @@ function toNum(value) {
 }
 
 class PostgresShardStore {
+    diagnostics() {
+        return {
+            database: seasonPoolDiagnostics(),
+            retry: 'schema bootstrap retries on the next store operation after a failure',
+        };
+    }
+
     /**
      * Schema bootstrap on the instance, so callers have one contract. It is the
      * same memoised module-level DDL every other method already awaits, so an

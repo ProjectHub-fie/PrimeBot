@@ -398,6 +398,25 @@ for not repeating the id; a **first** registration still requires it. Omitting i
 used to fail *after* approval with `release_not_verified —
 workflow_run_id_missing`. Regression tests:
 `tests/verificationRunAutoResolve.test.js`.
+
+**The node re-checks stored CI evidence during rollout.** The `/deploy` request
+also carries the currently executing `release-deploy.yml` run id for provenance.
+The receiver must use only the evidence id stored on the READY release, and
+require `primebot-tests.yml`, the exact repository, exact commit, `completed`,
+and `success`. Treating the rollout's `workflowRunId` as evidence reproduces
+`workflow_run_not_successful:in_progress` after approval. Runtime configuration
+cannot widen the allowlist beyond `primebot-tests.yml`.
+
+**Request diagnostics.** The control client and receiver emit structured
+`deploy-control: diagnostic` / `[DEPLOY]` JSON lines for registration and
+verification, including endpoint host, method, stage, duration, response status
+and bounded response body, run identity, SHA comparison, decision, retry count,
+and network/timeout cause. Tokens, signatures, authorization headers,
+connection strings and secret values are excluded. Failed GitHub Actions
+requests are also added to `GITHUB_STEP_SUMMARY`. Registration retries network
+errors/timeouts twice per host with a fresh request signature; a verification
+rejection is never retried as a success.
+
 **CI evidence is the release-critical suite, not the full suite.**
 `primebot-tests.yml` (the filename is load-bearing — it is the evidence
 workflow) runs two suites:
@@ -1134,6 +1153,9 @@ workflow, and every behaviour on a host without `DEPLOYMENT_ENABLED`.
 | `approval_required` | No verified approval recorded for this release | Approve the `production` environment on the run; DEPLOYMENT records it. |
 | `approval_not_verified` | GitHub has no approval for that deployment run, or the token lacks `actions: read` | Approve the `production` environment for THIS run; check `DEPLOYMENT_GITHUB_TOKEN`. |
 | `release_not_verified` | Prepare run not successful, or run/SHA mismatch | Deploy the release id from the successful run's summary. |
+| `workflow_run_not_successful:in_progress` during rollout | An old receiver checked the active `release-deploy.yml` run instead of stored CI evidence, or the stored CI run is still running | Ensure RELEASE resolved `primebot-tests.yml` to `completed/success`; update and restart the receiver on SN1, SN2 and SN3 so `/deploy` re-verifies the stored CI run. Do not use the release run as CI evidence. |
+| `workflow_run_wrong_workflow`, `workflow_run_wrong_repository`, or `workflow_run_sha_mismatch` | GitHub run metadata does not match the enforced CI evidence policy | Check the structured `[DEPLOY]` decision and expected/actual fields. Only `ProjectHub-fie/PrimeBot`'s `primebot-tests.yml` run for the exact target SHA is valid. |
+| `no control host accepted the registration` / `fetch failed` | The Actions runner could not reach any receiver, or the receiver did not answer before timeout | Read the structured attempt records for endpoint host, `cause.code`, `timedOut`, and retry count. Confirm the public receiver URL/port and host availability, then retry registration. A network failure is not evidence that registration succeeded. |
 | `deployment_lock_held` | Another rollout is running, or a runner died mid-stage and the lock has not expired | Wait for expiry (`DEPLOYMENT_LOCK_TTL_MS`) or let the failed stage's `/deploy/abort` release it, then re-run. |
 | `dirty_checkout` | Local edits on the host | Commit/stash them, or set `DEPLOYMENT_ALLOW_DIRTY=true` deliberately. |
 | `restart_command_unconfigured` | No `DEPLOYMENT_RESTART_COMMAND` | Restart the host manually; the panel shows `RESTART_REQUIRED`. |

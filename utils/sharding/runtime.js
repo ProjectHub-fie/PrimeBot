@@ -422,19 +422,28 @@ function createShardRuntime({
     async function checkStore() {
         if (!enabled) return { ok: false, reason: 'disabled' };
         if (config.isStatic) return { ok: true, reason: 'static' };
+        const diagnostics = typeof shardStore.diagnostics === 'function' ? shardStore.diagnostics() : null;
         const probe = storeProbe();
         if (!probe) {
             return {
                 ok: false,
                 reason: 'store_has_no_probe',
                 error: `shard store exposes neither ensureTables() nor listNodes() (store: ${describeStore()})`,
+                diagnostics,
             };
         }
         try {
             await probe();
-            return { ok: true, store: describeStore() };
+            return { ok: true, store: describeStore(), diagnostics };
         } catch (err) {
-            return { ok: false, error: err.message, store: describeStore() };
+            return {
+                ok: false,
+                error: err.message,
+                store: describeStore(),
+                diagnostics,
+                retryIntervalMs: Math.max(5000, config.heartbeatMs),
+                impact: 'ownership reads and claims fail closed; the standby loop retries; handovers pause until the registry is reachable',
+            };
         }
     }
 
@@ -757,7 +766,12 @@ function createShardRuntime({
             };
             return lastReconcile;
         } catch (err) {
-            logger.error('[SHARD] reconcile failed:', err.message);
+            const diagnostics = typeof shardStore.diagnostics === 'function' ? shardStore.diagnostics() : null;
+            logger.error('[SHARD] reconcile failed:', JSON.stringify({
+                error: err.message,
+                diagnostics,
+                impact: 'no new ownership can be claimed; current verified shards are retained only within the ownership-verification lease',
+            }));
             return lastReconcile;
         } finally {
             reconciling = false;

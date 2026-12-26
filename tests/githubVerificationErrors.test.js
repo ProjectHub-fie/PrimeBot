@@ -84,7 +84,7 @@ function run(overrides = {}) {
 }
 
 const resolve = (api, extra = {}) => resolveVerificationRun({
-    repo: REPO, token: 'token', commitSha: SHA, workflowFiles: ['a.yml', 'b.yml'], api, waitMs: 0, ...extra,
+    repo: REPO, token: 'token', commitSha: SHA, workflowFiles: ['primebot-tests.yml'], api, waitMs: 0, ...extra,
 });
 
 // ── The hint source ──────────────────────────────────────────────────────
@@ -175,23 +175,21 @@ test('a 404 for a workflow this repo does not have does not fail the resolution'
     assert.equal(res.reason, 'no_verification_run_for_sha');
 });
 
-test('a 403 on one workflow wins over partial data from another', async () => {
+test('a 403 from the sole CI workflow is reported as a permission failure', async () => {
     const res = await resolve(perWorkflow({
-        'a.yml': { status: 403 },
-        'b.yml': { status: 200, runs: [] },
+        'primebot-tests.yml': { status: 403 },
     }));
     assert.equal(res.reason, 'github_verification_unavailable:403');
-    assert.match(res.detail, /a\.yml/);
+    assert.match(res.detail, /primebot-tests\.yml/);
 });
 
-test('a 403 on one workflow does not hide a real success from another', async () => {
+test('extra configured workflows cannot override a failure from the sole CI workflow', async () => {
     const res = await resolve(perWorkflow({
-        'a.yml': { status: 403 },
+        'primebot-tests.yml': { status: 403 },
         'b.yml': { status: 200, runs: [run({ id: 6001 })] },
-    }));
-    // A usable run was found, so there is nothing to complain about.
-    assert.equal(res.ok, true);
-    assert.equal(res.runId, 6001);
+    }), { workflowFiles: ['primebot-tests.yml', 'b.yml'] });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'github_verification_unavailable:403');
 });
 
 // ── The genuine "no run" case ────────────────────────────────────────────
@@ -226,7 +224,7 @@ test('a completed successful run resolves', async () => {
     const res = await resolve(respondent(200, { workflow_runs: [run({ id: 6003 })] }));
     assert.equal(res.ok, true);
     assert.equal(res.runId, 6003);
-    assert.equal(res.workflow, 'a.yml');
+    assert.equal(res.workflow, 'primebot-tests.yml');
 });
 
 test('a failed run is not a success and is named with its conclusion', async () => {

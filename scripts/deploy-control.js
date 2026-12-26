@@ -35,6 +35,40 @@ const {
 } = require('../utils/deployment/releaseVerifier');
 
 const TIMEOUT_MS = 20_000;
+const HTTP_DIAGNOSTICS = [];
+
+function safeDiagnosticText(value, secret) {
+    let text = String(value == null ? '' : value);
+    if (secret) text = redact(text, secret);
+    return text
+        .replace(/(https?:\/\/)[^/@\s]+@/gi, '$1[REDACTED]@')
+        .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+        .slice(0, 1200);
+}
+
+function recordHttpDiagnostic(event) {
+    const record = { timestamp: new Date().toISOString(), ...event };
+    HTTP_DIAGNOSTICS.push(record);
+    if (HTTP_DIAGNOSTICS.length > 100) HTTP_DIAGNOSTICS.shift();
+    console.log(`deploy-control: diagnostic ${JSON.stringify(record)}`);
+}
+
+function writeFailureSummary(message) {
+    const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+    if (!summaryPath || !HTTP_DIAGNOSTICS.length) return;
+    const safeMessage = String(message).replace(/`/g, '\\`');
+    const lines = [
+        '## Deployment control failure diagnostics',
+        '',
+        `Failure: ${safeMessage}`,
+        '',
+        ...HTTP_DIAGNOSTICS.map((item) => `- ${JSON.stringify(item).replace(/`/g, '\\u0060')}`),
+        '',
+    ];
+    try { fs.appendFileSync(summaryPath, `${lines.join('\n')}\n`); } catch (err) {
+        console.error(`deploy-control: could not write GITHUB_STEP_SUMMARY: ${safeDiagnosticText(err.message)}`);
+    }
+}
 
 function parseArgs(argv) {
     const args = { _: [] };
@@ -51,6 +85,7 @@ function parseArgs(argv) {
 }
 
 function fail(message, code = 1) {
+    writeFailureSummary(message);
     console.error(`deploy-control: ${message}`);
     process.exit(code);
 }
@@ -65,6 +100,11 @@ function controlUrl(raw) {
     const url = String(raw || '').trim().replace(/\/+$/, '');
     if (!url) fail('--url (or DEPLOY_CONTROL_URL) is required');
     if (!/^https?:\/\//i.test(url)) fail('--url must start with http:// or https://');
+    let parsed;
+    try { parsed = new URL(url); } catch { fail('--url is not a valid HTTP(S) URL'); }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+        fail('--url must not contain credentials, query parameters or a fragment');
+    }
     return url;
 }
 
@@ -218,14 +258,11 @@ function explainRejection(result, { secretName = 'DEPLOYMENT_CONTROL_SECRET', se
             + ' (commitSha + approvalPolicy).';
     }
     if (reason === 'workflow_run_wrong_workflow') {
-        return `${detail}\n  The run exists, is this commit, and passed — but the node only accepts a run of`
-            + ' its configured release workflow.'
-            + '\n  Old receivers verify against DEPLOYMENT_RELEASE_WORKFLOW (release-deploy.yml),'
-            + ' not the CI workflow.'
-            + '\n  Fix without a code change: set DEPLOYMENT_RELEASE_WORKFLOW=primebot-tests.yml in'
-            + ' each node environment and restart it once, or deploy the current receiver (>= r13,'
-            + ' which uses the primebot-tests.yml evidence allowlist).'
-            + '\n  Do NOT "fix" this by letting the release run verify itself.';
+        return `${detail}\n  The evidence run is not from the required primebot-tests.yml workflow.`
+            + '\n  The receiver policy is fixed to that CI workflow and cannot be widened by environment'
+            + ' configuration. Confirm RELEASE resolved the evidence run for this exact commit; if'
+            + ' the node is using an older build, update and restart it.'
+            + '\n  Do NOT let the active release-deploy.yml run verify itself.';
     }
     if (reason === 'workflow_run_id_missing') {
         return `${detail}\n  No evidence id reached the node: pass --verification-run-id (the CLI sends it'
@@ -242,30 +279,83 @@ function explainRejection(result, { secretName = 'DEPLOYMENT_CONTROL_SECRET', se
     return detail;
 }
 
-async function post(path, payload, secret, { soft = false } = {}) {
+async function post(path, payload, secret, { soft = false, retries = 0, stage = 'control_request' } = {}) {
     const body = JSON.stringify(payload);
-    // A null secret sends an unsigned request: used by `probe`, which only asks
-    // whether the route exists and must not consume a nonce or write anything.
-    const headers = secret ? signRequest({ secret, body }).headers : {};
-    let res;
-    try {
-        res = await fetch(`${path}`, {
-            method: 'POST',
-            headers: { ...headers, 'content-type': 'application/json' },
-            body,
-            signal: AbortSignal.timeout(TIMEOUT_MS),
-        });
-    } catch (err) {
-        const message = redact(err.message, secret);
-        // `soft` lets a multi-host call fall through to the next receiver
-        // instead of exiting on the first unreachable host.
-        if (soft) return { status: 0, ok: false, networkError: message };
-        fail(`request failed: ${message}`);
+    const target = new URL(path);
+    const maxAttempts = Math.max(1, Number(retries) + 1);
+    let result = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const startedAt = Date.now();
+        // A null secret sends an unsigned request: used by `probe`, which only
+        // asks whether the route exists and must not consume a nonce or write.
+        const headers = secret ? signRequest({ secret, body }).headers : {};
+        try {
+            const res = await fetch(path, {
+                method: 'POST',
+                headers: { ...headers, 'content-type': 'application/json' },
+                body,
+                signal: AbortSignal.timeout(TIMEOUT_MS),
+            });
+            const text = await res.text();
+            let parsed = null;
+            try { parsed = JSON.parse(text); } catch { /* keep the raw text */ }
+            result = {
+                status: res.status, ok: res.ok, body: parsed,
+                text: safeDiagnosticText(text, secret),
+            };
+            recordHttpDiagnostic({
+                type: 'http_request',
+                nodeName: target.hostname,
+                endpointHost: target.hostname,
+                method: 'POST',
+                endpoint: target.pathname,
+                stage,
+                durationMs: Date.now() - startedAt,
+                status: res.status,
+                responseBody: result.text,
+                retryCount: attempt - 1,
+                final: true,
+            });
+            return result;
+        } catch (err) {
+            const cause = err && err.cause;
+            const timedOut = err && (err.name === 'TimeoutError' || err.name === 'AbortError');
+            recordHttpDiagnostic({
+                type: 'http_request',
+                nodeName: target.hostname,
+                endpointHost: target.hostname,
+                method: 'POST',
+                endpoint: target.pathname,
+                stage,
+                durationMs: Date.now() - startedAt,
+                status: 0,
+                error: {
+                    name: err && err.name || 'Error',
+                    message: safeDiagnosticText(err && err.message, secret),
+                    causeName: cause && cause.name || null,
+                    causeMessage: safeDiagnosticText(cause && cause.message, secret),
+                    code: cause && cause.code || err && err.code || null,
+                    timeoutMs: TIMEOUT_MS,
+                    timedOut: Boolean(timedOut),
+                },
+                retryCount: attempt - 1,
+                final: attempt === maxAttempts,
+            });
+            result = {
+                status: 0, ok: false,
+                networkError: `${timedOut ? 'timeout' : 'network_error'}: ${safeDiagnosticText(err && err.message, secret)}`
+                    + (cause && cause.code ? ` (${cause.code})` : ''),
+                errorName: err && err.name || 'Error',
+                cause: cause && { name: cause.name, message: safeDiagnosticText(cause.message, secret), code: cause.code } || null,
+                timeoutMs: TIMEOUT_MS,
+                timedOut: Boolean(timedOut),
+                retryCount: attempt - 1,
+            };
+            if (attempt < maxAttempts) continue;
+        }
     }
-    const text = await res.text();
-    let parsed = null;
-    try { parsed = JSON.parse(text); } catch { /* keep the raw text */ }
-    return { status: res.status, ok: res.ok, body: parsed, text: redact(text, secret) };
+    if (soft) return result;
+    fail(`request failed: ${(result && result.networkError) || 'unknown network error'}`);
 }
 
 /**
@@ -702,6 +792,11 @@ async function main() {
             excludeRunIds, waitMs, pollMs, dispatch, dispatchRef,
             preferredRunId: preferredRunId || null,
             log: (line) => console.log(line),
+            diag: (event) => recordHttpDiagnostic({
+                type: 'github_api',
+                nodeName: 'github',
+                ...event,
+            }),
         });
         if (!resolved.ok) {
             if (resolved.code) console.log(`error:   ${resolved.code}`);
@@ -814,9 +909,12 @@ async function main() {
         const failures = [];
         let registered = null;
         for (const base of bases) {
-            const result = await post(`${base}/deploy/prepare`, payload, secret, { soft: true });
+            const result = await post(`${base}/deploy/prepare`, payload, secret, {
+                soft: true, retries: 2, stage: 'release_registration',
+            });
             if (result.networkError) {
-                failures.push(`${base}: ${result.networkError}`);
+                failures.push(`${base}: ${result.networkError}; attempts=${Number(result.retryCount) + 1}`
+                    + `; timeoutMs=${result.timeoutMs || TIMEOUT_MS}; cause=${JSON.stringify(result.cause || null)}`);
                 continue;
             }
             if (result.ok) {
@@ -830,9 +928,33 @@ async function main() {
             fail(`registration rejected (${result.status}): ${explainRejection(result, { secretName, secret })}`);
         }
         if (!registered) {
+            recordHttpDiagnostic({
+                type: 'registration_result',
+                stage: 'release_registration',
+                nodeName: null,
+                decision: 'reject',
+                reason: 'no_control_host_accepted',
+                retryCount: failures.length,
+                failures,
+                final: true,
+            });
             fail(`no control host accepted the registration:\n  ${failures.join('\n  ')}`);
         }
         const { base, result } = registered;
+        recordHttpDiagnostic({
+            type: 'registration_result',
+            stage: 'release_registration',
+            nodeName: new URL(base).hostname,
+            decision: 'accept',
+            reason: 'registered',
+            status: result.status,
+            releaseId,
+            expectedSha: sha,
+            actualSha: result.body.commitSha || null,
+            evidenceRunId: result.body.verificationRunId || verificationRunId || null,
+            registeringRunId: registeredByRunId,
+            final: true,
+        });
         console.log(`registered ${releaseId} as ${result.body.status} for ${sha} via ${base}`
             + ` (evidence run ${result.body.verificationRunId || verificationRunId || 'none'}`
             + `, registered by ${registeredByRunId || 'unknown'})`);
@@ -951,4 +1073,4 @@ if (require.main === module) {
     main().catch((err) => fail(err.message));
 }
 
-module.exports = { parseArgs, explainRejection };
+module.exports = { parseArgs, explainRejection, post };

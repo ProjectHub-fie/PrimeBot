@@ -82,26 +82,37 @@ function createDeploymentReceiver({
     const approvalVerifier = verifyApproval || require('./releaseVerifier').verifyDeployApproval;
     const nodeId = config.nodeId;
 
+    const redactSecrets = (value) => {
+        let text = String(value == null ? '' : value);
+        for (const secret of [config.secret, config.controlSecret, config.githubToken]) {
+            if (secret) text = redact(text, secret);
+        }
+        return text;
+    };
+    const logStructured = (event, level = 'log') => {
+        const record = {
+            timestamp: new Date().toISOString(),
+            nodeName: nodeId,
+            ...event,
+        };
+        try {
+            const line = redactSecrets(JSON.stringify(record));
+            (logger[level] || logger.log)(`[DEPLOY] ${nodeId}: ${line}`);
+        } catch (err) {
+            (logger.warn || logger.log)(`[DEPLOY] ${nodeId}: diagnostic logging failed (${err.message})`);
+        }
+    };
     const log = (level, message, extra) => {
-        const line = redact(message, config.secret);
-        const payload = extra ? redact(JSON.stringify(extra), config.secret) : '';
+        const line = redactSecrets(message);
+        const payload = extra ? redactSecrets(JSON.stringify(extra)) : '';
         (logger[level] || logger.log)(`[DEPLOY] ${nodeId}: ${line}${payload ? ` ${payload}` : ''}`);
     };
 
-    // Verification diagnostics carry no credentials: which check ran, whether a
-    // token was present at all, and the status GitHub answered with.
+    // The verifier only sends sanitized metadata here; credentials and headers
+    // are never part of its diagnostic contract.
     const githubDiag = (event = {}) => {
-        const check = event.check || 'call';
-        if (event.tokenConfigured === false) {
-            log('warn', `github verification ${check}: no token configured on this node`);
-            return;
-        }
-        if (event.ok) {
-            log('log', `github verification ${check}: ok (status ${event.status})`);
-            return;
-        }
-        const detail = event.status ? `status ${event.status}` : (event.error || 'no response');
-        log('warn', `github verification ${check}: failed (${detail})`);
+        const failed = event.ok === false || event.decision === 'reject' || event.tokenConfigured === false;
+        logStructured({ stage: 'github_verification', ...event }, failed ? 'warn' : 'log');
     };
 
     /**
@@ -384,7 +395,22 @@ function createDeploymentReceiver({
                 deployRunId: payload.deployRunId,
                 commitSha,
                 workflowFile: config.deployWorkflow,
+                diag: githubDiag,
             });
+            logStructured({
+                type: 'github_verification_decision',
+                stage: 'approval',
+                repo: config.githubRepo,
+                workflow: config.deployWorkflow,
+                runId: Number(payload.deployRunId) || null,
+                expectedSha: commitSha,
+                actual: verification.run || null,
+                decision: verification.ok ? 'accept' : 'reject',
+                reason: verification.ok
+                    ? (verification.bypassed ? 'attributable_admin_bypass' : 'approved')
+                    : verification.reason,
+                approver: verification.approver || null,
+            }, verification.ok ? 'log' : 'warn');
             if (!verification.ok) {
                 log('warn', `refused to record approval for ${releaseId}: ${verification.reason}`);
                 return json(res, 409, { ok: false, error: 'approval_not_verified', reason: verification.reason });
@@ -479,10 +505,26 @@ function createDeploymentReceiver({
                 token: config.githubToken,
                 releaseId,
                 commitSha,
-                workflowRunId: payload.workflowRunId || release.workflowRunId,
-                workflowFile: config.releaseWorkflow,
+                // `release.workflowRunId` is the successful CI EVIDENCE pinned
+                // during registration. `payload.workflowRunId` is provenance
+                // for the currently running release workflow and must never be
+                // used as evidence.
+                workflowRunId: release.workflowRunId,
+                workflowFile: DEFAULT_VERIFICATION_WORKFLOWS,
                 diag: githubDiag,
             });
+            logStructured({
+                type: 'github_verification_decision',
+                stage: 'release_evidence',
+                repo: config.githubRepo,
+                workflow: DEFAULT_VERIFICATION_WORKFLOWS[0],
+                runId: release.workflowRunId || null,
+                releaseWorkflowRunId: payload.workflowRunId || null,
+                expectedSha: commitSha,
+                actual: verification.run || null,
+                decision: verification.ok ? 'accept' : 'reject',
+                reason: verification.ok ? 'completed_success' : verification.reason,
+            }, verification.ok ? 'log' : 'warn');
             if (!verification.ok) {
                 log('warn', `rejected release ${releaseId}: ${verification.reason}`);
                 return json(res, 409, { ok: false, error: 'release_not_verified', reason: verification.reason });
@@ -775,8 +817,38 @@ function createDeploymentReceiver({
                     ? handleHealth
                     : null;
         if (!handler) return json(res, 404, { ok: false, error: 'not_found' });
+        const traced = ['/deploy/prepare', '/deploy/approve', '/deploy'].includes(url);
+        const startedAt = Date.now();
+        const responseChunks = [];
+        const end = res.end.bind(res);
+        if (traced) {
+                res.end = (chunk, ...args) => {
+                    if (chunk != null) {
+                        responseChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+                    }
+                    logStructured({
+                        type: 'receiver_http',
+                        stage: url === '/deploy/prepare' ? 'registration' : url === '/deploy/approve' ? 'approval' : 'rollout',
+                        endpointHost: String(req.headers.host || '').split(':')[0] || null,
+                        method: req.method,
+                        endpoint: url,
+                        requestId: crypto.randomUUID(),
+                        durationMs: Date.now() - startedAt,
+                        status: res.statusCode,
+                        responseBody: redactSecrets(Buffer.concat(responseChunks).toString('utf8')).slice(0, 1200),
+                    }, res.statusCode >= 400 ? 'warn' : 'log');
+                    return end(chunk, ...args);
+                };
+        }
         return Promise.resolve(handler(req, res)).catch((err) => {
-            log('error', `request failed: ${err.message}`);
+                logStructured({
+                    type: 'receiver_error',
+                    stage: url,
+                    endpointHost: String(req.headers.host || '').split(':')[0] || null,
+                    method: req.method,
+                    durationMs: Date.now() - startedAt,
+                    error: { name: err.name || 'Error', message: redactSecrets(err.message) },
+                }, 'error');
             if (!res.headersSent) json(res, 500, { ok: false, error: 'internal_error' });
         });
     });

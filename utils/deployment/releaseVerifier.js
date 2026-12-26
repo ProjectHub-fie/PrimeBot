@@ -53,7 +53,28 @@ async function githubJson(path, token, {
     timeoutMs = 10_000, diag = null, check = null, method = 'GET', body = null,
 } = {}) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const startedAt = Date.now();
+    const endpoint = new URL(`${apiBase()}${path}`);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, timeoutMs);
+    const responsePreview = (text) => {
+        let preview = String(text || '');
+        if (token) preview = preview.replaceAll(String(token), '[REDACTED]');
+        return preview.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]').slice(0, 1200);
+    };
+    const runMetadata = (run) => ({
+        repository: run && run.repository && run.repository.full_name || null,
+        workflowPath: run && run.path || null,
+        workflow: run && run.path ? String(run.path).split('/').pop() : null,
+        runId: run && run.id || null,
+        event: run && run.event || null,
+        headSha: run && run.head_sha || null,
+        status: run && run.status || null,
+        conclusion: run && run.conclusion || null,
+    });
     try {
         const headers = {
             Authorization: `Bearer ${token}`,
@@ -65,27 +86,65 @@ async function githubJson(path, token, {
             headers['Content-Type'] = 'application/json';
             init.body = JSON.stringify(body);
         }
-        const res = await fetch(`${apiBase()}${path}`, init);
-        if (!res.ok) {
-            note(diag, { check, ok: false, status: res.status, unauthorized: res.status === 401 });
-            return { ok: false, status: res.status, body: null };
-        }
-        note(diag, { check, ok: true, status: res.status });
+        const res = await fetch(endpoint, init);
         // `workflow_dispatch` answers 204 No Content, so never assume a payload.
-        const text = await res.text().catch(() => '');
+        const text = await res.text();
         let parsed = null;
         if (text) {
             try { parsed = JSON.parse(text); } catch { parsed = null; }
         }
-        return { ok: true, status: res.status, body: parsed };
-    } catch (err) {
         note(diag, {
+            type: 'github_http',
+            timestamp: new Date().toISOString(),
+            check,
+            endpointHost: endpoint.hostname,
+            method,
+            stage: check || 'github_api',
+            durationMs: Date.now() - startedAt,
+            status: res.status,
+            ok: res.ok,
+            retryCount: 0,
+            final: true,
+            responseBody: responsePreview(text),
+            ...(parsed && Array.isArray(parsed.workflow_runs)
+                ? { workflowRuns: parsed.workflow_runs.slice(0, 25).map(runMetadata) }
+                : parsed && parsed.head_sha ? { workflowRun: runMetadata(parsed) } : {}),
+        });
+        return { ok: res.ok, status: res.status, body: parsed, responseBody: responsePreview(text) };
+    } catch (err) {
+        const cause = err && err.cause;
+        note(diag, {
+            type: 'github_http',
+            timestamp: new Date().toISOString(),
             check,
             ok: false,
             status: 0,
-            error: err.name === 'AbortError' ? 'timeout' : 'network_error',
+            endpointHost: endpoint.hostname,
+            method,
+            stage: check || 'github_api',
+            durationMs: Date.now() - startedAt,
+            error: {
+                name: err && err.name || 'Error',
+                message: responsePreview(err && err.message),
+                causeName: cause && cause.name || null,
+                causeMessage: responsePreview(cause && cause.message),
+                code: cause && cause.code || err && err.code || null,
+                timeoutMs,
+                timedOut,
+            },
+            retryCount: 0,
+            final: true,
         });
-        return { ok: false, status: 0, body: null, error: err.name === 'AbortError' ? 'timeout' : err.message };
+        return {
+            ok: false,
+            status: 0,
+            body: null,
+            error: timedOut ? 'timeout' : (err && err.message) || 'network_error',
+            errorName: err && err.name || 'Error',
+            cause: cause && { name: cause.name, message: responsePreview(cause.message), code: cause.code } || null,
+            timeoutMs,
+            timedOut,
+        };
     } finally {
         clearTimeout(timer);
     }
@@ -165,12 +224,10 @@ const DEFAULT_VERIFICATION_WORKFLOWS = Object.freeze(['primebot-tests.yml']);
  * workflow, and fall back to the single CI workflow when nothing survives.
  */
 function sanitizeVerificationWorkflows(list) {
-    const wanted = (Array.isArray(list) ? list : [list])
-        .map(name => String(name == null ? '' : name).trim())
-        .filter(Boolean)
-        .filter(name => !name.endsWith(RELEASE_WORKFLOW_FILE));
-    const unique = [...new Set(wanted)];
-    return unique.length ? unique : [...DEFAULT_VERIFICATION_WORKFLOWS];
+    // The CI evidence policy is intentionally not configurable at runtime.
+    // A broader list could admit the currently executing release workflow.
+    void list;
+    return [...DEFAULT_VERIFICATION_WORKFLOWS];
 }
 
 /** Accept a single workflow file name or a list (the allowlist). */
@@ -180,7 +237,22 @@ function workflowMatcher(workflowFile) {
         .map(name => String(name || '').trim())
         .filter(Boolean);
     if (!list.length) return null;
-    return (runPath) => list.some(name => String(runPath).endsWith(name));
+    return (runPath) => list.some((name) => {
+        const path = String(runPath || '').split('@', 1)[0];
+        return name.includes('/')
+            ? path === name || path.endsWith(`/${name}`)
+            : path.split('/').pop() === name;
+    });
+}
+
+function workflowFileFromRunPath(runPath) {
+    const path = String(runPath || '').split('@', 1)[0];
+    return path.split('/').pop() || null;
+}
+
+function isGitHubWorkflowPath(runPath) {
+    const path = String(runPath || '').split('@', 1)[0];
+    return path.startsWith('.github/workflows/') || path.includes('/.github/workflows/');
 }
 
 /** The preparation workflow run must be successful and belong to this commit. */
@@ -199,20 +271,55 @@ async function verifyReleaseRun({
     if (!sha) return { ok: false, reason: 'invalid_commit_sha' };
 
     const res = await api(`/repos/${repo}/actions/runs/${runId}`, token, { diag, check: 'release_run' });
-    if (!res.ok || !res.body) return { ok: false, reason: `workflow_run_unavailable:${res.status}` };
+    if (!res.ok || !res.body) {
+        const reason = `workflow_run_unavailable:${res.status}`;
+        note(diag, {
+            type: 'github_verification_decision', timestamp: new Date().toISOString(),
+            check: 'release_run', repo, workflow: DEFAULT_VERIFICATION_WORKFLOWS[0],
+            runId, expectedSha: sha, actualSha: null, decision: 'reject', reason,
+            status: res.status, responseBody: res.responseBody || null,
+        });
+        return { ok: false, reason, diagnostic: res };
+    }
     const run = res.body;
-    if (normalizeSha(run.head_sha) !== sha) return { ok: false, reason: 'workflow_run_sha_mismatch', run: pick(run) };
-    if (run.status !== 'completed' || run.conclusion !== 'success') {
-        return { ok: false, reason: `workflow_run_not_successful:${run.conclusion || run.status}`, run: pick(run) };
+    const actualSha = normalizeSha(run.head_sha);
+    const runPath = String(run.path || '');
+    const runFile = workflowFileFromRunPath(runPath);
+    const actualRepo = run.repository && run.repository.full_name
+        ? String(run.repository.full_name) : null;
+    const runContext = {
+        repo: actualRepo,
+        workflow: runFile,
+        workflowPath: runPath || null,
+        runId: run.id,
+        event: run.event || null,
+        headSha: actualSha || null,
+        status: run.status || null,
+        conclusion: run.conclusion || null,
+    };
+    let reason = null;
+    if (!actualRepo) reason = 'workflow_run_repository_missing';
+    else if (actualRepo.toLowerCase() !== String(repo).toLowerCase()) reason = 'workflow_run_wrong_repository';
+    else if (!runPath) reason = 'workflow_run_workflow_missing';
+    else if (!isGitHubWorkflowPath(runPath) || runFile !== DEFAULT_VERIFICATION_WORKFLOWS[0]) {
+        reason = 'workflow_run_wrong_workflow';
+    } else if (actualSha !== sha) reason = 'workflow_run_sha_mismatch';
+    else if (run.status !== 'completed' || run.conclusion !== 'success') {
+        reason = `workflow_run_not_successful:${run.conclusion || run.status}`;
     }
-    const matchesWorkflow = workflowMatcher(workflowFile);
-    if (matchesWorkflow && run.path && !matchesWorkflow(run.path)) {
-        return { ok: false, reason: 'workflow_run_wrong_workflow', run: pick(run) };
+    if (reason) {
+        note(diag, {
+            type: 'github_verification_decision', timestamp: new Date().toISOString(),
+            check: 'release_run', expectedRepo: repo, expectedWorkflow: DEFAULT_VERIFICATION_WORKFLOWS[0],
+            expectedSha: sha, actual: runContext, decision: 'reject', reason,
+        });
+        return { ok: false, reason, run: pick(run) };
     }
-    if (run.repository && run.repository.full_name
-        && String(run.repository.full_name).toLowerCase() !== String(repo).toLowerCase()) {
-        return { ok: false, reason: 'workflow_run_wrong_repository', run: pick(run) };
-    }
+    note(diag, {
+        type: 'github_verification_decision', timestamp: new Date().toISOString(),
+        check: 'release_run', expectedRepo: repo, expectedWorkflow: DEFAULT_VERIFICATION_WORKFLOWS[0],
+        expectedSha: sha, actual: runContext, decision: 'accept', reason: 'completed_success',
+    });
     return { ok: true, run: pick(run) };
 }
 
@@ -274,14 +381,18 @@ async function verifyDeployApproval({
     if (!res.ok || !res.body) return { ok: false, reason: `deploy_run_unavailable:${res.status}` };
     const run = res.body;
     if (normalizeSha(run.head_sha) !== sha) return { ok: false, reason: 'deploy_run_sha_mismatch', run: pick(run) };
-    if (run.event && run.event !== 'workflow_dispatch') {
+    if (run.event !== 'workflow_dispatch') {
         return { ok: false, reason: `deploy_run_wrong_event:${run.event}`, run: pick(run) };
     }
-    if (workflowFile && run.path && !String(run.path).endsWith(workflowFile)) {
+    if (!run.path || !isGitHubWorkflowPath(run.path)) {
+        return { ok: false, reason: 'deploy_run_workflow_missing', run: pick(run) };
+    }
+    if (workflowFile && !workflowMatcher(workflowFile)(run.path)) {
         return { ok: false, reason: 'deploy_run_wrong_workflow', run: pick(run) };
     }
-    if (run.repository && run.repository.full_name
-        && String(run.repository.full_name).toLowerCase() !== String(repo).toLowerCase()) {
+    const actualRepo = run.repository && run.repository.full_name;
+    if (!actualRepo) return { ok: false, reason: 'deploy_run_repository_missing', run: pick(run) };
+    if (String(actualRepo).toLowerCase() !== String(repo).toLowerCase()) {
         return { ok: false, reason: 'deploy_run_wrong_repository', run: pick(run) };
     }
 
@@ -394,10 +505,8 @@ async function resolveVerificationRun({
     if (!files.length) return { ok: false, reason: 'no_verification_workflow_configured' };
 
     // The run asking the question must never be a candidate: it is still
-    // `in_progress`, so "waiting for the newest run" would mean waiting for
-    // itself for the full timeout and then failing. `release-deploy.yml` is in
-    // the allowlist (a previous successful release run is genuine evidence), so
-    // this exclusion is load-bearing, not cosmetic.
+    // `in_progress`, so waiting for the newest run could mean waiting for itself.
+    // The fixed allowlist contains CI only; the release run is provenance.
     const excluded = new Set(
         (Array.isArray(excludeRunIds) ? excludeRunIds : [excludeRunIds])
             .map(Number).filter((id) => Number.isFinite(id) && id > 0),
@@ -411,6 +520,7 @@ async function resolveVerificationRun({
         let lastFailure = null;
         let authFailure = null;
         let dataResponses = 0;
+        let rejectedCandidate = null;
         for (const file of files) {
             let res;
             try {
@@ -449,19 +559,61 @@ async function resolveVerificationRun({
                 // asked: GitHub filters server-side, but a renamed workflow or
                 // an intermediary must never smuggle the release workflow (or
                 // anything else) in as CI evidence.
-                const runFile = run.path ? String(run.path).split('/').pop() : null;
-                if (runFile && !workflowMatcher(file)(runFile)) continue;
+                const runFile = workflowFileFromRunPath(run.path);
+                if (!run.path || !isGitHubWorkflowPath(run.path) || runFile !== file) {
+                    rejectedCandidate = rejectedCandidate || {
+                        reason: 'workflow_run_wrong_workflow',
+                        run: pick(run),
+                    };
+                    continue;
+                }
                 // Repository identity: a run of another repository is never
                 // evidence for this one, even if a proxy or stub says so.
-                if (run.repository && run.repository.full_name
-                    && String(run.repository.full_name).toLowerCase() !== String(repo).toLowerCase()) continue;
+                const actualRepo = run.repository && run.repository.full_name;
+                if (!actualRepo || String(actualRepo).toLowerCase() !== String(repo).toLowerCase()) {
+                    rejectedCandidate = rejectedCandidate || {
+                        reason: actualRepo ? 'workflow_run_wrong_repository' : 'workflow_run_repository_missing',
+                        run: pick(run),
+                    };
+                    continue;
+                }
                 candidates.push({ ...run, __workflow: file });
             }
         }
         if (!candidates.length) {
+            if (rejectedCandidate) {
+                note(diag, {
+                    type: 'github_verification_decision',
+                    timestamp: new Date().toISOString(),
+                    check: 'release_run',
+                    expectedRepo: repo,
+                    expectedWorkflow: files[0],
+                    expectedSha: sha,
+                    actual: rejectedCandidate.run,
+                    decision: 'reject',
+                    reason: rejectedCandidate.reason,
+                });
+                return {
+                    ok: false,
+                    reason: rejectedCandidate.reason,
+                    run: rejectedCandidate.run,
+                    detail: `candidate run ${rejectedCandidate.run.id} failed evidence identity checks`,
+                };
+            }
             const blocked = authFailure || (dataResponses === 0 ? lastFailure : null);
             if (blocked) {
                 const status = Number(blocked.status) || 0;
+                note(diag, {
+                    type: 'github_verification_decision',
+                    timestamp: new Date().toISOString(),
+                    check: 'release_run',
+                    expectedRepo: repo,
+                    expectedWorkflow: files[0],
+                    expectedSha: sha,
+                    decision: 'reject',
+                    reason: `github_verification_unavailable:${status}`,
+                    actual: { runId: null, status: null, conclusion: null },
+                });
                 return {
                     ok: false,
                     reason: `github_verification_unavailable:${status}`,
@@ -477,6 +629,17 @@ async function resolveVerificationRun({
                             + ' then retry. Nothing was registered.',
                 };
             }
+            note(diag, {
+                type: 'github_verification_decision',
+                timestamp: new Date().toISOString(),
+                check: 'release_run',
+                expectedRepo: repo,
+                expectedWorkflow: files[0],
+                expectedSha: sha,
+                decision: 'reject',
+                reason: 'no_verification_run_for_sha',
+                actual: { runId: null, status: null, conclusion: null },
+            });
             return {
                 ok: false,
                 reason: 'no_verification_run_for_sha',
@@ -503,6 +666,17 @@ async function resolveVerificationRun({
         const id = Number(newest.id);
         if (newest.status === 'completed') {
             if (newest.conclusion === 'success') {
+                note(diag, {
+                    type: 'github_verification_decision',
+                    timestamp: new Date().toISOString(),
+                    check: 'release_run',
+                    expectedRepo: repo,
+                    expectedWorkflow: files[0],
+                    expectedSha: sha,
+                    actual: pick(newest),
+                    decision: 'accept',
+                    reason: 'completed_success',
+                });
                 return {
                     ok: true,
                     runId: id,
@@ -510,6 +684,17 @@ async function resolveVerificationRun({
                     run: pick(newest),
                 };
             }
+            note(diag, {
+                type: 'github_verification_decision',
+                timestamp: new Date().toISOString(),
+                check: 'release_run',
+                expectedRepo: repo,
+                expectedWorkflow: files[0],
+                expectedSha: sha,
+                actual: pick(newest),
+                decision: 'reject',
+                reason: `verification_run_not_successful:${newest.conclusion || 'unknown'}`,
+            });
             return {
                 ok: false,
                 // Stable code for callers/logs: CI ran and did not pass. The
@@ -523,6 +708,17 @@ async function resolveVerificationRun({
         }
         // Unfinished. Wait for it, but never report success from it.
         if (now() >= deadline) {
+            note(diag, {
+                type: 'github_verification_decision',
+                timestamp: new Date().toISOString(),
+                check: 'release_run',
+                expectedRepo: repo,
+                expectedWorkflow: files[0],
+                expectedSha: sha,
+                actual: pick(newest),
+                decision: 'reject',
+                reason: 'verification_run_in_progress',
+            });
             return {
                 ok: false,
                 code: 'verification_run_in_progress',
@@ -750,10 +946,16 @@ async function fetchRunById({ repo, token, runId, api = githubJson, diag = null 
     }
     const run = res.body || {};
     const owner = run.repository && run.repository.full_name;
-    if (owner && String(owner).toLowerCase() !== String(repo).toLowerCase()) {
+    if (!owner) {
+        return { ok: false, reason: 'run_repository_missing', detail: `run ${id} has no repository identity` };
+    }
+    if (String(owner).toLowerCase() !== String(repo).toLowerCase()) {
         return { ok: false, reason: 'run_repository_mismatch', detail: `run ${id} belongs to ${owner}` };
     }
-    return { ok: true, run: { ...run, __workflow: run.path ? String(run.path).split('/').pop() : null } };
+    if (!run.path) {
+        return { ok: false, reason: 'run_workflow_missing', detail: `run ${id} has no workflow path` };
+    }
+    return { ok: true, run: { ...run, __workflow: String(run.path).split('/').pop() } };
 }
 
 /** Both checks, tag first (it fails fastest). */
@@ -775,9 +977,11 @@ function pick(run) {
         // The remaining fields are diagnostic only: which workflow produced the
         // evidence, and where a human can read it.
         status: run.status,
-        workflow: run.__workflow || (run.path ? String(run.path).split('/').pop() : null),
+        workflow: run.__workflow || workflowFileFromRunPath(run.path),
         htmlUrl: run.html_url,
         createdAt: run.created_at,
+        event: run.event || null,
+        repository: run.repository && run.repository.full_name || null,
     };
 }
 

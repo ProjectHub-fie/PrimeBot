@@ -25,6 +25,7 @@ function resolveConnectionString() {
 }
 
 const { createPool } = require('./createPool');
+const { connectionTimeoutMs } = require('./poolConfig');
 
 const cs = resolveConnectionString();
 
@@ -34,6 +35,37 @@ if (!cs) {
 
 const seasonPool = createPool(cs, { label: 'SEASON DB' });
 
+function seasonPoolDiagnostics() {
+    let endpoint = null;
+    if (cs) {
+        try {
+            const url = new URL(cs);
+            endpoint = {
+                host: url.hostname,
+                port: Number(url.port) || 5432,
+                database: url.pathname.replace(/^\/+/, '') || null,
+                ssl: /sslmode\s*=\s*(require|prefer|verify-ca|verify-full|allow)/i.test(cs)
+                    || process.env.DB_SSL === 'require',
+            };
+        } catch {
+            endpoint = { parseable: false };
+        }
+    }
+    return {
+        source: process.env.SEASON_DATABASE_URL ? 'SEASON_DATABASE_URL'
+            : process.env.FALLBACK_DATABASE_URL ? 'FALLBACK_DATABASE_URL'
+                : process.env.DATABASE_URL ? 'DATABASE_URL' : 'unconfigured',
+        configured: Boolean(cs),
+        endpoint,
+        connectionTimeoutMs: Number(seasonPool.options && seasonPool.options.connectionTimeoutMillis)
+            || connectionTimeoutMs(),
+        pool: {
+            total: Number(seasonPool.totalCount) || 0,
+            idle: Number(seasonPool.idleCount) || 0,
+            waiting: Number(seasonPool.waitingCount) || 0,
+        },
+    };
+}
 
 // Drizzle instance for the season pool — used by nodeFailover.js, which runs
 // raw SQL via `db.execute(sql`...`)` against the bot_node_status +
@@ -53,4 +85,4 @@ async function testSeasonConnection() {
     }
 }
 
-module.exports = { seasonPool, seasonDb, testSeasonConnection };
+module.exports = { seasonPool, seasonDb, testSeasonConnection, seasonPoolDiagnostics };

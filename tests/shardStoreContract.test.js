@@ -30,7 +30,10 @@ require.cache[seasonPath] = {
     loaded: true,
     children: [],
     paths: [],
-    exports: { seasonPool: fakePool },
+    exports: {
+        seasonPool: fakePool,
+        seasonPoolDiagnostics: () => ({ configured: true, endpoint: { host: 'localhost', port: 5432 } }),
+    },
 };
 
 const { PostgresShardStore } = require('../utils/sharding/store');

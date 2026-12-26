@@ -223,7 +223,7 @@ test('a run belonging to another repository is not evidence', async () => {
     const api = fakeGithub({ runs: [run({ id: 2001, repository: { full_name: 'someone/fork' } })] });
     const res = await resolveVerificationRun({ repo: REPO, token: 't', commitSha: SHA, api, waitMs: 0 });
     assert.equal(res.ok, false);
-    assert.equal(res.reason, 'no_verification_run_for_sha');
+    assert.equal(res.reason, 'workflow_run_wrong_repository');
 });
 
 test('a run for a different commit is not evidence', async () => {
