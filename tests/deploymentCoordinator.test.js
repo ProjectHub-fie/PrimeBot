@@ -161,6 +161,31 @@ test('coordinator: rollout advances sn1 -> sn2 -> sn3 and finishes DEPLOYED', as
     assert.deepEqual(sync.nodes.map(n => n.nodeId), ['sn1', 'sn2', 'sn3']);
 });
 
+test('coordinator: a rollout setup database failure releases its lock for an idempotent retry', async () => {
+    const store = memoryStore();
+    const coordinator = makeCoordinator(store);
+    const releaseId = await approvedRelease(store, coordinator);
+    const upsertNode = store.upsertNode.bind(store);
+    store.upsertNode = async (params) => {
+        if (params.nodeId === 'sn2') throw Object.assign(new Error('database failure'), { code: '42P08' });
+        return upsertNode(params);
+    };
+
+    await assert.rejects(
+        () => coordinator.beginRollout({ releaseId, commitSha: SHA_A, owner: 'wf' }),
+        (error) => error.code === '42P08',
+    );
+    assert.equal(store.lock, null, 'a failed setup must not hold the persistent rollout lock');
+    assert.equal(store.state.status, STATUS.DEPLOYING, 'approval state remains unchanged until rollout setup completes');
+    assert.equal(store.state.startedAt, null);
+    assert.equal((await store.getNode(releaseId, 'sn1')).status, NODE_STATUS.PENDING);
+
+    store.upsertNode = upsertNode;
+    const retry = await coordinator.beginRollout({ releaseId, commitSha: SHA_A, owner: 'wf' });
+    assert.equal(retry.stage, 'sn1');
+    assert.equal(store.lock.releaseId, releaseId);
+});
+
 test('coordinator: a failure on sn1 stops the rollout and sn2/sn3 are never touched', async () => {
     const store = memoryStore();
     const coordinator = makeCoordinator(store);

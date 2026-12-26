@@ -552,7 +552,16 @@ function createDeploymentReceiver({
         try {
             await coordinator.beginRollout({ releaseId, commitSha, owner: payload.owner || 'workflow' });
         } catch (err) {
-            log('warn', `rollout refused: ${err.reason || err.message}`);
+            const hasPostgresCode = /^[0-9A-Z]{5}$/.test(err.code || '');
+            const databaseError = Boolean(err.deploymentOperation || hasPostgresCode);
+            const diagnostics = databaseError ? {
+                databaseOperation: err.deploymentOperation || 'coordinator.beginRollout',
+                postgresCode: hasPostgresCode ? err.code : null,
+            } : null;
+            const message = databaseError
+                ? `rollout refused: database operation ${diagnostics.databaseOperation} failed`
+                : `rollout refused: ${err.reason || err.message}`;
+            log('warn', message, diagnostics);
             return json(res, err.status || 409, { ok: false, error: err.reason || 'rollout_refused' });
         }
 

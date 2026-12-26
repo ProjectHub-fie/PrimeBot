@@ -183,30 +183,44 @@ class DeploymentCoordinator {
             throw new DeploymentError('deployment_in_progress', 'another release is rolling out');
         }
 
+        const rolloutOwner = owner || 'unknown';
         const lock = await this.store.acquireLock({
-            releaseId, commitSha: sha, owner: owner || 'unknown',
+            releaseId, commitSha: sha, owner: rolloutOwner,
             stage: this.stageOrder[0], ttlMs: this.config.lockTtlMs || 15 * 60 * 1000,
         });
         if (!lock.ok) {
             throw new DeploymentError('deployment_lock_held', 'another deployment holds the lock');
         }
 
-        for (const [index, nodeId] of this.stageOrder.entries()) {
-            const existing = await this.store.getNode(releaseId, nodeId);
-            if (existing && existing.status === NODE_STATUS.DEPLOYED) continue;
-            await this.store.upsertNode({
-                releaseId, nodeId, status: NODE_STATUS.PENDING, stage: index,
-                expectedSha: sha, bumpAttempts: false,
+        try {
+            for (const [index, nodeId] of this.stageOrder.entries()) {
+                const existing = await this.store.getNode(releaseId, nodeId);
+                if (existing && existing.status === NODE_STATUS.DEPLOYED) continue;
+                await this.store.upsertNode({
+                    releaseId, nodeId, status: NODE_STATUS.PENDING, stage: index,
+                    expectedSha: sha, bumpAttempts: false,
+                });
+            }
+            await this.store.updateState({
+                releaseId, commitSha: sha, status: STATUS.DEPLOYING, stage: this.stageOrder[0],
+                startedAt: this.clock(), completedAt: null, failure: null,
             });
+            await this.store.audit({
+                releaseId, commitSha: sha, event: 'rollout_started', actor: owner,
+                detail: { stageOrder: this.stageOrder },
+            });
+        } catch (error) {
+            try {
+                await this.store.releaseLock({ releaseId, owner: rolloutOwner });
+            } catch (releaseError) {
+                const code = /^[0-9A-Z]{5}$/.test(releaseError.code || '')
+                    ? ` (PostgreSQL ${releaseError.code})`
+                    : '';
+                this.logger.warn(`[DEPLOY] failed to release rollout lock after setup error`
+                    + ` (database operation releaseLock${code})`);
+            }
+            throw error;
         }
-        await this.store.updateState({
-            releaseId, commitSha: sha, status: STATUS.DEPLOYING, stage: this.stageOrder[0],
-            startedAt: this.clock(), completedAt: null, failure: null,
-        });
-        await this.store.audit({
-            releaseId, commitSha: sha, event: 'rollout_started', actor: owner,
-            detail: { stageOrder: this.stageOrder },
-        });
         return { lock: lock.lock, stage: this.stageOrder[0] };
     }
 

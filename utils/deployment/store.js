@@ -17,6 +17,17 @@ const { seasonPool } = require('../../server/seasonDb');
 const LOCK_ID = 1;
 const STATE_ID = 1;
 
+async function query(operation, ...args) {
+    try {
+        return await seasonPool.query(...args);
+    } catch (err) {
+        if (err && typeof err === 'object' && !err.deploymentOperation) {
+            err.deploymentOperation = operation;
+        }
+        throw err;
+    }
+}
+
 const DDL = [
     `CREATE TABLE IF NOT EXISTS bot_deployment_release (
         release_id VARCHAR(64) PRIMARY KEY,
@@ -99,7 +110,7 @@ let ready = null;
 function ensureSchema() {
     if (!ready) {
         ready = (async () => {
-            for (const statement of DDL) await seasonPool.query(statement);
+            for (const statement of DDL) await query('ensureSchema', statement);
         })().catch((err) => {
             ready = null;
             throw err;
@@ -128,7 +139,7 @@ async function registerRelease({
     status = 'READY', testsPassed = null, manifest = null,
 }) {
     await ensureSchema();
-    const res = await seasonPool.query(`
+    const res = await query('registerRelease', `
         INSERT INTO bot_deployment_release
             (release_id, commit_sha, workflow_run_id, workflow_url, prepared_by, status, tests_passed, manifest)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
@@ -152,21 +163,21 @@ async function registerRelease({
 
 async function getRelease(releaseId) {
     await ensureSchema();
-    const res = await seasonPool.query('SELECT * FROM bot_deployment_release WHERE release_id = $1', [releaseId]);
+    const res = await query('getRelease', 'SELECT * FROM bot_deployment_release WHERE release_id = $1', [releaseId]);
     return rowToRelease(res.rows[0]);
 }
 
 async function latestRelease({ status = null } = {}) {
     await ensureSchema();
     const res = status
-        ? await seasonPool.query('SELECT * FROM bot_deployment_release WHERE status = $1 ORDER BY created_at DESC LIMIT 1', [status])
-        : await seasonPool.query('SELECT * FROM bot_deployment_release ORDER BY created_at DESC LIMIT 1');
+        ? await query('latestRelease', 'SELECT * FROM bot_deployment_release WHERE status = $1 ORDER BY created_at DESC LIMIT 1', [status])
+        : await query('latestRelease', 'SELECT * FROM bot_deployment_release ORDER BY created_at DESC LIMIT 1');
     return rowToRelease(res.rows[0]);
 }
 
 async function setReleaseStatus(releaseId, status) {
     await ensureSchema();
-    const res = await seasonPool.query(
+    const res = await query('setReleaseStatus',
         'UPDATE bot_deployment_release SET status = $2 WHERE release_id = $1 RETURNING *', [releaseId, status]);
     return rowToRelease(res.rows[0]);
 }
@@ -199,14 +210,14 @@ function rowToState(row) {
 
 async function getState() {
     await ensureSchema();
-    const res = await seasonPool.query('SELECT * FROM bot_deployment_state WHERE id = $1', [STATE_ID]);
+    const res = await query('getState', 'SELECT * FROM bot_deployment_state WHERE id = $1', [STATE_ID]);
     return rowToState(res.rows[0]);
 }
 
 async function updateState(patch) {
     await ensureSchema();
     const next = { ...emptyState(), ...(await getState()), ...patch };
-    const res = await seasonPool.query(`
+    const res = await query('updateState', `
         INSERT INTO bot_deployment_state
             (id, release_id, commit_sha, status, stage, approved_by, approved_at, started_at,
              completed_at, failure, rollback_status, rollback_release_id, updated_at)
@@ -253,13 +264,14 @@ async function upsertNode({
     error = null, detail = null, bumpAttempts = false,
 }) {
     await ensureSchema();
-    const res = await seasonPool.query(`
+    const res = await query('upsertNode', `
         INSERT INTO bot_deployment_node
             (release_id, node_id, status, stage, expected_sha, running_sha, error, detail,
              started_at, completed_at, attempts, updated_at)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,
-            CASE WHEN $3 = 'DEPLOYING' THEN NOW() ELSE NULL END,
-            CASE WHEN $3 IN ('DEPLOYED','FAILED','RESTART_REQUIRED') THEN NOW() ELSE NULL END,
+            CASE WHEN $3::varchar = 'DEPLOYING'::varchar THEN NOW() ELSE NULL END,
+            CASE WHEN $3::varchar IN ('DEPLOYED'::varchar,'FAILED'::varchar,'RESTART_REQUIRED'::varchar)
+                THEN NOW() ELSE NULL END,
             CASE WHEN $9 THEN 1 ELSE 0 END, NOW())
         ON CONFLICT (release_id, node_id) DO UPDATE SET
             status = EXCLUDED.status,
@@ -280,14 +292,14 @@ async function upsertNode({
 
 async function listNodes(releaseId) {
     await ensureSchema();
-    const res = await seasonPool.query(
+    const res = await query('listNodes',
         'SELECT * FROM bot_deployment_node WHERE release_id = $1 ORDER BY stage NULLS LAST, node_id', [releaseId]);
     return res.rows.map(rowToNode);
 }
 
 async function getNode(releaseId, nodeId) {
     await ensureSchema();
-    const res = await seasonPool.query(
+    const res = await query('getNode',
         'SELECT * FROM bot_deployment_node WHERE release_id = $1 AND node_id = $2', [releaseId, nodeId]);
     return res.rows[0] ? rowToNode(res.rows[0]) : null;
 }
@@ -298,7 +310,7 @@ async function getNode(releaseId, nodeId) {
  */
 async function acquireLock({ releaseId, commitSha, owner, stage, ttlMs }) {
     await ensureSchema();
-    const res = await seasonPool.query(`
+    const res = await query('acquireLock', `
         INSERT INTO bot_deployment_lock (id, release_id, commit_sha, owner, stage, expires_at)
         VALUES ($1, $2, $3, $4, $5, NOW() + ($6::int * INTERVAL '1 millisecond'))
         ON CONFLICT (id) DO UPDATE SET
@@ -319,7 +331,7 @@ async function acquireLock({ releaseId, commitSha, owner, stage, ttlMs }) {
     `, [LOCK_ID, releaseId, commitSha, owner, stage, ttlMs]);
     const row = res.rows[0];
     if (!row) {
-        const held = await seasonPool.query('SELECT * FROM bot_deployment_lock WHERE id = $1', [LOCK_ID]);
+        const held = await query('getLock', 'SELECT * FROM bot_deployment_lock WHERE id = $1', [LOCK_ID]);
         const current = held.rows[0];
         return {
             ok: false,
@@ -341,7 +353,7 @@ async function acquireLock({ releaseId, commitSha, owner, stage, ttlMs }) {
 
 async function renewLock({ releaseId, owner, stage = null, ttlMs }) {
     await ensureSchema();
-    const res = await seasonPool.query(`
+    const res = await query('renewLock', `
         UPDATE bot_deployment_lock
         SET renewed_at = NOW(),
             expires_at = NOW() + ($4::int * INTERVAL '1 millisecond'),
@@ -359,20 +371,20 @@ async function renewLock({ releaseId, owner, stage = null, ttlMs }) {
 async function releaseLock({ releaseId = null, owner = null } = {}) {
     await ensureSchema();
     if (releaseId && owner) {
-        await seasonPool.query(
+        await query('releaseLock',
             'DELETE FROM bot_deployment_lock WHERE id = $1 AND release_id = $2 AND owner = $3',
             [LOCK_ID, releaseId, owner]);
     } else if (releaseId) {
-        await seasonPool.query(
+        await query('releaseLock',
             'DELETE FROM bot_deployment_lock WHERE id = $1 AND release_id = $2', [LOCK_ID, releaseId]);
     } else {
-        await seasonPool.query('DELETE FROM bot_deployment_lock WHERE id = $1', [LOCK_ID]);
+        await query('releaseLock', 'DELETE FROM bot_deployment_lock WHERE id = $1', [LOCK_ID]);
     }
 }
 
 async function getLock() {
     await ensureSchema();
-    const res = await seasonPool.query('SELECT * FROM bot_deployment_lock WHERE id = $1', [LOCK_ID]);
+    const res = await query('getLock', 'SELECT * FROM bot_deployment_lock WHERE id = $1', [LOCK_ID]);
     const row = res.rows[0];
     if (!row) return null;
     return {
@@ -385,7 +397,7 @@ async function getLock() {
 /** @returns {Promise<boolean>} true when the nonce was unused (and is now consumed). */
 async function consumeNonce(nonce, nodeId) {
     await ensureSchema();
-    const res = await seasonPool.query(`
+    const res = await query('consumeNonce', `
         INSERT INTO bot_deployment_nonce (nonce, node_id) VALUES ($1, $2)
         ON CONFLICT (nonce) DO NOTHING
         RETURNING nonce
@@ -395,14 +407,14 @@ async function consumeNonce(nonce, nodeId) {
 
 async function pruneNonces(olderThanMs = 24 * 60 * 60 * 1000) {
     await ensureSchema();
-    await seasonPool.query(
+    await query('pruneNonces',
         "DELETE FROM bot_deployment_nonce WHERE seen_at < NOW() - ($1::int * INTERVAL '1 millisecond')",
         [olderThanMs]);
 }
 
 async function audit({ releaseId = null, commitSha = null, event, actor = null, nodeId = null, detail = null }) {
     await ensureSchema();
-    await seasonPool.query(`
+    await query('audit', `
         INSERT INTO bot_deployment_audit (release_id, commit_sha, event, actor, node_id, detail)
         VALUES ($1,$2,$3,$4,$5,$6::jsonb)
     `, [releaseId, commitSha, event, actor, nodeId, detail ? JSON.stringify(detail) : null]);
@@ -410,7 +422,7 @@ async function audit({ releaseId = null, commitSha = null, event, actor = null, 
 
 async function listAudit(limit = 50) {
     await ensureSchema();
-    const res = await seasonPool.query(
+    const res = await query('listAudit',
         'SELECT * FROM bot_deployment_audit ORDER BY created_at DESC LIMIT $1',
         [Math.min(200, Math.max(1, limit))]);
     return res.rows.map(r => ({
