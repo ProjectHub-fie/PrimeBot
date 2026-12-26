@@ -465,3 +465,58 @@ test('unified: every workflow file is valid UTF-8 text with an on: and jobs: blo
         assert.ok(keys.includes('jobs'), `${file} has a jobs: block`);
     }
 });
+
+// ── A run pins its workflow definition ──────────────────────────────────────
+// Run 51813843063 (head 274cf3ac, dispatched 2026-12-25T16:22Z) was approved the
+// next day and still died with
+//   Cannot find module '/home/runner/work/PrimeBot/PrimeBot/scripts/release-approval.js'
+// because GitHub pins a run to the workflow file at its head_sha: the run was
+// created 95 minutes BEFORE the DEPLOYMENT job was reordered to check out
+// first, so approving it executed the OLD step order on an empty workspace.
+// Re-running cannot fix it — the definition is immutable for that run. The
+// guarantee that stops this from ever tagging an undeployable release is the
+// validator RELEASE runs before it tags and registers.
+
+test('unified: every job that runs scripts checks the repository out first', () => {
+    const { validateJobCheckoutOrder } = require('../scripts/validate-deployment-config');
+    assert.deepEqual(validateJobCheckoutOrder(WORKFLOW), [], 'the shipped definition is sane');
+
+    // The exact shape that failed in production: approval lookup above checkout.
+    const staleOrder = [
+        '  deploy:',
+        '    steps:',
+        '      - name: Record the approving GitHub account',
+        '        run: node scripts/release-approval.js --repo x ',
+        '      - name: Check out the approved commit',
+        '        uses: actions/checkout@v4',
+    ].join('\n');
+    const problems = validateJobCheckoutOrder(staleOrder);
+    assert.equal(problems.length, 1, 'the pre-fix order is rejected');
+    assert.match(problems[0], /deploy job must check the repository out BEFORE/);
+});
+
+test('unified: DEPLOYMENT checks out before it runs any script, in both copies', () => {
+    const copies = [path.join(ROOT, '.github', 'workflows'), path.join(ROOT, 'deploy', 'workflows')]
+        .map(dir => path.join(dir, 'release-deploy.yml'))
+        .filter(file => fs.existsSync(file));
+    assert.ok(copies.length >= 1, 'at least one workflow copy exists');
+    for (const file of copies) {
+        const yaml = fs.readFileSync(file, 'utf8');
+        const deploy = yaml.slice(yaml.search(/^ {2}deploy:/m));
+        const firstStep = deploy.search(/^ {6}- name:/m);
+        const firstName = deploy.slice(firstStep, deploy.indexOf('\n', firstStep + 10));
+        assert.match(firstName, /Check out/, `${file}: the first DEPLOYMENT step is the checkout`);
+        const checkoutAt = deploy.search(/uses:\s*actions\/checkout@/);
+        const scriptAt = deploy.search(/node\s+scripts\/[A-Za-z0-9._-]+\.js/);
+        assert.ok(checkoutAt > 0 && checkoutAt < scriptAt, `${file}: checkout precedes every node script`);
+    }
+});
+
+test('unified: RELEASE validates the definition before it tags or registers', () => {
+    const validateAt = WORKFLOW.indexOf('node scripts/validate-deployment-config.js');
+    const tagAt = WORKFLOW.indexOf('git tag -f "$TAG"');
+    const registerAt = WORKFLOW.indexOf('deploy-control.js prepare \\');
+    assert.ok(validateAt > 0, 'RELEASE runs the deployment-config validator');
+    assert.ok(tagAt > validateAt, 'validation happens before the tag exists');
+    assert.ok(registerAt > validateAt, 'validation happens before the release is registered');
+});

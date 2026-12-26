@@ -863,6 +863,39 @@ If a node fails, the rollout stops and tells the fleet to stop
 immediately instead of expiring. Later nodes keep running the previous release,
 so the fleet is never left half-upgraded.
 
+### A release prepared by an older workflow definition cannot be deployed
+
+GitHub pins a run to the **workflow file at its head SHA**. Approving a release
+that was dispatched before a workflow fix executes the OLD definition — the file
+on `main` is irrelevant to that run — and the job cannot be repaired by
+re-running it.
+
+That is what happened to run `51813843063`: it was dispatched
+`2026-12-25T16:22:21Z` at `274cf3ac` (95 minutes *before* the checkout reorder),
+RELEASE succeeded, and the approval arrived the next morning
+(`2026-12-26T05:27:46Z`) and died with `Cannot find module
+'/home/runner/work/PrimeBot/PrimeBot/scripts/release-approval.js'` because the
+per-run definition still ran the approver lookup above the checkout.
+
+Recognise it by: RELEASE succeeds, DEPLOYMENT fails on the **first** step that
+runs a script, and the log shows no `actions/checkout` before that step.
+
+Remediation — a new dispatch, never a re-run:
+
+```bash
+gh workflow run release-deploy.yml --ref main \
+  -f commit_sha="$(git rev-parse origin/main)"
+```
+
+The superseded release stays in the registry unapproved and is simply abandoned
+(release ids include the preparation run number, so the new one is distinct).
+
+`scripts/validate-deployment-config.js` now fails when *any* job runs
+`node scripts/…` before `actions/checkout`, and RELEASE runs that validator
+before it tags and registers — so a commit whose definition would be
+undeployable can no longer produce a release at all. It can only still be seen
+on releases prepared before the check existed.
+
 ---
 
 ## 5. Bootstrapping a fleet that predates the control endpoints

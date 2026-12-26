@@ -72,6 +72,47 @@ function validateStartupCommand() {
     return problems;
 }
 
+/**
+ * Every job that runs `node scripts/...` must check the repository out first.
+ *
+ * A GitHub-hosted runner starts with an EMPTY workspace. GitHub also pins a run
+ * to the workflow file at its head_sha: a run created before this ordering was
+ * corrected executes the OLD definition no matter what main says now, and dies
+ * with `Cannot find module .../scripts/release-approval.js`. Because the
+ * definition cannot be re-read once the run exists, such a release can never be
+ * deployed — re-running it does not help, only a fresh dispatch does.
+ *
+ * RELEASE runs this validator before it tags and registers, so an undeployable
+ * definition can no longer produce a release that nobody can approve.
+ */
+function validateJobCheckoutOrder(workflow) {
+    const problems = [];
+    const lines = String(workflow).split('\n');
+    const jobs = [];
+    let current = null;
+    lines.forEach((line, index) => {
+        // A job start is a key at exactly two spaces of indentation (`  deploy:`).
+        const match = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line);
+        if (!match) return;
+        if (current) current.end = index;
+        current = { name: match[1], start: index, end: lines.length };
+        jobs.push(current);
+    });
+    for (const job of jobs) {
+        const body = lines.slice(job.start, job.end).join('\n');
+        const scriptAt = body.search(/node\s+scripts\/[A-Za-z0-9._-]+\.js/);
+        if (scriptAt === -1) continue;
+        const checkoutAt = body.search(/uses:\s*actions\/checkout@/);
+        if (checkoutAt === -1) {
+            problems.push(`${UNIFIED}: the ${job.name} job runs node scripts/... but never checks the repository out`);
+        } else if (checkoutAt > scriptAt) {
+            problems.push(`${UNIFIED}: the ${job.name} job must check the repository out BEFORE running node scripts/... `
+                + '(an empty runner workspace has no scripts/, and a run pins this definition permanently)');
+        }
+    }
+    return problems;
+}
+
 function validateWorkflows() {
     const problems = [];
     const unifiedPath = path.join(WORKFLOWS, UNIFIED);
@@ -92,6 +133,9 @@ function validateWorkflows() {
     if (/^\s{2}(push|pull_request|pull_request_target|workflow_run|schedule):/m.test(unified)) {
         problems.push(`${UNIFIED} must not trigger on push/pull_request/workflow_run/schedule`);
     }
+
+    // Scripts need a workspace: checkout before the first `node scripts/...`.
+    problems.push(...validateJobCheckoutOrder(unified));
 
     // Two sections, one job each.
     for (const job of ['release:', 'deploy:']) {
@@ -200,4 +244,10 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { validateDeploymentConfig, validateStageOrder, validateStartupCommand, validateWorkflows };
+module.exports = {
+    validateDeploymentConfig,
+    validateStageOrder,
+    validateStartupCommand,
+    validateWorkflows,
+    validateJobCheckoutOrder,
+};
