@@ -49,6 +49,15 @@ function explain(reason) {
     if (reason === 'deploy_approval_missing') {
         return `${reason} — this run has no approved review; the production environment must be approved by a required reviewer`;
     }
+    if (reason === 'deploy_approval_bypassed') {
+        return `${reason} — the production gate was passed WITHOUT a review: GitHub recorded the approval as "skipped"`
+            + ' (an administrator bypassed the wait, or the run started by a required reviewer could not self-approve'
+            + ' because prevent_self_review is on). Have a required reviewer who did NOT start the run approve it —'
+            + ' dispatch from a non-reviewer account, or turn off admin bypass for the production environment.';
+    }
+    if (reason === 'deploy_approval_rejected') {
+        return `${reason} — a required reviewer REJECTED this deployment`;
+    }
     return reason;
 }
 

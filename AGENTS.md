@@ -88,6 +88,15 @@ commit whose definition would be undeployable cannot produce a release at all.
 Remediation: `gh workflow run release-deploy.yml --ref main -f commit_sha=$(git
 rev-parse origin/main)` (see `docs/DEPLOYMENT.md`).
 
+**`deploy_approval_bypassed` ≠ missing approval.** `Production` requires the
+reviewers with `prevent_self_review: true` *and* `can_admins_bypass: true`, so a
+run dispatched by a required reviewer can never be approved by that reviewer —
+GitHub skips the gate instead and records `{state:'skipped', submitted_at:null}`.
+`verifyDeployApproval` now returns that distinct reason (never an approval), and
+`scripts/release-approval.js` `explain()` says what to change. Handle
+`skipped`, `rejected` and "no entries" separately — collapsing them is what sent
+the operator looking for a review that had been bypassed.
+
 ## Deployment — manual approval + SN1/SN2/SN3 rollout
 
 Releases are **prepared automatically** and **deployed manually**. Full operator

@@ -258,7 +258,26 @@ async function verifyDeployApproval({
     }
     const approved = approvals.body.filter(
         entry => String(entry.state || '').toLowerCase() === 'approved' && entry.user && entry.user.login);
-    if (!approved.length) return { ok: false, reason: 'deploy_approval_missing' };
+    if (!approved.length) {
+        // A skipped entry means the gate was SATISFIED WITHOUT A REVIEW: the
+        // `production` environment requires reviewers with prevent_self_review,
+        // so a reviewer who is also the person who started the run cannot
+        // approve their own run — and when `can_admins_bypass` is on (the
+        // default) an administrator's run passes the gate anyway. GitHub records
+        // that as `state: skipped` with no submitted_at, which used to surface as
+        // the indistinguishable `deploy_approval_missing`. Never treat it as an
+        // approval: nobody reviewed this run.
+        const states = approvals.body
+            .map(entry => String(entry.state || '').toLowerCase())
+            .filter(Boolean);
+        if (states.includes('rejected')) {
+            return { ok: false, reason: 'deploy_approval_rejected' };
+        }
+        if (states.length && states.every(state => state === 'skipped')) {
+            return { ok: false, reason: 'deploy_approval_bypassed' };
+        }
+        return { ok: false, reason: 'deploy_approval_missing' };
+    }
 
     // The last approval is the one that released the gate.
     const latest = approved[approved.length - 1];
