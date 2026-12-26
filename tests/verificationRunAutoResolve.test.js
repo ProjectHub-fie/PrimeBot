@@ -280,9 +280,9 @@ test('a preferred run that is the wrong workflow or unfinished is ignored', asyn
     const a = await ensure({ api: wrongWorkflow, preferredRunId: 9500, waitMs: 0 });
     assert.equal(a.result.ok, false);
     assert.ok(a.logs.some(l => /not primebot-tests\.yml/.test(l)), a.logs.join(' | '));
-    // The release workflow is not CI evidence: with no primebot-tests run for
-    // this SHA the resolver dispatches one and finds nothing (zero wait window).
-    assert.equal(a.result.reason, 'dispatched_run_not_found',
+    // The release workflow is not CI evidence, and it says exactly that rather
+    // than silently dispatching: the override is refused by workflow.
+    assert.equal(a.result.reason, 'workflow_run_wrong_workflow',
         'a release-deploy run must never be accepted as CI evidence');
 
     // An in-progress override is not evidence either: it is waited for, and the

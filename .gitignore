@@ -11,6 +11,9 @@ vite.config.ts.*
 # build (the dashboard also serves it dynamically at /version.json).
 dashboard/public/version.json
 
+# npm cache written inside the checkout on some hosts; it belongs to no commit.
+.npm/
+
 # Written by each node after a successful deployment; it is not source code.
 .primebot-release.json
 

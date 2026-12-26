@@ -103,6 +103,13 @@ account (`deploy_approval_unattributed`) and no entry
 node env) restores the strict refusal (`deploy_approval_bypassed`);
 `--require-review` does it for one run.
 
+**`dirty_checkout` = tracked drift only.** A host's npm cache (`/home/container/.npm/_cacache/**`,
+1 767 untracked files) used to block every rollout. `utils/deployment/git.js`
+`inspectWorkingTree` now separates tracked modifications (`dirty`) from untracked
+artifacts (`untrackedCount`, never blocking), `checkoutRevision` returns
+`alreadyCheckedOut: true` without fetching when HEAD is the requested SHA, and
+`.npm/` is gitignored. A tracked edit still refuses and is never discarded.
+
 **The approval handoff is step 7 -> step 12 -> the node; all three carry the same
 evidence.** Step 7 writes `approver/approved_at/approval_mode`; step 12 sends
 `--release-id/--sha/--deploy-run-id/--approval-mode`; the node re-reads

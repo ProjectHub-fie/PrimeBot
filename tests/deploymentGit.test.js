@@ -94,18 +94,75 @@ test('deployment git: staged lockfile changes are refused, not discarded', async
     } finally { h.cleanup(); }
 });
 
-test('deployment git: untracked files are reported and preserved', async () => {
+// Untracked files are NOT drift: they belong to no commit, and a host's npm cache
+// is thousands of them. Treating them as dirty blocked every Wispbyte rollout
+// (`dirty_checkout`, 1767 `.npm/_cacache/**` entries, the requested SHA already
+// checked out). Git refuses a checkout that would overwrite an untracked path, so
+// proceeding cannot clobber one.
+test('deployment git: untracked files are reported, never treated as drift', async () => {
     const h = fixture();
     try {
         fs.writeFileSync(path.join(h.repoDir, 'operator-notes.txt'), 'keep me\n');
         const inspection = await inspectWorkingTree({ repoDir: h.repoDir });
-        assert.deepEqual(inspection.dirtyFiles, ['operator-notes.txt']);
-        await assert.rejects(
-            checkoutRevision({ repoDir: h.repoDir, commitSha: h.targetSha }),
-            (error) => error.reason === 'dirty_checkout',
-        );
+        assert.equal(inspection.dirty, false);
+        assert.equal(inspection.dirtyCount, 0);
+        assert.deepEqual(inspection.dirtyFiles, []);
+        assert.equal(inspection.untrackedCount, 1);
+        assert.deepEqual(inspection.untrackedFiles, ['operator-notes.txt']);
+        const result = await checkoutRevision({ repoDir: h.repoDir, commitSha: h.targetSha });
+        assert.equal(result.commitSha, h.targetSha);
         assert.equal(fs.readFileSync(path.join(h.repoDir, 'operator-notes.txt'), 'utf8'), 'keep me\n');
     } finally { h.cleanup(); }
+});
+
+test('deployment git: a host npm cache does not block redeploying the same commit', async () => {
+    const h = fixture();
+    try {
+        // The exact shape from the failing node: a cache tree inside the checkout.
+        const cacheDir = path.join(h.repoDir, '.npm/_cacache/content-v2/sha512/00/13');
+        fs.mkdirSync(cacheDir, { recursive: true });
+        for (let i = 0; i < 40; i++) {
+            fs.writeFileSync(path.join(cacheDir, `entry-${i}`), 'cached\n');
+        }
+        fs.writeFileSync(path.join(h.repoDir, '.npm/_cacache/CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n');
+        assert.equal(await isClean({ repoDir: h.repoDir }), true, 'untracked cache is not drift');
+        // Retry after a rollout that stopped later: the tree is already at the SHA.
+        const result = await checkoutRevision({ repoDir: h.repoDir, commitSha: h.previousSha });
+        assert.equal(result.commitSha, h.previousSha);
+        assert.equal(result.alreadyCheckedOut, true);
+        assert.equal(fs.existsSync(path.join(h.repoDir, '.npm/_cacache/CACHEDIR.TAG')), true,
+            'the cache is left exactly as it was');
+        // …and switching to another commit still works with the cache present.
+        const moved = await checkoutRevision({ repoDir: h.repoDir, commitSha: h.targetSha });
+        assert.equal(moved.commitSha, h.targetSha);
+        assert.equal(fs.existsSync(path.join(h.repoDir, '.npm/_cacache/CACHEDIR.TAG')), true);
+    } finally { h.cleanup(); }
+});
+
+test('deployment git: a tracked edit is still refused, even with untracked artifacts', async () => {
+    const h = fixture();
+    try {
+        // `.npm/` is gitignored (so it never even shows up); an untracked file that
+        // is not ignored proves both classes are still classified correctly.
+        fs.writeFileSync(path.join(h.repoDir, 'operator-log.txt'), 'note\n');
+        fs.writeFileSync(path.join(h.repoDir, 'src/app.js'), 'module.exports = "hand edited";\n');
+        const inspection = await inspectWorkingTree({ repoDir: h.repoDir });
+        assert.equal(inspection.dirty, true);
+        assert.deepEqual(inspection.dirtyFiles, ['src/app.js']);
+        assert.equal(inspection.untrackedCount, 1);
+        assert.deepEqual(inspection.untrackedFiles, ['operator-log.txt']);
+        await assert.rejects(
+            checkoutRevision({ repoDir: h.repoDir, commitSha: h.previousSha }),
+            (error) => error.reason === 'dirty_checkout',
+        );
+        assert.equal(fs.readFileSync(path.join(h.repoDir, 'src/app.js'), 'utf8'),
+            'module.exports = "hand edited";\n', 'the edit is never discarded');
+    } finally { h.cleanup(); }
+});
+
+test('deployment git: .gitignore covers the in-checkout npm cache', () => {
+    const ignored = fs.readFileSync(path.join(PROJECT_ROOT, '.gitignore'), 'utf8');
+    assert.match(ignored, /^\.npm\/$/m);
 });
 
 test('deployment git: the ignored runtime release marker does not block checkout', async () => {

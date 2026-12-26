@@ -957,6 +957,27 @@ must have the *other* required reviewer approve (dispatch as a non-reviewer so
 the run actually waits), or turn off **Allow administrators to bypass** on the
 `Production` environment. `--require-review` forces the strict check for one run.
 
+### `dirty_checkout` on a host whose cache lives in the checkout
+
+A Wispbyte node keeps its npm cache inside the checkout (`/home/container/.npm/_cacache/**`),
+which is ~1 767 **untracked** files. The rollouts of 2026-12-26 stopped on every node with:
+
+> `checkout_refused` … `dirtyCount: 1767`, `dirtyFiles: [".npm/_cacache/…"]`
+> `rollout stopped: sn1: dirty_checkout`
+
+Untracked files belong to no commit, so they are not drift: `checkoutRevision` now
+refuses only on **modified tracked** files, reports untracked artifacts separately
+(`untrackedCount`, logged on every checkout) and never treats them as a reason to
+stop. Git itself refuses a checkout that would overwrite an untracked path, so this
+cannot clobber one. Two further changes:
+
+* if the checkout is **already at the requested SHA** the fetch/checkout is skipped
+  entirely (`alreadyCheckedOut: true`) — the retry path after a rollout that stopped
+  later never touches the tree;
+* `.npm/` is in `.gitignore`, so a host's cache stops appearing in `git status` at all.
+
+A genuine edit to a tracked file still refuses the rollout and is never discarded.
+
 ### The approval handoff (step 7 -> step 12 -> the node)
 
 Three places carry the same evidence and must agree:

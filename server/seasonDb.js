@@ -1,4 +1,4 @@
-const { resolveDbUrl } = require('./resolveDbUrl');
+const { resolveDbUrl, resolveDbUrlSource } = require('./resolveDbUrl');
 const { drizzle } = require('drizzle-orm/node-postgres');
 const schema = require('../shared/schema.js');
 
@@ -52,9 +52,7 @@ function seasonPoolDiagnostics() {
         }
     }
     return {
-        source: process.env.SEASON_DATABASE_URL ? 'SEASON_DATABASE_URL'
-            : process.env.FALLBACK_DATABASE_URL ? 'FALLBACK_DATABASE_URL'
-                : process.env.DATABASE_URL ? 'DATABASE_URL' : 'unconfigured',
+        source: resolveDbUrlSource('SEASON_DATABASE_URL'),
         configured: Boolean(cs),
         endpoint,
         connectionTimeoutMs: Number(seasonPool.options && seasonPool.options.connectionTimeoutMillis)

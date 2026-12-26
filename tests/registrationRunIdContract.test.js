@@ -383,34 +383,31 @@ test('both receiver generations read a name the payload actually carries', () =>
 
 // ── 7. The second wall on a pre-r13 node, pinned so it is never a surprise ──
 
-test('a pre-r13 node accepts the mirrored id but still refuses a CI run by workflow', async () => {
-    // r11/r12 pass `workflowFile: config.releaseWorkflow` (DEPLOYMENT_RELEASE_WORKFLOW,
-    // default `release-deploy.yml`) into the verifier. Mirroring the id clears
-    // `workflow_run_id_missing` and exposes the real remaining blocker:
-    // `workflow_run_wrong_workflow`. This cannot be fixed from the client — the
-    // allowlist lives on the node — which is why the release deadlock needs one
-    // node-side action (DEPLOYMENT_RELEASE_WORKFLOW=primebot-tests.yml, or the
-    // r13+ receiver). Asserting it here keeps the bootstrap step documented and
-    // prevents someone "fixing" it by letting the release run verify itself.
-    const legacy = await verifyReleaseRun({
+test("the run's own path decides evidence — the release workflow can never be accepted", async () => {
+    // A node's `workflowFile` argument no longer selects the policy: the allowlist
+    // is fixed in code (`sanitizeVerificationWorkflows`), so the RELEASE-deploy
+    // run cannot be admitted by configuration. What decides is the run's own
+    // `path`, which is the thing a caller cannot forge.
+    const releaseRun = await verifyReleaseRun({
+        repo: REPO, token: 't', workflowRunId: VERIFICATION_RUN, commitSha: COMMIT_SHA,
+        workflowFile: CI_WORKFLOW,
+        api: githubApi({ run: { path: '.github/workflows/release-deploy.yml' } }),
+    });
+    assert.equal(releaseRun.ok, false);
+    assert.equal(releaseRun.reason, 'workflow_run_wrong_workflow');
+
+    // A real CI run is accepted whatever the caller passes as `workflowFile` —
+    // including a stale `release-deploy.yml` left in a node's environment.
+    const ciRun = await verifyReleaseRun({
         repo: REPO, token: 't', workflowRunId: VERIFICATION_RUN, commitSha: COMMIT_SHA,
         workflowFile: 'release-deploy.yml',
         api: githubApi(),
     });
-    assert.equal(legacy.ok, false);
-    assert.equal(legacy.reason, 'workflow_run_wrong_workflow');
-
-    // ...and the same run passes once the node expects the CI workflow.
-    const upgraded = await verifyReleaseRun({
-        repo: REPO, token: 't', workflowRunId: VERIFICATION_RUN, commitSha: COMMIT_SHA,
-        workflowFile: [CI_WORKFLOW],
-        api: githubApi(),
-    });
-    assert.equal(upgraded.ok, true);
+    assert.equal(ciRun.ok, true);
 
     // The log names the operator action instead of leaving a bare reason code.
     const cli = fs.readFileSync(path.join(ROOT, 'scripts', 'deploy-control.js'), 'utf8');
-    assert.match(cli, /DEPLOYMENT_RELEASE_WORKFLOW=primebot-tests\.yml/);
-    assert.match(cli, /Do NOT "fix" this by letting the release run verify itself/);
+    assert.match(cli, /fixed to that CI workflow and cannot be widened/);
+    assert.match(cli, /Do NOT let the active release-deploy\.yml run verify itself/);
     assert.match(cli, /reason === 'workflow_run_id_missing'/);
 });

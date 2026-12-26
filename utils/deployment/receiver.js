@@ -593,6 +593,9 @@ function createDeploymentReceiver({
                         dirtyCount: inspection.dirtyCount,
                         dirtyFiles: inspection.dirtyFiles,
                         dirtyFilesTruncated: inspection.dirtyFilesTruncated,
+                        // Untracked artifacts (npm cache, build output) are not
+                        // drift and never block; logged so a refusal is readable.
+                        untrackedCount: inspection.untrackedCount,
                     }, 'warn');
                 } catch {
                     logStructured({

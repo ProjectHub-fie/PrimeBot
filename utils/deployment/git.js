@@ -4,8 +4,13 @@
  * Two rules matter here:
  *   - the requested revision is fetched and checked out by exact SHA, never by
  *     branch name, so a moving `main` cannot change what gets deployed;
- *   - a dirty working tree is refused by default. Silently discarding local
- *     edits on a production host is worse than a failed deployment.
+ *   - tracked drift is refused by default. Silently discarding local edits on a
+ *     production host is worse than a failed deployment — but UNTRACKED files are
+ *     not drift: a host's npm cache (`./.npm/_cacache/**`) is thousands of them,
+ *     they belong to no commit, and refusing on them blocked every rollout on a
+ *     Wispbyte node (`dirty_checkout`, 1767 cache files, requested SHA already
+ *     checked out). Git itself refuses a checkout that would overwrite an
+ *     untracked path, so proceeding cannot clobber one.
  */
 
 const { execFile } = require('child_process');
@@ -57,18 +62,19 @@ async function currentHead({ repoDir }) {
     }
 }
 
-function parseStatusPaths(output) {
+function parseStatusEntries(output) {
     const tokens = output.split('\0');
-    const paths = new Set();
+    const entries = [];
     for (let index = 0; index < tokens.length; index++) {
         const entry = tokens[index];
         if (!entry) continue;
-        paths.add(entry.slice(3));
-        if (/^[RC]/.test(entry.slice(0, 2)) && tokens[index + 1]) {
-            paths.add(tokens[++index]);
+        const code = entry.slice(0, 2);
+        entries.push({ code, path: entry.slice(3) });
+        if (/^[RC]/.test(code) && tokens[index + 1]) {
+            entries.push({ code, path: tokens[++index] });
         }
     }
-    return [...paths];
+    return entries;
 }
 
 async function inspectWorkingTree({ repoDir }) {
@@ -83,15 +89,23 @@ async function inspectWorkingTree({ repoDir }) {
     } catch (err) {
         if (err.reason !== 'git_command_failed') throw err;
     }
-    const paths = parseStatusPaths(status);
+    const entries = parseStatusEntries(status);
+    // `??` is untracked: build output, caches, the release marker. Only a
+    // modification/deletion/rename of a TRACKED path means the working tree no
+    // longer is the commit.
+    const tracked = entries.filter(entry => entry.code !== '??').map(entry => entry.path);
+    const untracked = entries.filter(entry => entry.code === '??').map(entry => entry.path);
     return {
         repoDir: absoluteRepoDir,
         branch: branch || '(detached)',
         commitSha: head,
-        dirty: paths.length > 0,
-        dirtyCount: paths.length,
-        dirtyFiles: paths.slice(0, 100),
-        dirtyFilesTruncated: paths.length > 100,
+        dirty: tracked.length > 0,
+        dirtyCount: tracked.length,
+        dirtyFiles: tracked.slice(0, 100),
+        dirtyFilesTruncated: tracked.length > 100,
+        // Reported so a refusal or a no-op is explainable, never blocking.
+        untrackedCount: untracked.length,
+        untrackedFiles: untracked.slice(0, 20),
     };
 }
 
@@ -199,10 +213,19 @@ async function checkoutRevision({
         throw new GitError('not_a_git_checkout', `${repoDir} is not a git checkout`);
     }
     const recovered = await recoverInterruptedCheckout({ repoDir });
-    if (!allowDirty && !(await isClean({ repoDir }))) {
-        throw new GitError('dirty_checkout', 'working tree has local changes; refusing to overwrite them');
+    const before = await inspectWorkingTree({ repoDir });
+    if (!allowDirty && before.dirty) {
+        throw new GitError('dirty_checkout',
+            `working tree has ${before.dirtyCount} modified tracked file(s); refusing to overwrite them`);
     }
-    const previousSha = await currentHead({ repoDir });
+    // Already at the requested commit: there is nothing to fetch or switch to, so
+    // do not touch the tree at all. This is the retry path after a rollout that
+    // stopped later (a failed restart, an aborted stage) and it is also what
+    // keeps a host's untracked caches irrelevant to redeploying the same commit.
+    if (before.commitSha === sha) {
+        return { commitSha: sha, previousSha: before.commitSha, alreadyCheckedOut: true };
+    }
+    const previousSha = before.commitSha;
     try {
         await git(repoDir, ['fetch', '--depth=1', remote, sha], { timeout: 120_000 });
     } catch (err) {
