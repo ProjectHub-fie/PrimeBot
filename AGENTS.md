@@ -103,6 +103,16 @@ account (`deploy_approval_unattributed`) and no entry
 node env) restores the strict refusal (`deploy_approval_bypassed`);
 `--require-review` does it for one run.
 
+**A stuck rollout is cleared with `deploy-control abort`.** A failed stage whose
+plan-time stop could not reach a node leaves `bot_deployment_state` `DEPLOYING`
+after the lock expires, so every later approval gets `deployment_in_progress`
+(on builds before `58175bd`: `500 internal_error`). `abort` discovers the active
+release from `GET /deploy/status` and calls the rollout's own signed
+`POST /deploy/abort` — no new privilege, no DB edit, works on an old node;
+`rollout_not_active` is a no-op. `scripts/deploy-control-abort.js` holds the pure
+decision (`selectRolloutRelease`/`renderAbortResult`). Tests:
+`tests/deployControlAbort.test.js`.
+
 **`POST /deploy/approve` maps expected refusals.** `DeploymentError` carries
 `reason` + `status`; the router used to turn every throw into `500 internal_error`,
 so a stale `DEPLOYING` state (`deployment_in_progress`) reached the operator as an

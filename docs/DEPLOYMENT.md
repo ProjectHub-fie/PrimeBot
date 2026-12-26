@@ -957,6 +957,27 @@ must have the *other* required reviewer approve (dispatch as a non-reviewer so
 the run actually waits), or turn off **Allow administrators to bypass** on the
 `Production` environment. `--require-review` forces the strict check for one run.
 
+### Recovering a rollout stuck in the fleet — `deploy-control abort`
+
+If a stage fails **and** the plan-time stop cannot reach any node ("could not reach
+the fleet to stop the rollout; the lock expires on its own"), the lock expires but
+`bot_deployment_state` stays `DEPLOYING`. Every later approval is then refused with
+`deployment_in_progress`, which on a build older than `58175bd` surfaces as
+`500 internal_error` at step 12. Clear it with:
+
+    DEPLOYMENT_WEBHOOK_SECRET=…     node scripts/deploy-control.js abort --url "$DEPLOY_CONTROL_URL" \
+        --reason "stuck rollout r28"
+
+It reads `GET /deploy/status` to find the **active** release (never guesses), then
+calls the same signed `POST /deploy/abort` the rollout uses — so no new privilege,
+no database edit, and it works against an already-deployed node. `rollout_not_active`
+is treated as a no-op (idempotent). After it reports `now FAILED`, re-run the
+deployment job: the approval records normally and the rollout continues.
+
+Once the node runs `58175bd` or later this is rarely needed — an abandoned rollout
+(expired lock **and** a state older than the lock TTL) is superseded automatically
+and audited as `stale_rollout_superseded`.
+
 ### Why `POST /deploy/approve` answered `500 internal_error`
 
 `deployment_in_progress` (or `release_outdated`) was thrown as a `DeploymentError`

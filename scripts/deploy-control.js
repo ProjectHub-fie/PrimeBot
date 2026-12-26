@@ -30,6 +30,7 @@ const {
     fingerprint: secretFingerprint, inspect, CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
 } = require('../utils/deployment/secrets');
 const { auditSecretSources } = require('../utils/deployment/envSources');
+const { selectRolloutRelease, renderAbortResult } = require('./deploy-control-abort');
 const {
     ensureVerificationRun, DEFAULT_VERIFICATION_WORKFLOWS,
 } = require('../utils/deployment/releaseVerifier');
@@ -401,7 +402,7 @@ async function main() {
     // /deploy — and fall back to the deploy secret so a two-secret deployment
     // keeps working.
     const isControlOnly = command === 'prepare' || command === 'status' || command === 'check-secret';
-    const isRollout = command === 'approve' || command === 'deploy';
+    const isRollout = command === 'approve' || command === 'deploy' || command === 'abort';
     const chosen = isControlOnly
         ? controlResolved
         : (isRollout && controlResolved.usable ? controlResolved : webhookResolved);
@@ -1012,6 +1013,57 @@ async function main() {
         return;
     }
 
+    if (command === 'abort') {
+        // Stop a rollout that is stuck in the fleet — most often because a stage
+        // failed AND the plan-time stop could not reach a node, leaving the state
+        // DEPLOYING for ever. Approving the next release then refuses with
+        // `deployment_in_progress`, so the only way forward was editing the
+        // database by hand. This uses the SAME signed endpoint the rollout uses
+        // (`POST /deploy/abort`), so it needs no new privilege and works against
+        // an already-deployed node.
+        if (!secretReady) fail(`${secretName} is missing or shorter than 16 characters`);
+        const bases = controlUrls(args.url || process.env.DEPLOY_CONTROL_URL);
+        if (args['skip-preflight'] !== true) await preflightSecrets(bases, chosen);
+
+        // Discover what is active when the operator did not name it: the state row
+        // is authoritative and it is what the approval conflicts with.
+        let abortReleaseId = releaseId;
+        let abortSha = sha;
+        if (!args['release-id'] || !args.sha) {
+            let active = null;
+            const failures = [];
+            for (const base of bases) {
+                const attempt = await get(`${base}/deploy/status`, secret, { soft: true });
+                if (attempt.networkError) { failures.push(`${base}: ${attempt.networkError}`); continue; }
+                if (!attempt.ok) { failures.push(`${base}: ${attempt.status} ${JSON.stringify(attempt.body || {})}`); continue; }
+                active = attempt.body || {};
+                break;
+            }
+            if (!active) fail(`could not read the fleet state to find the active rollout:\n  ${failures.join('\n  ')}`);
+            const picked = selectRolloutRelease(active);
+            if (picked.action === 'noop') {
+                console.log(`nothing to abort: the fleet state is ${picked.status || 'unknown'}`
+                    + `${active.release ? ` for ${active.release}` : ''} (${picked.reason})`);
+                return;
+            }
+            if (!abortReleaseId) abortReleaseId = picked.releaseId;
+            if (!abortSha) abortSha = picked.commitSha;
+            console.log(`active rollout: ${abortReleaseId} (${String(abortSha).slice(0, 12)}) is ${picked.status}`);
+        }
+
+        const reason = String(args.reason || 'manual_abort').slice(0, 200);
+        const payload = { releaseId: abortReleaseId, commitSha: abortSha, reason };
+        const result = await post(`${bases[0]}/deploy/abort`, payload, secret);
+        if (!result.ok && !(result.body && result.body.error === 'rollout_not_active')) {
+            // `rollout_not_active` is the idempotent case: the rollout already
+            // finished, so there is nothing to stop and nothing to report.
+            fail(`abort rejected (${result.status}): ${explainRejection(result, { secretName, secret })}`);
+        }
+        console.log(renderAbortResult(result));
+        if (result.ok) console.log('the next approval can proceed — re-run the deployment job');
+        return;
+    }
+
     if (command === 'status') {
         // Read-only: Section 1 confirms the release it just registered is
         // READY for the exact commit, and the deployment summary shows the
@@ -1073,8 +1125,8 @@ async function main() {
         return;
     }
 
-    fail(`unknown command "${command || ''}" — use "prepare", "approve", "status", "probe", "identity",`
-        + ' "fingerprint", "compare" or "audit"');
+    fail(`unknown command "${command || ''}" — use "prepare", "approve", "abort", "status", "probe",`
+        + ' "identity", "fingerprint", "compare" or "audit"');
 }
 
 if (require.main === module) {
