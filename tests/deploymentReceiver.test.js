@@ -345,6 +345,28 @@ test('receiver: a shard preflight failure blocks the restart before any checkout
     } finally { await h.close(); }
 });
 
+test('receiver: a database rollout failure logs the operation and PostgreSQL code without exposing its message', async () => {
+    const h = await harness();
+    try {
+        h.store.upsertNode = async () => {
+            throw Object.assign(new Error('database detail must not be logged'), {
+                code: '42P08',
+                deploymentOperation: 'upsertNode',
+            });
+        };
+        const res = await post(h, PAYLOAD);
+        assert.equal(res.status, 409);
+        assert.equal((await res.json()).error, 'rollout_refused');
+
+        const logs = h.logger.lines.join('\n');
+        assert.match(logs, /database operation upsertNode failed/);
+        assert.match(logs, /"postgresCode":"42P08"/);
+        assert.equal(logs.includes('database detail must not be logged'), false);
+        assert.equal(logs.includes(SECRET), false);
+        assert.equal(h.gitCalls.length, 0, 'database failure does not proceed to checkout');
+    } finally { await h.close(); }
+});
+
 test('receiver: a request for another node is rejected', async () => {
     const h = await harness();
     try {
