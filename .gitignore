@@ -17,6 +17,9 @@ dashboard/public/version.json
 # Written by each node after a successful deployment; it is not source code.
 .primebot-release.json
 
+# Restart intent written by the deployment receiver; consumed by the next boot.
+.primebot-restart.json
+
 # Local Netlify folder
 .netlify
 

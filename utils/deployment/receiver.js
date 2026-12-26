@@ -26,6 +26,7 @@ const { DEFAULT_VERIFICATION_WORKFLOWS } = require('./releaseVerifier');
 const { describeGithubVerification } = require('./config');
 const { normalizeSha, getBuildInfo } = require('../../shared/buildInfo');
 const { NODE_STATUS, ACTIVE_STATUSES } = require('./coordinator');
+const { createRestartController, detectSupervisor } = require('./restart');
 
 const MAX_BODY_BYTES = 16 * 1024;
 
@@ -75,13 +76,24 @@ function readBody(req, limit = MAX_BODY_BYTES) {
  */
 function createDeploymentReceiver({
     config, coordinator, store, gitOps, verifyRelease, verifyApproval, restart, preflightShards,
-    logger = console, buildInfo = getBuildInfo,
+    logger = console, buildInfo = getBuildInfo, restartController = null,
 }) {
     if (!config || !coordinator || !store) throw new Error('receiver requires config, coordinator and store');
     const git = gitOps || require('./git');
     const verifier = verifyRelease || require('./releaseVerifier').verifyRelease;
     const approvalVerifier = verifyApproval || require('./releaseVerifier').verifyDeployApproval;
     const nodeId = config.nodeId;
+
+    // How this node can restart itself. Order of preference:
+    //   1. an injected `restart` (tests, or a host integration),
+    //   2. DEPLOYMENT_RESTART_COMMAND (an explicit operator command),
+    //   3. the launcher that already supervises this process (`npm start` →
+    //      start-bot.js → index.js) — no configuration, no privileges,
+    //   4. nothing → RESTART_REQUIRED, reported honestly.
+    const supervisor = detectSupervisor({ env: config.env || process.env });
+    const supervisorRestart = restartController || (supervisor.supervised
+        ? createRestartController({ repoDir: config.repoDir, strategy: 'supervisor', logger })
+        : null);
 
     const redactSecrets = (value) => {
         let text = String(value == null ? '' : value);
@@ -611,30 +623,82 @@ function createDeploymentReceiver({
             return json(res, 500, { ok: false, error: err.reason || 'checkout_failed' });
         }
 
-        if (!config.restartCommand && !restart) {
-            // Honest outcome: files are in place, but this host needs a manual
-            // restart. The rollout must not be reported as deployed.
+        const strategy = restart ? 'injected'
+            : config.restartCommand ? 'command'
+                : supervisorRestart ? 'supervisor'
+                    : null;
+
+        if (!strategy) {
+            // Honest outcome: files are in place, but nothing here can restart
+            // this host. The rollout must not be reported as deployed.
             await coordinator.nodeResult({
                 releaseId, nodeId, status: NODE_STATUS.RESTART_REQUIRED,
-                error: 'restart_command_unconfigured',
+                error: 'restart_unavailable',
             });
-            log('warn', `release ${releaseId} staged; manual restart required (no DEPLOYMENT_RESTART_COMMAND)`);
+            log('warn', `release ${releaseId} staged; no restart mechanism available `
+                + '(not started by start-bot.js, no DEPLOYMENT_RESTART_COMMAND)');
             return json(res, 202, {
                 ok: true, accepted: true, manual: true, nodeId, releaseId, commitSha,
                 status: NODE_STATUS.RESTART_REQUIRED,
-                instructions: 'Restart the PrimeBot process from the host panel to finish this stage.',
+                restart: 'unavailable',
+                instructions: 'Start the bot with `npm start` (the start-bot.js launcher) so the '
+                    + 'receiver can restart it, or configure DEPLOYMENT_RESTART_COMMAND.',
             });
         }
 
-        json(res, 202, { ok: true, accepted: true, nodeId, releaseId, commitSha, status: 'RESTARTING' });
-        setImmediate(() => {
+        // A supervisor restart is decided BEFORE the response so a loop guard can
+        // still answer 409 (the rollout then stops instead of waiting 5 minutes).
+        let restartPlan = null;
+        if (strategy === 'supervisor') {
+            restartPlan = supervisorRestart.request({
+                releaseId, commitSha, requestedBy: payload.owner || 'workflow',
+            });
+            if (!restartPlan.accepted) {
+                const error = restartPlan.reason || 'restart_refused';
+                await coordinator.nodeResult({
+                    releaseId, nodeId, status: NODE_STATUS.FAILED, error,
+                });
+                log('error', `restart refused for ${releaseId}: ${error}`
+                    + `${restartPlan.attempts ? ` (after ${restartPlan.attempts} attempt(s))` : ''}`);
+                return json(res, 409, { ok: false, error, attempts: restartPlan.attempts || null });
+            }
+            await coordinator.nodeResult({
+                releaseId, nodeId, status: NODE_STATUS.HEALTH_CHECK,
+                detail: { restart: 'supervisor', attempt: restartPlan.attempts },
+            });
+        }
+
+        json(res, 202, {
+            ok: true, accepted: true, nodeId, releaseId, commitSha, status: 'RESTARTING',
+            restart: strategy, attempt: restartPlan ? restartPlan.attempts : null,
+        });
+        // Only act once the 202 is on the wire: the rollout treats the closed
+        // socket as "restarting" and keeps polling, but it must first see that
+        // the request was accepted.
+        // `finish` and `close` both fire on a normal response, so the trigger is
+        // latched: one deployment request restarts the node exactly once.
+        let restartFired = false;
+        const finishRestart = () => {
+            if (restartFired) return undefined;
+            restartFired = true;
+            if (strategy === 'supervisor') {
+                if (restartPlan && typeof restartPlan.arm === 'function') restartPlan.arm();
+                return undefined;
+            }
             try {
                 triggerRestart();
-                log('log', `restart triggered for release ${releaseId}`);
+                log('log', `restart triggered for release ${releaseId} (${strategy})`);
             } catch (err) {
                 log('error', `restart failed: ${err.message}`);
             }
-        });
+            return undefined;
+        };
+        if (typeof res.once === 'function') {
+            res.once('finish', finishRestart);
+            res.once('close', finishRestart);
+            return undefined;
+        }
+        setImmediate(finishRestart);
         return undefined;
     }
 
@@ -743,17 +807,30 @@ function createDeploymentReceiver({
         const build = buildInfo();
         const state = await store.getState();
         const node = state.releaseId ? await store.getNode(state.releaseId, nodeId) : null;
+        // The node proves the deploy: when THIS process reports the expected SHA
+        // the stage is complete, even if the row was last written before the
+        // restart (that is exactly the supervised-restart window). A FAILED /
+        // STALE / RESTART_REQUIRED row is never upgraded here.
+        const expectedSha = state.commitSha || null;
+        const runningSha = build.commitSha;
+        const inFlight = node && [NODE_STATUS.PENDING, NODE_STATUS.DEPLOYING, NODE_STATUS.HEALTH_CHECK]
+            .includes(node.status);
+        const effectiveStatus = node
+            ? (inFlight && expectedSha && runningSha === expectedSha ? NODE_STATUS.DEPLOYED : node.status)
+            : 'IDLE';
         return json(res, 200, {
             ok: true,
             nodeId,
             role: config.role,
-            runningSha: build.commitSha,
+            runningSha,
             releaseId: build.releaseId,
             uptimeSeconds: Math.round(process.uptime()),
-            expectedSha: state.commitSha || null,
-            status: node ? node.status : 'IDLE',
+            expectedSha,
+            status: effectiveStatus,
             release: state.releaseId,
             error: node ? node.error : null,
+            pid: process.pid,
+            restart: supervisorRestart ? supervisorRestart.state() : null,
         });
     }
 
@@ -889,6 +966,24 @@ function createDeploymentReceiver({
         });
     });
 
+    /**
+     * Did the restart that this launcher performed land on the staged commit?
+     *
+     * Runs once, as the receiver comes up. A confirmed restart deletes the
+     * journal so the next release starts with a clean attempt budget; a mismatch
+     * keeps it, which is what makes the launcher's next restart count against
+     * `maxAttempts` instead of looping silently.
+     */
+    function reconcileRestart() {
+        if (!supervisorRestart || typeof supervisorRestart.reconcileOnBoot !== 'function') return null;
+        try {
+            return supervisorRestart.reconcileOnBoot({ commitSha: buildInfo().commitSha });
+        } catch (err) {
+            log('warn', `restart reconciliation failed: ${err.message}`);
+            return null;
+        }
+    }
+
     function start() {
         return new Promise((resolve, reject) => {
             server.once('error', reject);
@@ -896,6 +991,14 @@ function createDeploymentReceiver({
                 server.removeListener('error', reject);
                 log('log', `receiver listening on ${config.bind}:${config.port}`);
                 log(config.githubToken ? 'log' : 'warn', describeGithubVerification(config));
+                if (supervisorRestart) {
+                    log('log', `automatic restart available — supervised by start-bot.js `
+                        + `(${supervisorRestart.strategy}); no panel restart needed`);
+                } else if (!config.restartCommand && !restart) {
+                    log('warn', 'no automatic restart: this process is not supervised by start-bot.js '
+                        + 'and DEPLOYMENT_RESTART_COMMAND is unset — deployments will require a manual restart');
+                }
+                reconcileRestart();
                 resolve(server);
             });
         });
@@ -905,7 +1008,10 @@ function createDeploymentReceiver({
         return new Promise((resolve) => server.close(() => resolve()));
     }
 
-    return { server, start, stop, handleDeploy, handleStatus, handleHealth, nodeId };
+    return {
+        server, start, stop, handleDeploy, handleStatus, handleHealth, nodeId,
+        reconcileRestart, restartController: supervisorRestart,
+    };
 }
 
 /** Build signed headers for a request (used by scripts and tests). */

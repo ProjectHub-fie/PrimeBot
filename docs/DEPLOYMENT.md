@@ -957,6 +957,56 @@ must have the *other* required reviewer approve (dispatch as a non-reviewer so
 the run actually waits), or turn off **Allow administrators to bypass** on the
 `Production` environment. `--require-review` forces the strict check for one run.
 
+### Automatic restart on the node (no host-panel step)
+
+A node no longer stops at "files staged, manual restart required". The restart is
+performed by the process lifecycle the panel already runs:
+
+    npm start  →  start-bot.js (launcher)  →  index.js (bot + deployment receiver)
+
+1. `POST /deploy` verifies, checks out the exact SHA, writes `.primebot-release.json`
+   and records `.primebot-restart.json` (`releaseId`, `commitSha`, attempt).
+2. It answers **202 `{ status: "RESTARTING", restart: "supervisor" }`**.
+3. Once the response is flushed the bot exits with code **75**
+   (`DEPLOY_RESTART_EXIT_CODE`).
+4. `start-bot.js` recognises 75 as a *deployment* restart: it starts `index.js`
+   again after 1.5 s, in the same directory and environment, so the new checkout
+   is what runs. It does **not** spend the crash-restart budget (otherwise ~20
+   deploys would trip `MAX_RESTARTS` and take the node offline), but a storm is
+   still bounded: 10 deployment restarts inside 10 minutes → the launcher gives
+   up loudly instead of looping.
+5. The new process reads `.primebot-release.json`, reports that SHA in
+   `bot_node_status` and in `/deploy/status`, and `reportRunningRelease()` marks
+   the node `DEPLOYED` — the *restarted* process is what proves the deploy.
+6. `scripts/deploy-rollout.js` keeps polling through the closed socket and only
+   advances to the next node when it sees `status: DEPLOYED` **and**
+   `runningSha === approved SHA` (default timeout 5 min per node).
+
+Safety properties:
+
+* **Idempotent** — a duplicate `POST /deploy` while a restart is pending returns
+  "already restarting"; the exit is latched, so one request restarts a node once.
+* **Bounded** — the journal is only cleared when the new process confirms the
+  staged SHA. After 3 attempts that do not come up on that commit,
+  `POST /deploy` answers **409 `restart_loop_detected`** (the rollout stops with a
+  reason instead of waiting out its timeout). A journal older than 15 minutes is
+  treated as history, so an old failure can never block a new release.
+* **Honest** — no `DEPLOYED` without a restarted process on the approved SHA; a
+  FAILED row is never upgraded by a matching SHA; a node that cannot restart at
+  all still reports `RESTART_REQUIRED` with instructions.
+
+**Panel configuration:** the Wispbyte start command must be the launcher —
+`npm start` (i.e. `node start-bot.js`). Nothing else is required: no systemd, no
+PM2, no Docker socket, no privileged access, no `DEPLOYMENT_RESTART_COMMAND`.
+If a host runs `node index.js` directly the receiver logs
+`no automatic restart: this process is not supervised by start-bot.js …` and a
+deployment on that node reports `RESTART_REQUIRED` rather than a false success.
+`DEPLOYMENT_RESTART_COMMAND` remains supported and takes precedence when set.
+
+Files: `start-bot.js`, `utils/deployment/restartPolicy.js`,
+`utils/deployment/restart.js`, `utils/deployment/receiver.js`,
+`scripts/deploy-rollout.js`. Tests: `tests/deploymentAutoRestart.test.js`.
+
 ### `dirty_checkout` on a host whose cache lives in the checkout
 
 A Wispbyte node keeps its npm cache inside the checkout (`/home/container/.npm/_cacache/**`),

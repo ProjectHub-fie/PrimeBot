@@ -103,6 +103,18 @@ account (`deploy_approval_unattributed`) and no entry
 node env) restores the strict refusal (`deploy_approval_bypassed`);
 `--require-review` does it for one run.
 
+**Restart is automatic, via the launcher.** `POST /deploy` stages the release, answers
+202 `RESTARTING`, then the bot exits **75** (`utils/deployment/restartPolicy.js`) and
+`start-bot.js` — the launcher the panel already runs (`npm start`) — starts
+`index.js` again on the new checkout, without spending the crash budget (bounded to
+10 deploy-restarts / 10 min). No systemd/PM2/Docker/privileged access, no
+`DEPLOYMENT_RESTART_COMMAND`. `.primebot-restart.json` is the attempt journal:
+cleared when the restarted process confirms the staged SHA, else it counts toward
+3 attempts and then refuses with `restart_loop_detected`. `deploy-rollout.js`
+waits for `DEPLOYED` + `runningSha === approved SHA` (5 min/node) and its
+`abortRollout` now stops **every** node, so one unreachable node cannot leave the
+fleet in `HEALTH_CHECK`. Tests: `tests/deploymentAutoRestart.test.js`.
+
 **`dirty_checkout` = tracked drift only.** A host's npm cache (`/home/container/.npm/_cacache/**`,
 1 767 untracked files) used to block every rollout. `utils/deployment/git.js`
 `inspectWorkingTree` now separates tracked modifications (`dirty`) from untracked

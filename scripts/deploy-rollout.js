@@ -64,9 +64,25 @@ const sleepDefault = (ms) => new Promise(resolve => setTimeout(resolve, ms));
  * Ask the fleet to stop an in-flight rollout. Best effort: the first node that
  * answers wins, and a failure here must not mask the rollout failure itself.
  */
+/**
+ * Stop the rollout everywhere.
+ *
+ * Every node is tried, not just the first one that answers: a stage fails on ONE
+ * node, and that node is typically the reason the rollout must stop — leaving the
+ * others in `HEALTH_CHECK` (and holding the fleet lock) because the failed node
+ * could not be reached is how a deployment state gets stuck until the TTL.
+ *
+ * An unreachable node is not a lock leak: the lock is a single row with an
+ * expiry, so the worst case stays bounded. What must not happen is silently
+ * assuming the fleet stopped, so each node's outcome is reported.
+ */
 async function abortRollout({ nodes, secret, releaseId, commitSha, request, nodeId, reason, log }) {
+    const summary = { stopped: [], skipped: [], failed: [] };
     for (const node of nodes) {
-        if (!node.url) continue;
+        if (!node.url) {
+            summary.skipped.push({ nodeId: node.nodeId, reason: 'url_unconfigured' });
+            continue;
+        }
         try {
             const res = await signedFetch({
                 secret, url: `${node.url}/deploy/abort`, method: 'POST', request,
@@ -74,15 +90,28 @@ async function abortRollout({ nodes, secret, releaseId, commitSha, request, node
             });
             const body = await safeJson(res);
             if (res.ok && body && body.ok) {
-                log(`■ rollout stopped in the fleet: ${body.status}`);
-                return body;
+                summary.stopped.push({ nodeId: node.nodeId, status: body.status });
+                log(`■ ${node.nodeId}: rollout stopped (${body.status})`);
+            } else {
+                // 409 rollout_not_active is expected on a node that already
+                // finished or never started — it is reported, not treated as
+                // a failure to stop the fleet.
+                summary.skipped.push({
+                    nodeId: node.nodeId, reason: (body && (body.error || body.reason)) || `http_${res.status}`,
+                });
+                log(`· ${node.nodeId}: nothing to stop (${summary.skipped.at(-1).reason})`);
             }
-        } catch {
-            // try the next node
+        } catch (err) {
+            summary.failed.push({ nodeId: node.nodeId, reason: err.message });
+            log(`⚠ ${node.nodeId}: could not be reached to stop the rollout (${err.message})`);
         }
     }
-    log('⚠ could not reach the fleet to stop the rollout; the lock expires on its own');
-    return null;
+    if (!summary.stopped.length) {
+        log('⚠ the rollout could not be stopped through any node; '
+            + 'the deployment lock expires on its own (DEPLOYMENT lock TTL), no state is left stuck');
+    }
+    summary.ok = summary.stopped.length > 0;
+    return summary;
 }
 
 /**
