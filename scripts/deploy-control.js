@@ -30,7 +30,7 @@ const {
     fingerprint: secretFingerprint, inspect, CONTROL_SECRET_VAR, WEBHOOK_SECRET_VAR,
 } = require('../utils/deployment/secrets');
 const { auditSecretSources } = require('../utils/deployment/envSources');
-const { selectRolloutRelease, renderAbortResult } = require('./deploy-control-abort');
+const { selectRolloutRelease, renderAbortResult, isStaleRollout } = require('./deploy-control-abort');
 const {
     ensureVerificationRun, DEFAULT_VERIFICATION_WORKFLOWS,
 } = require('../utils/deployment/releaseVerifier');
@@ -401,7 +401,8 @@ async function main() {
     // secret when it is usable — the receiver accepts it on /deploy/approve and
     // /deploy — and fall back to the deploy secret so a two-secret deployment
     // keeps working.
-    const isControlOnly = command === 'prepare' || command === 'status' || command === 'check-secret';
+    const isControlOnly = command === 'prepare' || command === 'status' || command === 'check-secret'
+        || command === 'fleet-state';
     const isRollout = command === 'approve' || command === 'deploy' || command === 'abort';
     const chosen = isControlOnly
         ? controlResolved
@@ -1013,6 +1014,67 @@ async function main() {
         return;
     }
 
+    /**
+     * Read the ACTIVE rollout from the fleet, using the control secret.
+     *
+     * `GET /deploy/status` names the active release; `GET /deploy/release` then
+     * carries its lock and per-node rows. Both are read-only, so this can run on
+     * the failure path without changing anything.
+     */
+    async function readActiveRollout(bases, control, secretNameForError) {
+        if (!control.usable) {
+            return { ok: false, error: `${secretNameForError || 'DEPLOYMENT_CONTROL_SECRET'} is missing or shorter than 16 characters` };
+        }
+        const failures = [];
+        for (const base of bases) {
+            const status = await get(`${base}/deploy/status`, control.value, { soft: true });
+            if (status.networkError) { failures.push(`${base}: ${status.networkError}`); continue; }
+            if (!status.ok) { failures.push(`${base}: /deploy/status ${status.status}`); continue; }
+            const body = status.body || {};
+            if (!body.release) return { ok: true, base, state: body, release: null };
+            const view = await get(`${base}/deploy/release?releaseId=${encodeURIComponent(body.release)}`,
+                control.value, { soft: true });
+            if (view.networkError) { failures.push(`${base}: ${view.networkError}`); continue; }
+            if (!view.ok) { failures.push(`${base}: /deploy/release ${view.status}`); continue; }
+            return { ok: true, base, state: body, release: view.body || null };
+        }
+        return { ok: false, error: failures.join('; ') };
+    }
+
+    if (command === 'fleet-state') {
+        // Read-only and log-visible: the deployment summary goes to the step
+        // summary, which is invisible in the job log — this prints to stdout so a
+        // stuck rollout can actually be diagnosed from the run output.
+        if (!controlResolved.usable) {
+            fail(`DEPLOYMENT_CONTROL_SECRET is missing or shorter than 16 characters`);
+        }
+        const bases = controlUrls(args.url || process.env.DEPLOY_CONTROL_URL);
+        const active = await readActiveRollout(bases, controlResolved, 'DEPLOYMENT_CONTROL_SECRET');
+        if (!active.ok) fail(`could not read the fleet state: ${active.error}`);
+        const { state, release } = active;
+        console.log(`fleet state (${active.base}):`);
+        console.log(`  rollout      : ${state.status || 'unknown'}${state.release ? ` for ${state.release}` : ''}`
+            + `${state.expectedSha ? ` (${String(state.expectedSha).slice(0, 12)})` : ''}`);
+        if (!release) return;
+        const rollout = release.rollout || {};
+        console.log(`  state row    : ${rollout.status || 'unknown'}`
+            + `${rollout.stage ? ` at ${rollout.stage}` : ''}`
+            + `${rollout.approvedBy ? ` · approved by ${rollout.approvedBy}` : ''}`
+            + `${rollout.approvedAt ? ` at ${rollout.approvedAt}` : ''}`
+            + `${rollout.updatedAt ? ` · updated ${rollout.updatedAt}` : ''}`);
+        if (rollout.failure) console.log(`  failure      : ${rollout.failure}`);
+        const lock = release.lock;
+        console.log(`  lock         : ${lock && lock.held
+            ? `held by ${lock.owner} (expires ${lock.expiresAt})` : 'not held'}`);
+        for (const node of release.nodes || []) {
+            console.log(`  ${String(node.nodeId || '?').toUpperCase()}: ${node.status}`
+                + `${node.stage ? ` (stage ${node.stage})` : ''}`
+                + `${node.runningSha ? ` running ${String(node.runningSha).slice(0, 12)}` : ''}`
+                + `${node.error ? ` · ${node.error}` : ''}`);
+        }
+        return;
+    }
+
     if (command === 'abort') {
         // Stop a rollout that is stuck in the fleet — most often because a stage
         // failed AND the plan-time stop could not reach a node, leaving the state
@@ -1049,6 +1111,32 @@ async function main() {
             if (!abortReleaseId) abortReleaseId = picked.releaseId;
             if (!abortSha) abortSha = picked.commitSha;
             console.log(`active rollout: ${abortReleaseId} (${String(abortSha).slice(0, 12)}) is ${picked.status}`);
+        }
+
+        if (args['only-if-stale']) {
+            // Automatic recovery (the workflow's failure path) may only stop a
+            // rollout that is provably abandoned. A live one is left alone, and
+            // the caller is told why, with a distinct exit code so a CI step can
+            // branch on it instead of guessing from a message.
+            const probe = await readActiveRollout(bases, controlResolved, 'DEPLOYMENT_CONTROL_SECRET');
+            if (!probe.ok) {
+                fail(`refusing --only-if-stale without the fleet state: ${probe.error}`);
+            }
+            const verdict = isStaleRollout({
+                state: probe.release ? (probe.release.rollout || {}) : probe.state,
+                release: probe.release,
+                minAgeMs: args['min-age-ms'] ? Number(args['min-age-ms']) : undefined,
+            });
+            console.log(`stale check: ${verdict.stale ? 'STALE' : 'NOT STALE'} (${verdict.reason}`
+                + `${verdict.ageMs != null ? `, age ${Math.round(verdict.ageMs / 1000)}s` : ''}`
+                + `, lock ${verdict.lockHeld ? 'held' : 'not held'}, ${verdict.inFlight} node(s) in flight)`);
+            if (!verdict.stale) {
+                console.log('the rollout looks live — nothing was stopped');
+                process.exitCode = 3;
+                return;
+            }
+            if (!abortReleaseId && probe.state && probe.state.release) abortReleaseId = String(probe.state.release);
+            if (!abortSha && probe.state && probe.state.expectedSha) abortSha = String(probe.state.expectedSha);
         }
 
         const reason = String(args.reason || 'manual_abort').slice(0, 200);
@@ -1125,7 +1213,7 @@ async function main() {
         return;
     }
 
-    fail(`unknown command "${command || ''}" — use "prepare", "approve", "abort", "status", "probe",`
+    fail(`unknown command "${command || ''}" — use "prepare", "approve", "abort", "fleet-state", "status", "probe",`
         + ' "identity", "fingerprint", "compare" or "audit"');
 }
 

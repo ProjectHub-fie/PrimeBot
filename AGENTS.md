@@ -103,6 +103,15 @@ account (`deploy_approval_unattributed`) and no entry
 node env) restores the strict refusal (`deploy_approval_bypassed`);
 `--require-review` does it for one run.
 
+**Step 12 self-heals one abandoned rollout.** On a refused approval the deploy job
+now prints `deploy-control fleet-state` (log-visible: active rollout, state row,
+lock, node rows), then runs `abort --only-if-stale` and retries the SAME verified
+approval once. `--only-if-stale` exits 3 ("looks live") unless the lock is not held
+**and** no node is `PENDING/DEPLOYING/HEALTH_CHECK` **and** the state is older than
+the lock TTL (`updatedAt`, else `approvedAt`). The lock is taken once and never
+renewed, so "lock lapsed" alone is never treated as staleness. Tests:
+`tests/deployControlAbort.test.js`.
+
 **A stuck rollout is cleared with `deploy-control abort`.** A failed stage whose
 plan-time stop could not reach a node leaves `bot_deployment_state` `DEPLOYING`
 after the lock expires, so every later approval gets `deployment_in_progress`

@@ -767,6 +767,7 @@ function createDeploymentReceiver({
                 releaseId: state.releaseId,
                 approvedBy: state.approvedBy || null,
                 approvedAt: state.approvedAt || null,
+                updatedAt: state.updatedAt || null,
                 failure: state.failure || null,
             },
             lock: lock ? {

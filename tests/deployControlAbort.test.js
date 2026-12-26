@@ -21,7 +21,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-    selectRolloutRelease, renderAbortResult, ABORT_ACTIVE_STATES,
+    selectRolloutRelease, renderAbortResult, isStaleRollout, ABORT_ACTIVE_STATES,
 } = require('../scripts/deploy-control-abort');
 const { DeploymentCoordinator, STATUS } = require('../utils/deployment/coordinator');
 
@@ -101,4 +101,97 @@ test('abort: clearing the state is what lets the next approval through', async (
     const approved = await coordinator.recordApproval({ releaseId: 'rel-30', approver: 'devprojecthub' });
     assert.equal(approved.releaseId, 'rel-30');
     assert.equal(approved.status, STATUS.DEPLOYING);
+});
+
+
+// ── automatic recovery: only a provably abandoned rollout may be stopped ───
+
+const hourAgo = () => new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
+function staleShape(overrides = {}) {
+    return {
+        state: { status: 'DEPLOYING', stage: 'sn1', approvedAt: hourAgo(), updatedAt: hourAgo() },
+        release: { lock: { held: false, expired: true }, nodes: [{ nodeId: 'sn1', status: 'RESTART_REQUIRED' }] },
+        ...overrides,
+    };
+}
+
+test('stale: an abandoned rollout is stale (the production shape)', () => {
+    const verdict = isStaleRollout(staleShape());
+    assert.equal(verdict.stale, true);
+    assert.equal(verdict.reason, 'lock_lapsed_and_every_node_terminal');
+    assert.equal(verdict.lockHeld, false);
+    assert.equal(verdict.inFlight, 0);
+});
+
+test('stale: a HELD lock is never stale, however old the state looks', () => {
+    const verdict = isStaleRollout(staleShape({ release: { lock: { held: true }, nodes: [] } }));
+    assert.equal(verdict.stale, false);
+    assert.equal(verdict.reason, 'lock_held');
+});
+
+test('stale: a node still in flight is never stale, even with a lapsed lock', () => {
+    // The lock has a TTL and is never renewed, so a long healthy rollout can show
+    // an expired lock — the node row is what proves progress.
+    for (const status of ABORT_ACTIVE_STATES) {
+        const verdict = isStaleRollout(staleShape({
+            release: { lock: { held: false }, nodes: [{ nodeId: 'sn2', status }] },
+        }));
+        assert.equal(verdict.stale, false, `${status} must block the automatic abort`);
+        assert.equal(verdict.reason, 'node_in_flight');
+    }
+});
+
+test('stale: a recent state is not stale while the lock has only just lapsed', () => {
+    const fresh = new Date(Date.now() - 60_000).toISOString();
+    const verdict = isStaleRollout(staleShape({
+        state: { status: 'DEPLOYING', updatedAt: fresh },
+    }));
+    assert.equal(verdict.stale, false);
+    assert.equal(verdict.reason, 'too_recent');
+    // The lock TTL is the threshold, so the same row is stale once it passes.
+    assert.equal(isStaleRollout(staleShape({ state: { status: 'DEPLOYING', updatedAt: fresh } }),
+        ).stale, false);
+});
+
+test('stale: an old build without updatedAt falls back to approvedAt', () => {
+    const verdict = isStaleRollout(staleShape({
+        state: { status: 'DEPLOYING', approvedAt: hourAgo() },
+    }));
+    assert.equal(verdict.stale, true, 'approvedAt is enough when updatedAt is missing');
+    // …and a rollout approved seconds ago is not stale.
+    const recent = isStaleRollout(staleShape({
+        state: { status: 'DEPLOYING', approvedAt: new Date().toISOString() },
+    }));
+    assert.equal(recent.stale, false);
+});
+
+test('stale: a finished rollout is not a candidate at all', () => {
+    for (const status of ['IDLE', 'FAILED', 'DEPLOYED', 'OUTDATED', 'AWAITING_APPROVAL']) {
+        const verdict = isStaleRollout(staleShape({ state: { status, updatedAt: hourAgo() } }));
+        assert.equal(verdict.stale, false);
+        assert.equal(verdict.reason, 'no_active_rollout');
+    }
+});
+
+test('recovery: the workflow inspects the state and retries the same approval once', () => {
+    const workflow = require('node:fs').readFileSync(
+        require('node:path').resolve(__dirname, '..', 'deploy/workflows/release-deploy.yml'), 'utf8');
+    const step = workflow.slice(
+        workflow.indexOf('Record the environment approval in the fleet'),
+        workflow.indexOf('Install dependencies', workflow.indexOf('Record the environment approval in the fleet')),
+    );
+    // Approval is still the node-verified one: the retry re-runs `approve`.
+    assert.match(step, /node scripts\/deploy-control\.js approve/);
+    assert.match(step, /--deploy-run-id "\$\{\{ github\.run_id \}\}"/);
+    assert.match(step, /--approval-mode "\$\{\{ steps\.approval\.outputs\.approval_mode \}\}"/);
+    // Recovery is inspection + a staleness-gated abort, then one retry.
+    assert.match(step, /fleet-state/);
+    assert.match(step, /--only-if-stale/);
+    assert.equal((step.match(/^\s+approve\(\) \{$/gm) || []).length, 1, 'one approve definition');
+    assert.match(step, /if approve; then/, 'the first attempt uses it');
+    assert.equal((step.match(/^\s+approve$/gm) || []).length, 1, 'exactly one retry');
+    // A live rollout must not be stopped: the abort branch is conditional.
+    assert.match(step, /if node scripts\/deploy-control\.js abort/);
+    assert.match(step, /no abandoned rollout could be cleared/);
 });

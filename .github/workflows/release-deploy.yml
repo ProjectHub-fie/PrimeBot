@@ -614,7 +614,14 @@ jobs:
         # The receiver reads this run's review history from GitHub and records
         # the account GitHub saw approve. Nothing here names an approver, so a
         # request cannot manufacture one.
+        #
+        # If the fleet refuses because an EARLIER rollout is still marked active,
+        # the state is inspected and — only when that rollout is provably
+        # abandoned (lock not held AND no node in flight AND older than the lock
+        # TTL) — stopped, then the SAME verified approval is retried once. Nothing
+        # is bypassed: the retry re-verifies this run's approval against GitHub.
         env:
+          DEPLOYMENT_CONTROL_SECRET: ${{ secrets.DEPLOYMENT_CONTROL_SECRET }}
           DEPLOYMENT_WEBHOOK_SECRET: ${{ secrets.DEPLOYMENT_WEBHOOK_SECRET }}
           DEPLOY_CONTROL_URL: ${{ vars.DEPLOY_CONTROL_URL || secrets.NODE_SN1_DEPLOY_URL }}
           RELEASE_ID: ${{ needs.release.outputs.release_id }}
@@ -622,12 +629,34 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$DEPLOY_CONTROL_URL" ] || { echo "::error::set DEPLOY_CONTROL_URL (variable) or NODE_SN1_DEPLOY_URL (secret)"; exit 1; }
-          node scripts/deploy-control.js approve \
-            --url "$DEPLOY_CONTROL_URL" \
-            --release-id "$RELEASE_ID" \
-            --sha "$COMMIT_SHA" \
-            --deploy-run-id "${{ github.run_id }}" \
-            --approval-mode "${{ steps.approval.outputs.approval_mode }}"
+
+          approve() {
+            node scripts/deploy-control.js approve \
+              --url "$DEPLOY_CONTROL_URL" \
+              --release-id "$RELEASE_ID" \
+              --sha "$COMMIT_SHA" \
+              --deploy-run-id "${{ github.run_id }}" \
+              --approval-mode "${{ steps.approval.outputs.approval_mode }}"
+          }
+
+          if approve; then
+            exit 0
+          fi
+
+          echo "::warning::the fleet refused the approval — inspecting the rollout state"
+          node scripts/deploy-control.js fleet-state \
+            --url "$DEPLOY_CONTROL_URL" --skip-preflight || true
+
+          # Exit code 3 means "the rollout looks live": stop, change nothing.
+          if node scripts/deploy-control.js abort \
+              --url "$DEPLOY_CONTROL_URL" --skip-preflight \
+              --only-if-stale --reason "abandoned rollout blocked approval of $RELEASE_ID"; then
+            echo "::notice::stopped an abandoned rollout; retrying the same verified approval once"
+            approve
+          else
+            echo "::error::the approval was refused and no abandoned rollout could be cleared — see the fleet state above"
+            exit 1
+          fi
 
       - name: Install dependencies
         run: |

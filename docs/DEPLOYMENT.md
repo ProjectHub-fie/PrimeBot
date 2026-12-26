@@ -957,6 +957,33 @@ must have the *other* required reviewer approve (dispatch as a non-reviewer so
 the run actually waits), or turn off **Allow administrators to bypass** on the
 `Production` environment. `--require-review` forces the strict check for one run.
 
+### The approval self-heals one abandoned rollout (workflow)
+
+Step 12 no longer stops the run on the first refusal. The script:
+
+1. runs `approve` — the same node-verified approval as before;
+2. on failure prints `deploy-control fleet-state`, which writes the active
+   rollout, its state row, the lock and every node row to the **job log** (the
+   deployment summary lives in the step summary, which is invisible in logs —
+   that is why this stall went undiagnosed for several runs);
+3. runs `abort --only-if-stale`, and **only if that succeeds** retries `approve`
+   once.
+
+`--only-if-stale` (exit code 3 = "looks live") stops a rollout only when all three
+hold:
+
+* the deployment lock is **not held**, and
+* **no node** of that release is in `PENDING`/`DEPLOYING`/`HEALTH_CHECK`, and
+* the state is older than the lock TTL (`--min-age-ms`, default 10 min) — using
+  `updatedAt` where the node reports it, else `approvedAt`.
+
+The lock alone is deliberately not enough: it is acquired once and never renewed,
+so a long-but-healthy rollout can show a lapsed lock. A live rollout always has its
+current node in flight, which fails the second test.
+
+Nothing is approved by this: the retry re-verifies the run's approval against
+GitHub, and a live rollout is left running with the job failing as before.
+
 ### Recovering a rollout stuck in the fleet — `deploy-control abort`
 
 If a stage fails **and** the plan-time stop cannot reach any node ("could not reach
