@@ -997,7 +997,15 @@ async function main() {
         };
         const result = await post(`${base}/deploy/approve`, payload, secret);
         if (!result.ok) {
-            fail(`approval rejected (${result.status}): ${explainRejection(result, { secretName, secret })}`);
+            // The node's own reason and request id are the two things that make a
+            // failed approval actionable: the reason says what was refused, the id
+            // finds the exact request in the node log.
+            const detail = [];
+            if (result.body && result.body.reason) detail.push(String(result.body.reason).slice(0, 300));
+            if (result.body && result.body.requestId) detail.push(`request ${result.body.requestId}`);
+            fail(`approval rejected (${result.status}): ${explainRejection(result, { secretName, secret })}`
+                + `${detail.length ? `
+  ${detail.join(' · ')}` : ''}`);
         }
         console.log(`approval recorded for ${releaseId} by ${result.body.approver}`
             + `${approvalMode === 'admin_bypass' ? ' (admin bypass)' : ''} (${sha}, signed with ${secretName})`);

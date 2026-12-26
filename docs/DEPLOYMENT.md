@@ -957,6 +957,48 @@ must have the *other* required reviewer approve (dispatch as a non-reviewer so
 the run actually waits), or turn off **Allow administrators to bypass** on the
 `Production` environment. `--require-review` forces the strict check for one run.
 
+### Why `POST /deploy/approve` answered `500 internal_error`
+
+`deployment_in_progress` (or `release_outdated`) was thrown as a `DeploymentError`
+— which already carries `reason` and `status = 409` — and the receiver's request
+router turned **every** throw into `500 internal_error`. The operator saw:
+
+    deploy-control: approval rejected (500): internal_error
+
+with no reason and nothing to act on.
+
+The trigger: a previous rollout stopped at a stage and its fleet-stop could not
+reach any node, so `bot_deployment_state` stayed `DEPLOYING` after the lock
+expired. Approving the next release then compared releases, found another
+"active" rollout, and threw. That is an expected refusal, not a server fault.
+
+Three changes, none of which loosens a check:
+
+* **Errors are mapped.** `DeploymentError` → its own HTTP status
+  (`409 deployment_in_progress` / `release_outdated`, `404 release_not_prepared`,
+  `400 …`); a real exception keeps `500 internal_error`; a PostgreSQL error becomes
+  `503 database_error` **with the SQLSTATE and no message**. Every response carries
+  a `requestId`.
+* **An abandoned rollout can be superseded.** `recordApproval` refuses a different
+  release while another is `DEPLOYING`/`HEALTH_CHECK` **unless** the deployment
+  lock is absent/expired **and** the state has not moved for a whole lock TTL
+  (15 min). The supersede is audited (`stale_rollout_superseded` with the previous
+  release, status and age). A live lock still wins — a running rollout is never
+  preempted.
+* **The transition must be durable.** After `recordApproval` the receiver re-reads
+  the state and only answers 200 when the row really is `DEPLOYING` for this
+  release; otherwise `500 approval_not_persisted`. A retried approval of the same
+  release writes nothing (same approver) and never resets the stage.
+
+Diagnostics: `receiver_exception` / `receiver_refused` records carry
+`requestId`, exception name, SQLSTATE, message and (for real faults) the first
+eight stack lines — all through `redact()`, so no secret can appear. The CLI prints
+the node's `reason` and `requestId` under the rejection line.
+
+No migration: every column used already exists (`bot_deployment_state`,
+`bot_deployment_lock`, `bot_deployment_audit`).
+Tests: `tests/deploymentApprovalEndpoint.test.js`.
+
 ### Automatic restart on the node (no host-panel step)
 
 A node no longer stops at "files staged, manual restart required". The restart is

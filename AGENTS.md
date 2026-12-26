@@ -103,6 +103,18 @@ account (`deploy_approval_unattributed`) and no entry
 node env) restores the strict refusal (`deploy_approval_bypassed`);
 `--require-review` does it for one run.
 
+**`POST /deploy/approve` maps expected refusals.** `DeploymentError` carries
+`reason` + `status`; the router used to turn every throw into `500 internal_error`,
+so a stale `DEPLOYING` state (`deployment_in_progress`) reached the operator as an
+opaque server fault. Now: DeploymentError → its status, PG error → `503
+database_error` (+SQLSTATE, no message), anything else stays `500`; every response
+carries `requestId` and the log records name/SQLSTATE/stack (redacted).
+`recordApproval` supersedes an abandoned rollout only when the lock is expired **and**
+the state is older than the lock TTL (audited `stale_rollout_superseded`); a live
+lock still refuses. The approval is re-read before answering 200
+(`approval_not_persisted` otherwise), and a retried approval writes nothing.
+Tests: `tests/deploymentApprovalEndpoint.test.js`.
+
 **Restart is automatic, via the launcher.** `POST /deploy` stages the release, answers
 202 `RESTARTING`, then the bot exits **75** (`utils/deployment/restartPolicy.js`) and
 `start-bot.js` — the launcher the panel already runs (`npm start`) — starts

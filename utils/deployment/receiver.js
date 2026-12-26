@@ -438,11 +438,36 @@ function createDeploymentReceiver({
             const state = await coordinator.recordApproval({
                 releaseId, approver: verification.approver, source,
             });
+            // The rollout only proceeds if the approval is really durable: re-read
+            // the row and refuse to report success on a state that did not change.
+            const persisted = await store.getState();
+            if (!persisted || persisted.releaseId !== releaseId
+                || !ACTIVE_STATUSES.has(persisted.status)) {
+                log('error', `approval for ${releaseId} did not persist `
+                    + `(state=${persisted ? `${persisted.status}/${persisted.releaseId}` : 'missing'})`);
+                return json(res, 500, {
+                    ok: false, error: 'approval_not_persisted', requestId: req.requestId,
+                });
+            }
+            logStructured({
+                type: 'approval_recorded',
+                stage: 'approval',
+                requestId: req.requestId,
+                nodeName: nodeId,
+                releaseId,
+                commitSha,
+                approver: verification.approver,
+                source,
+                status: persisted.status,
+                stageName: persisted.stage,
+                attempt: verification.bypassed ? 'admin_bypass' : 'reviewed',
+            }, 'log');
             log('log', `approval recorded for ${releaseId} by ${verification.approver} (${source})`);
             return json(res, 200, {
                 ok: true, nodeId, releaseId, commitSha,
                 approver: verification.approver, approvedAt: state.approvedAt,
-                status: state.status, stage: state.stage,
+                status: persisted.status, stage: persisted.stage,
+                source, requestId: req.requestId,
             });
         }
 
@@ -932,6 +957,9 @@ function createDeploymentReceiver({
         if (!handler) return json(res, 404, { ok: false, error: 'not_found' });
         const traced = ['/deploy/prepare', '/deploy/approve', '/deploy'].includes(url);
         const startedAt = Date.now();
+        // One id ties the request log, the handler log and the error log together,
+        // so an operator can find the exact request behind a failure.
+        req.requestId = crypto.randomUUID();
         const responseChunks = [];
         const end = res.end.bind(res);
         if (traced) {
@@ -945,7 +973,7 @@ function createDeploymentReceiver({
                         endpointHost: String(req.headers.host || '').split(':')[0] || null,
                         method: req.method,
                         endpoint: url,
-                        requestId: crypto.randomUUID(),
+                        requestId: req.requestId,
                         durationMs: Date.now() - startedAt,
                         status: res.statusCode,
                         responseBody: redactSecrets(Buffer.concat(responseChunks).toString('utf8')).slice(0, 1200),
@@ -954,15 +982,43 @@ function createDeploymentReceiver({
                 };
         }
         return Promise.resolve(handler(req, res)).catch((err) => {
-                logStructured({
-                    type: 'receiver_error',
-                    stage: url,
-                    endpointHost: String(req.headers.host || '').split(':')[0] || null,
-                    method: req.method,
-                    durationMs: Date.now() - startedAt,
-                    error: { name: err.name || 'Error', message: redactSecrets(err.message) },
-                }, 'error');
-            if (!res.headersSent) json(res, 500, { ok: false, error: 'internal_error' });
+            const postgresCode = /^[0-9A-Z]{5}$/.test(String(err.code || '')) ? String(err.code) : null;
+            const expected = err && err.name === 'DeploymentError' && typeof err.status === 'number';
+            // An expected refusal (409/404/400) is not a server fault: it must
+            // reach the caller as its own code, or the operator sees
+            // `internal_error` for a stale rollout or an outdated release and
+            // has nothing to act on. Anything else keeps 500 — a real fault must
+            // never look like a validation error.
+            const status = expected ? err.status : (postgresCode ? 503 : 500);
+            const error = expected
+                ? (err.reason || 'deployment_refused')
+                : (postgresCode ? 'database_error' : 'internal_error');
+            logStructured({
+                type: expected ? 'receiver_refused' : 'receiver_exception',
+                stage: url,
+                requestId: req.requestId,
+                endpointHost: String(req.headers.host || '').split(':')[0] || null,
+                method: req.method,
+                durationMs: Date.now() - startedAt,
+                nodeName: nodeId,
+                error: {
+                    name: err && err.name ? err.name : 'Error',
+                    reason: expected ? (err.reason || null) : null,
+                    code: postgresCode,
+                    message: redactSecrets(err && err.message ? err.message : String(err)),
+                    // Stack only for genuine faults; a refusal's stack is noise.
+                    stack: expected ? null : redactSecrets(String((err && err.stack) || '')).split('\n').slice(0, 8),
+                },
+            }, expected ? 'warn' : 'error');
+            if (!res.headersSent) {
+                json(res, status, {
+                    ok: false,
+                    error,
+                    ...(expected ? { reason: redactSecrets(err.message) } : {}),
+                    ...(postgresCode ? { code: postgresCode } : {}),
+                    requestId: req.requestId,
+                });
+            }
         });
     });
 

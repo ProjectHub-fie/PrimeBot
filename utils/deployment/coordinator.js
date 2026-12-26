@@ -66,6 +66,45 @@ class DeploymentCoordinator {
             : ['sn1', 'sn2', 'sn3']);
     }
 
+    log(level, message) {
+        const logger = this.logger || console;
+        const fn = typeof logger[level] === 'function' ? logger[level] : logger.log;
+        if (typeof fn === 'function') fn.call(logger, `[DEPLOY] ${message}`);
+    }
+
+    /**
+     * Has an ACTIVE deployment state been abandoned?
+     *
+     * Conservative on purpose: the lock is the concurrency guard, so a live lock
+     * means "still running" no matter how old the row looks. Only a lapsed lock
+     * plus a state that has not moved for a full lock TTL counts as abandoned.
+     */
+    staleRollout(state, lock = null, now = Date.now()) {
+        const ttlMs = Number(this.config.lockTtlMs) > 0 ? Number(this.config.lockTtlMs) : 15 * 60 * 1000;
+        const lockExpired = !lock || lock.expired === true;
+        const updatedAt = state && state.updatedAt ? Date.parse(state.updatedAt) : NaN;
+        const stateAgeMs = Number.isFinite(updatedAt) ? now - updatedAt : Infinity;
+        if (!lockExpired) {
+            return {
+                stale: false,
+                stateAgeMs,
+                detail: lock && lock.expiresAt
+                    ? `lock held by ${lock.owner || 'another rollout'} until ${lock.expiresAt}`
+                    : 'deployment lock is held',
+            };
+        }
+        if (stateAgeMs < ttlMs) {
+            return {
+                stale: false, stateAgeMs,
+                detail: `state last changed ${Math.round(stateAgeMs / 1000)}s ago (< ${Math.round(ttlMs / 1000)}s lock TTL)`,
+            };
+        }
+        return {
+            stale: true, stateAgeMs,
+            detail: `lock expired and state unchanged for ${Math.round(stateAgeMs / 1000)}s`,
+        };
+    }
+
     stageIndex(nodeId) {
         return this.stageOrder.indexOf(String(nodeId || '').toLowerCase());
     }
@@ -142,12 +181,39 @@ class DeploymentCoordinator {
             throw new DeploymentError('release_outdated', 'main has moved past this release');
         }
         if (ACTIVE_STATUSES.has(state.status) && state.releaseId !== releaseId) {
-            throw new DeploymentError('deployment_in_progress', 'another release is rolling out');
+            // Another rollout looks in flight. Sometimes it is not: a rollout
+            // whose stage failed AND whose fleet-stop could not reach any node
+            // leaves the state ACTIVE with an expired lock and nothing running.
+            // Approving a new release then used to be impossible forever — the
+            // only exit was an operator editing the database. A state is only
+            // superseded when BOTH hold, so a live rollout is never preempted:
+            //   - the deployment lock is absent or expired (the concurrency
+            //     guard has genuinely lapsed), and
+            //   - the state has not moved for a whole lock TTL.
+            const lock = typeof this.store.getLock === 'function' ? await this.store.getLock() : null;
+            const stale = this.staleRollout(state, lock);
+            if (!stale.stale) {
+                throw new DeploymentError('deployment_in_progress',
+                    `release ${state.releaseId || 'unknown'} is ${state.status}; ${stale.detail}`, 409);
+            }
+            this.log('warn', `superseding stale rollout ${state.releaseId} (${state.status}) with `
+                + `${releaseId}: ${stale.detail}`);
+            await this.store.audit({
+                releaseId: state.releaseId, commitSha: state.commitSha,
+                event: 'stale_rollout_superseded', actor: approver,
+                detail: {
+                    supersededBy: releaseId, previousStatus: state.status,
+                    stateAgeMs: stale.stateAgeMs, lockExpired: true, source,
+                },
+            });
         }
         if (ACTIVE_STATUSES.has(state.status) && state.releaseId === releaseId) {
-            // Re-recording the approval of the release that is already rolling
-            // out (a retried stage, a second node) must not reset its stage.
-            return this.store.updateState({ approvedBy: approver || state.approvedBy, approvedAt: state.approvedAt });
+            // A retried approval (a second node, a re-run of step 12) must not
+            // reset the stage or write another transition. Same approver → return
+            // the row as it is (then the retry costs nothing); a different one is
+            // recorded, because "who approved it" must not be frozen by a retry.
+            if (!approver || approver === state.approvedBy) return state;
+            return this.store.updateState({ approvedBy: approver, approvedAt: state.approvedAt });
         }
         const next = await this.store.updateState({
             releaseId, commitSha: release.commitSha, status: STATUS.DEPLOYING, stage: this.stageOrder[0],
