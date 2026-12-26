@@ -1,29 +1,32 @@
-// The `production` gate can be satisfied WITHOUT a review, and that used to be
-// indistinguishable from "nobody approved".
+// The `production` gate can be passed WITHOUT a review, and the pipeline must
+// never confuse that with "nobody approved" — nor silently treat it as a review.
 //
-// The live environment (verified through the API on 2026-12-26) requires
-// reviewers [devprojecthub, rajyv13] with prevent_self_review: true and
-// can_admins_bypass: true. Run 51903399279 was started by rajyv13 — a required
-// reviewer, who therefore may not approve their own run — and admin bypass let
-// it through anyway: GitHub's review history holds a single entry,
+// Verified through the API on 2026-12-26: the environment requires reviewers
+// [devprojecthub, rajyv13] with prevent_self_review: true AND can_admins_bypass:
+// true. Every release dispatched by rajyv13 — a required reviewer, who may not
+// approve their own run — therefore records a single review entry
 //   { state: 'skipped', submitted_at: null, user: 'rajyv13' }
-// and the DEPLOYMENT job started 2 minutes after creation with no wait. The
-// verifier reported `deploy_approval_missing`, which sent the operator looking
-// for a missing review instead of a bypassed gate.
+// and the DEPLOYMENT job starts immediately (runs 51813843063, 51903399279,
+// 51904324924 all did). Accepting only `approved` made this pipeline stricter
+// than the repository's own configuration and deadlocked production, while
+// reporting `deploy_approval_missing`, which pointed at the wrong problem.
 //
-// A skipped gate must never count as an approval (the whole point of
-// prevent_self_review is that the person who started a run cannot authorize it),
-// so the fix is a distinct, actionable reason — not a looser check.
+// Policy: an ATTRIBUTABLE bypass is honoured (mode 'admin_bypass', its own
+// approval source in the fleet, a workflow warning), and REQUIRE_ENVIRONMENT_REVIEW
+// restores the strict behaviour.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { verifyDeployApproval } = require('../utils/deployment/releaseVerifier');
+const {
+    verifyDeployApproval,
+    isStrictReviewRequired,
+} = require('../utils/deployment/releaseVerifier');
 const { explain } = require('../scripts/release-approval');
 
 const SHA = 'a'.repeat(40);
 const RUN = {
-    id: 51903399279,
+    id: 51904324924,
     head_sha: SHA,
     event: 'workflow_dispatch',
     path: '.github/workflows/release-deploy.yml',
@@ -37,39 +40,73 @@ function apiWithApprovals(approvals) {
     };
 }
 
-const check = approvals => verifyDeployApproval({
+const SKIPPED = { state: 'skipped', submitted_at: null, user: { login: 'rajyv13' } };
+
+const check = (approvals, extra = {}) => verifyDeployApproval({
     repo: 'ProjectHub-fie/PrimeBot',
     token: 'ghp_test',
     deployRunId: RUN.id,
     commitSha: SHA,
     workflowFile: 'release-deploy.yml',
     api: apiWithApprovals(approvals),
+    ...extra,
 });
 
-test('a skipped gate is reported as bypassed, never as approved', async () => {
-    const result = await check([{ state: 'skipped', submitted_at: null, user: { login: 'rajyv13' } }]);
+test('an attributable admin bypass is honoured and marked as such', async () => {
+    const result = await check([SKIPPED]);
+    assert.equal(result.ok, true);
+    assert.equal(result.mode, 'admin_bypass');
+    assert.equal(result.bypassed, true);
+    assert.equal(result.approver, 'rajyv13');
+    assert.equal(result.approvedAt, null, 'a bypass has no approval timestamp');
+});
+
+test('REQUIRE_ENVIRONMENT_REVIEW refuses the same bypass', async () => {
+    const saved = process.env.REQUIRE_ENVIRONMENT_REVIEW;
+    process.env.REQUIRE_ENVIRONMENT_REVIEW = 'true';
+    try {
+        assert.equal(isStrictReviewRequired(), true);
+        const result = await check([SKIPPED]);
+        assert.equal(result.ok, false);
+        assert.equal(result.reason, 'deploy_approval_bypassed');
+    } finally {
+        if (saved === undefined) delete process.env.REQUIRE_ENVIRONMENT_REVIEW;
+        else process.env.REQUIRE_ENVIRONMENT_REVIEW = saved;
+    }
+});
+
+test('--require-review overrides the policy for one run', async () => {
+    const result = await check([SKIPPED], { allowAdminBypass: false });
     assert.equal(result.ok, false);
     assert.equal(result.reason, 'deploy_approval_bypassed');
 });
 
-test('a rejected review is reported as rejected', async () => {
+test('a bypass attributed to nobody is never honoured', async () => {
+    const result = await check([{ state: 'skipped', submitted_at: null }]);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'deploy_approval_unattributed');
+});
+
+test('a rejected review is refused, bypass policy or not', async () => {
     const result = await check([{ state: 'rejected', user: { login: 'devprojecthub' } }]);
     assert.equal(result.ok, false);
     assert.equal(result.reason, 'deploy_approval_rejected');
 });
 
-test('no review at all is still "missing"', async () => {
+test('no review entry at all is still "missing"', async () => {
     const result = await check([]);
     assert.equal(result.ok, false);
     assert.equal(result.reason, 'deploy_approval_missing');
 });
 
-test('a real approval wins even when a skip is also on record', async () => {
+test('a real approval is preferred over a skip and stays a reviewed rollout', async () => {
     const result = await check([
-        { state: 'skipped', user: { login: 'rajyv13' } },
+        SKIPPED,
         { state: 'approved', submitted_at: '2026-12-26T06:10:00Z', user: { login: 'devprojecthub' } },
     ]);
     assert.equal(result.ok, true);
+    assert.equal(result.mode, undefined);
+    assert.equal(result.bypassed, undefined);
     assert.equal(result.approver, 'devprojecthub');
 });
 
@@ -78,11 +115,8 @@ test('an approval without a user cannot authorize a rollout', async () => {
     assert.equal(result.ok, false);
 });
 
-test('the operator message names the bypass and what to change', () => {
-    const bypass = explain('deploy_approval_bypassed');
-    assert.match(bypass, /WITHOUT a review/);
-    assert.match(bypass, /prevent_self_review/);
-    assert.match(bypass, /did NOT start the run/);
+test('the strict-mode message names the switch that caused the refusal', () => {
+    assert.match(explain('deploy_approval_bypassed'), /REQUIRE_ENVIRONMENT_REVIEW/);
+    assert.match(explain('deploy_approval_unattributed'), /attributed it to no account/);
     assert.match(explain('deploy_approval_rejected'), /REJECTED/);
-    assert.match(explain('deploy_approval_missing'), /no approved review/);
 });

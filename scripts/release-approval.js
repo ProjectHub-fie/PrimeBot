@@ -50,10 +50,14 @@ function explain(reason) {
         return `${reason} — this run has no approved review; the production environment must be approved by a required reviewer`;
     }
     if (reason === 'deploy_approval_bypassed') {
-        return `${reason} — the production gate was passed WITHOUT a review: GitHub recorded the approval as "skipped"`
-            + ' (an administrator bypassed the wait, or the run started by a required reviewer could not self-approve'
-            + ' because prevent_self_review is on). Have a required reviewer who did NOT start the run approve it —'
-            + ' dispatch from a non-reviewer account, or turn off admin bypass for the production environment.';
+        return `${reason} — REQUIRE_ENVIRONMENT_REVIEW is set, so a gate that was passed WITHOUT a review is refused`
+            + ' (GitHub recorded it as "skipped": an administrator bypassed the wait, or the run started by a required'
+            + ' reviewer could not self-approve because prevent_self_review is on). Have a required reviewer who did NOT'
+            + ' start the run approve it, or drop REQUIRE_ENVIRONMENT_REVIEW to honour the repository\'s own'
+            + ' can_admins_bypass setting.';
+    }
+    if (reason === 'deploy_approval_unattributed') {
+        return `${reason} — the gate was skipped but GitHub attributed it to no account, so nobody can be held to it`;
     }
     if (reason === 'deploy_approval_rejected') {
         return `${reason} — a required reviewer REJECTED this deployment`;
@@ -68,6 +72,9 @@ async function main() {
     const commitSha = String(args.sha || '').trim().toLowerCase();
     const workflow = String(args.workflow || 'release-deploy.yml').trim();
     const roles = String(args['require-role'] || '').split(',').map(v => v.trim()).filter(Boolean);
+    // `--require-review` restores the strict behaviour for one run; the repo-wide
+    // switch is the REQUIRE_ENVIRONMENT_REVIEW environment variable.
+    const allowAdminBypass = args['require-review'] ? false : null;
     const token = firstNonBlank(
         process.env.DEPLOYMENT_VERIFICATION_TOKEN, process.env.GITHUB_TOKEN, process.env.GH_TOKEN,
     );
@@ -78,7 +85,7 @@ async function main() {
     if (!token) return fail('no GitHub token — set DEPLOYMENT_VERIFICATION_TOKEN or GITHUB_TOKEN');
 
     const approval = await verifyDeployApproval({
-        repo, token, deployRunId: runId, commitSha, workflowFile: workflow,
+        repo, token, deployRunId: runId, commitSha, workflowFile: workflow, allowAdminBypass,
     });
     if (!approval.ok) return fail(explain(approval.reason));
 
@@ -94,12 +101,20 @@ async function main() {
         console.log(`approver ${approver} holds ${role}`);
     }
 
-    console.log(`approved by ${approver}${approval.approvedAt ? ` at ${approval.approvedAt}` : ''} for ${commitSha}`);
+    if (approval.bypassed) {
+        // Never silent: an unreviewed rollout gets a workflow annotation, and the
+        // fleet stores it as its own approval source.
+        console.log(`::warning title=Environment gate bypassed::${approver} bypassed the production review` +
+            ' (the repository allows administrators to bypass). No reviewer approved this rollout.');
+    }
+    console.log(`approved by ${approver}${approval.approvedAt ? ` at ${approval.approvedAt}` : ''}`
+        + `${approval.bypassed ? ' (admin bypass)' : ''} for ${commitSha}`);
     if (process.env.GITHUB_OUTPUT) {
         const fs = require('fs');
         fs.appendFileSync(process.env.GITHUB_OUTPUT, [
             `approver=${approver}`,
             `approved_at=${approval.approvedAt || ''}`,
+            `approval_mode=${approval.bypassed ? 'admin_bypass' : 'reviewed'}`,
             '',
         ].join('\n'));
     }

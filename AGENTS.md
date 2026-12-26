@@ -88,14 +88,20 @@ commit whose definition would be undeployable cannot produce a release at all.
 Remediation: `gh workflow run release-deploy.yml --ref main -f commit_sha=$(git
 rev-parse origin/main)` (see `docs/DEPLOYMENT.md`).
 
-**`deploy_approval_bypassed` ≠ missing approval.** `Production` requires the
-reviewers with `prevent_self_review: true` *and* `can_admins_bypass: true`, so a
-run dispatched by a required reviewer can never be approved by that reviewer —
-GitHub skips the gate instead and records `{state:'skipped', submitted_at:null}`.
-`verifyDeployApproval` now returns that distinct reason (never an approval), and
-`scripts/release-approval.js` `explain()` says what to change. Handle
-`skipped`, `rejected` and "no entries" separately — collapsing them is what sent
-the operator looking for a review that had been bypassed.
+**A skipped gate is `admin_bypass`, not `approved` and not `missing`.**
+`Production` requires reviewers with `prevent_self_review: true` *and*
+`can_admins_bypass: true`, so a run dispatched by a required reviewer can never
+be approved by them: GitHub skips the gate and records
+`{state:'skipped', submitted_at:null, user}`. Three releases deadlocked on this
+(`51813843063`, `51903399279`, `51904324924`) while the verifier reported
+`deploy_approval_missing`. `verifyDeployApproval` now returns four distinct
+outcomes — `approved` (reviewed), an **attributable** skip honoured as
+`mode:'admin_bypass'` (the repository's own `can_admins_bypass` setting; the
+receiver stores it as source `github_admin_bypass` + a warning), a skip with no
+account (`deploy_approval_unattributed`) and no entry
+(`deploy_approval_missing`). `REQUIRE_ENVIRONMENT_REVIEW=true` (repo variable +
+node env) restores the strict refusal (`deploy_approval_bypassed`);
+`--require-review` does it for one run.
 
 ## Deployment — manual approval + SN1/SN2/SN3 rollout
 

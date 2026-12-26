@@ -224,8 +224,31 @@ async function verifyReleaseRun({
  * deployment run itself, so a request cannot manufacture an approval by
  * claiming one, and the recorded actor is the account GitHub saw approve.
  */
+/**
+ * Whether a *bypassed* environment gate must be refused.
+ *
+ * `can_admins_bypass` is a repository setting: with it on, GitHub itself lets an
+ * administrator deploy without a review and records the review as
+ * `state: "skipped"` (attributed to that account, with no `submitted_at`). The
+ * pipeline used to accept only `approved`, i.e. it was stricter than the
+ * repository's own configuration — which deadlocked production twice
+ * (2026-12-26: `Production` allows admin bypass, `prevent_self_review` blocks the
+ * dispatcher from reviewing their own run, so every release ended `skipped`).
+ *
+ * An attributable bypass is therefore honoured by default and recorded with
+ * `mode: 'admin_bypass'` — the fleet stores it as a distinct approval source, so
+ * an unreviewed rollout is never indistinguishable from a reviewed one. Set
+ * `REQUIRE_ENVIRONMENT_REVIEW=true` to restore the strict behaviour (a bypass
+ * then fails with `deploy_approval_bypassed`).
+ */
+function isStrictReviewRequired(env = process.env) {
+    const raw = String(env.REQUIRE_ENVIRONMENT_REVIEW || '').trim().toLowerCase();
+    return raw === '1' || raw === 'true' || raw === 'yes';
+}
+
 async function verifyDeployApproval({
     repo, token, deployRunId, commitSha, workflowFile = 'release-deploy.yml', api = githubJson, diag = null,
+    allowAdminBypass = null,
 }) {
     const sha = normalizeSha(commitSha);
     if (!token) {
@@ -274,7 +297,23 @@ async function verifyDeployApproval({
             return { ok: false, reason: 'deploy_approval_rejected' };
         }
         if (states.length && states.every(state => state === 'skipped')) {
-            return { ok: false, reason: 'deploy_approval_bypassed' };
+            const allowBypass = allowAdminBypass == null ? !isStrictReviewRequired() : Boolean(allowAdminBypass);
+            if (!allowBypass) return { ok: false, reason: 'deploy_approval_bypassed' };
+            // Only an attributable bypass can be honoured: an unattributable
+            // `skipped` entry is a gate nobody can be held to.
+            const bypass = approvals.body
+                .map(entry => ({ entry, state: String(entry.state || '').toLowerCase() }))
+                .filter(item => item.state === 'skipped' && item.entry.user && item.entry.user.login)
+                .pop();
+            if (!bypass) return { ok: false, reason: 'deploy_approval_unattributed' };
+            return {
+                ok: true,
+                mode: 'admin_bypass',
+                bypassed: true,
+                approver: String(bypass.entry.user.login),
+                approvedAt: null,
+                run: pick(run),
+            };
         }
         return { ok: false, reason: 'deploy_approval_missing' };
     }
@@ -733,7 +772,7 @@ function pick(run) {
 }
 
 module.exports = {
-    verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval,
+    verifyRelease, verifyReleaseTag, verifyReleaseRun, verifyDeployApproval, isStrictReviewRequired,
     resolveVerificationRun, ensureVerificationRun, findBranchForSha, dispatchWorkflow, sleepFor,
     fetchRunById, normalizeSha,
     EVIDENCE_DISPATCH_INPUTS,

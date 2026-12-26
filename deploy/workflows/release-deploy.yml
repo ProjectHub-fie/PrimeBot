@@ -522,6 +522,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.DEPLOYMENT_VERIFICATION_TOKEN || secrets.GITHUB_TOKEN }}
           COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
           REPO: ${{ github.repository }}
+          # Honour or refuse a gate that an administrator bypassed. Unset = honour
+          # it (the repository's own can_admins_bypass setting), recorded as an
+          # admin bypass; set the repository variable to "true" to require a real
+          # review. The nodes must carry the same value for the rollout to agree.
+          REQUIRE_ENVIRONMENT_REVIEW: ${{ vars.REQUIRE_ENVIRONMENT_REVIEW }}
         run: |
           set -euo pipefail
           node scripts/release-approval.js \

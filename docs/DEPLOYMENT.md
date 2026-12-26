@@ -896,32 +896,47 @@ before it tags and registers — so a commit whose definition would be
 undeployable can no longer produce a release at all. It can only still be seen
 on releases prepared before the check existed.
 
-### A bypassed gate is not an approval (`deploy_approval_bypassed`)
+### A gate passed without a review (`admin_bypass` vs `bypassed`)
 
-`Production` requires reviewers with `prevent_self_review: true`, and
-`can_admins_bypass` is on. If the person who **dispatches** the run is one of
-those reviewers, GitHub will not let them approve their own run — and because an
-administrator may bypass the wait, the deployment proceeds anyway and the review
-history records a single entry:
+`Production` requires reviewers `[devprojecthub, rajyv13]` with
+**`prevent_self_review: true`** *and* **`can_admins_bypass: true`**. A run
+dispatched by `rajyv13` — a required reviewer — cannot be approved by them, and
+because administrators may bypass the wait, GitHub lets the job start anyway and
+records:
 
 ```json
 { "state": "skipped", "submitted_at": null, "user": { "login": "rajyv13" } }
 ```
 
-The verifier accepts only `state: "approved"`, so the run fails with
-`deploy_approval_bypassed` (it used to say `deploy_approval_missing`, which sent
-operators hunting for a review that GitHub had already skipped). Nobody reviewed
-that run, so it must not deploy — the gate exists precisely so the dispatcher
-cannot authorize their own release.
+Runs `51813843063`, `51903399279` and `51904324924` all did this, each starting
+the DEPLOYMENT job minutes after creation with no wait. Accepting only
+`state: "approved"` made the pipeline **stricter than the repository's own
+configuration** and blocked production, while reporting `deploy_approval_missing`
+— which pointed at a review that GitHub had already discarded.
 
-Fix it one of three ways:
+Policy now (both the workflow and every node run the same verifier):
 
-* have the **other** required reviewer approve (dispatch as anyone who is not a
-  required reviewer, so the run actually waits), or
-* turn off **Allow administrators to bypass** on the `Production` environment
-  (Settings → Environments → Production), or
-* dispatch and approve with two different accounts.
+| review history | result |
+|---|---|
+| an `approved` entry with a user | authorised — `mode: reviewed` |
+| only `skipped` entries, attributed to an account | **honoured** as `mode: admin_bypass`; recorded in the fleet under its own source `github_admin_bypass`, with a `::warning::` annotation |
+| a `skipped` entry with no account | refused — `deploy_approval_unattributed` (nobody can be held to it) |
+| a `rejected` entry | refused — `deploy_approval_rejected` |
+| no entry at all | refused — `deploy_approval_missing` |
 
+Honouring an attributable bypass follows the repository's own security decision
+(`can_admins_bypass` is a Git setting, not a workflow one). To require a real
+review instead, set it in **both** places so the workflow and the nodes agree:
+
+```bash
+gh variable set REQUIRE_ENVIRONMENT_REVIEW --body true        # repository variable
+# and REQUIRE_ENVIRONMENT_REVIEW=true in every node's environment
+```
+
+With that set, a bypass fails with `deploy_approval_bypassed` and the operator
+must have the *other* required reviewer approve (dispatch as a non-reviewer so
+the run actually waits), or turn off **Allow administrators to bypass** on the
+`Production` environment. `--require-review` forces the strict check for one run.
 
 ---
 

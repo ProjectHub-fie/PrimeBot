@@ -389,10 +389,17 @@ function createDeploymentReceiver({
                 log('warn', `refused to record approval for ${releaseId}: ${verification.reason}`);
                 return json(res, 409, { ok: false, error: 'approval_not_verified', reason: verification.reason });
             }
+            // An admin bypass is recorded under its own source so an unreviewed
+            // rollout can never be mistaken for a reviewed one.
+            const source = verification.bypassed ? 'github_admin_bypass' : 'github_environment';
+            if (verification.bypassed) {
+                log('warn', `approval for ${releaseId} came from an ADMIN BYPASS by ${verification.approver}`
+                    + ' — the production gate was skipped, no reviewer approved this rollout');
+            }
             const state = await coordinator.recordApproval({
-                releaseId, approver: verification.approver, source: 'github_environment',
+                releaseId, approver: verification.approver, source,
             });
-            log('log', `approval recorded for ${releaseId} by ${verification.approver}`);
+            log('log', `approval recorded for ${releaseId} by ${verification.approver} (${source})`);
             return json(res, 200, {
                 ok: true, nodeId, releaseId, commitSha,
                 approver: verification.approver, approvedAt: state.approvedAt,
