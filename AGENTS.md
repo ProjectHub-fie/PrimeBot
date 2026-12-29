@@ -358,6 +358,41 @@ Key points that have bitten us before:
 - **Dashboard saves need a cache reload to reach the bot.** The bot and dashboard are separate processes sharing the same Postgres tables, but both `ServerSettingsManager` and `WelcomeSettingsManager` cache all rows in memory at boot and only update the cache on the bot's own writes. A dashboard save writes the DB row directly, so without a reload the bot keeps using stale cached values (looks like "save succeeded but nothing changed"). Both managers now re-read the table on a `setInterval` (`SETTINGS_RELOAD_INTERVAL_MS`, default 30000ms) so dashboard changes take effect within ~30s without a bot restart. `loadSettings()` preserves in-memory-only fields (e.g. `leveling.roleRewards`, which has no DB column) across reloads so they aren't wiped.
 - **Same DB requirement:** for dashboard saves to affect the bot, both deployments must point at the same `DATABASE_URL` (and `WELCOME_DATABASE_URL` for welcome settings). If they use different databases, dashboard writes never reach the bot regardless of caching.
 
+## Shard transfer: owned ≠ connected (the "8 shards never moving" outage)
+
+Reported: `Cluster 2 Offline, 8 guilds, 0 online` while Clusters 1/3 served 31
+guilds each. Detection was correct; the shards never moved. The registry half was
+never broken (a dead owner's shards are claimed by survivors within one lease —
+`tests/shardFailoverTransfer.test.js` asserts 8 shards, 4/4, on the real
+coordinator). Three **runtime** defects:
+
+- **Unbounded `WebSocketShard.connect()`.** It waits for READY/RESUMED and never
+  rejects on a hung handshake, so `gateway.add()` never resolved, `reconciling`
+  stayed `true` and the node stopped reconciling *and renewing* (peers then stole
+  from a healthy node). Bounded by `SHARD_ADOPT_TIMEOUT_MS` (30 s) → reported as
+  `connect_timeout`; the half-created shard is destroyed in both layers.
+- **Release on the first failed adoption** → two survivors ping-ponged the shard
+  (claim/fail/release, one write per loop, nothing served). Failures are now
+  counted per shard and retried with exponential backoff
+  (`SHARD_ADOPT_BACKOFF_MS` → `SHARD_ADOPT_BACKOFF_MAX_MS`), keeping ownership;
+  only `SHARD_ADOPT_MAX_FAILURES` (3) failures release it. `clearAdoptState()`
+  must keep entries for owned-but-unadopted shards or the counter resets every
+  tick and the bound is unreachable.
+- **Refusing to claim when adoption is unsupported** stranded a dead peer's
+  shards. The node now claims and requests a **restart** (the shard set is applied
+  at login): `shardRuntime.setRestartHook` → `index.js` `wireShardRestartHook` →
+  exit 75 when `PRIMEBOT_SUPERVISED=start-bot`, `SHARD_RESTART_COOLDOWN_MS`
+  (10 min) against loops; unsupervised logs the exact manual action and hands the
+  shards back.
+
+`telemetry()` publishes **owned-but-not-ready** shards in `shard_ids` (so the
+planner does not release mid-adoption) while `shard_ready_ids` stays authoritative
+for guild status — never publish a shard as ready because it is owned. A transfer
+is `[SHARD-TRANSFER] complete` only on the READY event. `createShardRuntime`
+accepts an injectable `now` so backoff/cooldown are testable. `fleetStable` treats
+holding MORE than the preferred share as stable (temporary ownership) and only
+re-plans on missing shards — otherwise every tick re-planned after any failover.
+
 ## Idle auto-logout (tab inactivity) — Neon-optimized
 
 The dashboard session is destroyed and the user logged out automatically after **30 minutes of genuine inactivity** (`SESSION_IDLE_TIMEOUT_MS`, default `30 * 60 * 1000`). A client-only **5-minute warning modal** appears after 25 minutes idle (`SESSION_WARNING_MS`). The implementation is a hybrid client/server design optimized to minimize Neon compute: timestamps drive the UX locally, and the server deadline is persisted **at most once per `SESSION_ACTIVITY_REFRESH_INTERVAL_MS` (default 10 minutes)**.

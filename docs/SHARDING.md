@@ -233,6 +233,65 @@ unavailable. Do not turn on `SHARD_FAIL_OPEN` as an automatic recovery action:
 that can create duplicate gateway sessions. Restore database connectivity and
 let the existing claims/reconcile loop recover.
 
+## 5b. When the registry moves a shard but nothing serves it
+
+Reported state (three clusters, 8 shards):
+
+```
+Cluster 1  Online   31 guilds   31 online   0 offline   Serving
+Cluster 2  Offline   8 guilds    0 online   8 offline   Offline
+Cluster 3  Online   31 guilds   31 online   0 offline   Serving
+```
+
+Cluster 2 was detected correctly and stayed dark. The **registry** half was
+never the problem: with a dead owner, `planFleet` + the atomic claim hand its
+shards to the survivors within one lease (`tests/shardFailoverTransfer.test.js`
+scenario 1 runs exactly that on the real coordinator and asserts 8 shards across
+the two survivors, 4/4). The failure was in the **runtime** half, and there were
+three separate defects there:
+
+1. **An unbounded `connect()`.** `gateway.add()` awaited
+   `WebSocketShard.connect()`, which waits for READY/RESUMED and never rejects on
+   a hung handshake. `apply()` never resolved, the runtime's `reconciling` flag
+   stayed set, and the node stopped reconciling **and renewing** — so peers then
+   stole shards from a healthy node. Every adoption is now bounded
+   (`SHARD_ADOPT_TIMEOUT_MS`, default 30 s) and a hang is reported as
+   `connect_timeout`.
+2. **Release on the first failed adoption.** Two survivors then ping-ponged the
+   shard: claim → fail → release → claim → fail …, one database write per loop and
+   no guild ever served. A failure is now counted per shard and retried with
+   exponential backoff (`SHARD_ADOPT_BACKOFF_MS`, capped by
+   `SHARD_ADOPT_BACKOFF_MAX_MS`), keeping ownership; only
+   `SHARD_ADOPT_MAX_FAILURES` consecutive failures release it for a peer.
+3. **Refusing to claim when runtime adoption is unavailable.** A build whose
+   discord.js internals cannot be driven would never take a dead peer's shards.
+   The node now claims them and requests a **restart**, because the shard set is
+   applied at login. That is the supported lifecycle (`npm start` →
+   `start-bot.js` → `index.js`, exit 75 → relaunch,
+   `SHARD_RESTART_COOLDOWN_MS`); an unsupervised host logs the exact manual
+   action and hands the shards back instead of holding them dark.
+
+Ownership is still never doubled: adoption bookkeeping changes *when a shard is
+released*, never who may claim it, and every claim remains one atomic upsert with
+the fencing epoch.
+
+**Owned ≠ connected.** A claimed shard still inside its adoption backoff is
+published in `bot_node_status.shard_ids` (it is owned, and releasing it mid-
+adoption is what caused the bounce) but **not** in `shard_ready_ids`, so its
+guilds keep reading as offline until the gateway actually serves it. A transfer
+is logged complete only on the READY event.
+
+### Transfer logs
+
+```
+[SHARD-TRANSFER] shard 4 db=owned epoch=12 old=sn2 new=sn1 reason=owner_unhealthy — adopting at runtime
+[SHARD-TRANSFER] shard 4 runtime=adopt_failed attempt=1/3 reason=connect_timeout (connect(4) timed out after 30000ms) — keeping ownership, retry in 30s
+[SHARD-TRANSFER] shard 4 runtime=adopted old=sn2 new=sn1 — DB assignment and gateway now agree
+[SHARD-TRANSFER] complete: shard 4 old=sn2 new=sn1 in 12s — READY on sn1 (4 guilds)
+[SHARD-TRANSFER] failed: shard 7 old=sn2 new=sn1 — adopted=false after 3 attempt(s) (connect_failed)
+[SHARD-TRANSFER] sn1 must be restarted to apply shard(s) 7 (runtime_adoption_unsupported) …
+```
+
 ## 6. Capacity
 
 A survivor takes a shard only while it is under `SHARD_MAX_PER_NODE`,

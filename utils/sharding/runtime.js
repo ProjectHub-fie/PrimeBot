@@ -37,6 +37,9 @@ function createShardRuntime({
     store = null,
     client = null,
     gateway = null,
+    // Injectable so the adoption backoff / restart cooldown can be tested
+    // deterministically; production always uses the wall clock.
+    now = Date.now,
 } = {}) {
     const identity = resolveNodeIdentity(env);
     const config = resolveShardConfig(env, { role: identity.role });
@@ -55,7 +58,12 @@ function createShardRuntime({
         : null;
 
     const gatewayController = enabled && !config.isStatic
-        ? (gateway || new ShardGatewayController({ client, logger, delayMs: config.shardAddDelayMs }))
+        ? (gateway || new ShardGatewayController({
+            client,
+            logger,
+            delayMs: config.shardAddDelayMs,
+            adoptTimeoutMs: config.adoptTimeoutMs,
+        }))
         : null;
 
     let currentShards = [];
@@ -85,6 +93,24 @@ function createShardRuntime({
     const disconnectFailures = new Map();
     let loop = null;
     let reconciling = false;
+    // Per-shard adoption bookkeeping. Releasing a shard on the FIRST failed
+    // adoption made two survivors ping-pong it: each claims it, fails the same
+    // way (same discord.js, same Identify limits), releases it, and the peer
+    // repeats — an endless claim/release loop with a database write each time and
+    // no guild ever served. A shard is now retried with exponential backoff and
+    // only released for a peer after `adoptMaxFailures`.
+    const adoptState = new Map();
+    // Shards this node took over from a peer and has not yet seen READY. The
+    // transfer is only "complete" when the runtime reports the shard connected —
+    // a database row is not a served shard.
+    const pendingTransfers = new Map();
+    // Shards this node has CLAIMED and means to serve, whether or not the
+    // gateway session is up yet. Published as owned in the heartbeat so the
+    // planner does not treat "adoption still in progress" as "stale row, take it
+    // away" — that bounce is what made a failing adoption loop forever.
+    let desiredShards = [];
+    let restartHook = null;
+    let lastRestartRequestAt = 0;
     let shardLost = false;
     let gatewayUnsupportedWarned = false;
     let gatewayLostSince = null;
@@ -162,6 +188,14 @@ function createShardRuntime({
                 entry.ready = true;
                 entry.lastReadyAt = Date.now();
                 entry.reconnectAttempts = 0;
+                if (pendingTransfers.has(id)) {
+                    const transfer = pendingTransfers.get(id);
+                    pendingTransfers.delete(id);
+                    const tookMs = transfer.at ? Date.now() - transfer.at : null;
+                    logger.log(`[SHARD-TRANSFER] complete: shard ${id} old=${transfer.fromRole || '-'} new=${identity.role}`
+                        + `${tookMs == null ? '' : ` in ${Math.round(tookMs / 1000)}s`} — READY on ${identity.role}`
+                        + `${detail.guildCount != null ? ` (${detail.guildCount} guilds)` : ''}`);
+                }
                 // A successful reconnect clears the failure streak so a future
                 // one-off blip starts counting from zero again.
                 disconnectFailures.delete(id);
@@ -271,8 +305,15 @@ function createShardRuntime({
         // while it owns no shards, so a mismatched SHARD_COUNT is visible
         // before it tries to reclaim.
         if (!state.shardTotal && !state.shardIds.length && !enabled) return null;
+        // Owned ≠ connected. A claimed shard whose adoption is still retrying is
+        // published as owned (so the planner does not release it mid-adoption)
+        // while `shardReadyIds` keeps it out of the READY set, so its guilds are
+        // still reported as offline until the gateway actually serves it.
+        const ownedPending = serving || desiredShards.length
+            ? desiredShards.filter(id => !state.shardIds.includes(id))
+            : [];
         return {
-            shardIds: state.shardIds,
+            shardIds: ownedPending.length ? [...state.shardIds, ...ownedPending].sort((a, b) => a - b) : state.shardIds,
             shardReady: state.shardReady,
             shardReadyIds: state.shardReadyIds,
             shardTotal: state.shardTotal,
@@ -346,6 +387,70 @@ function createShardRuntime({
     }
 
     /** Claim this node's shards. Never throws — a coordinator outage must not stop boot. */
+    function adoptEntry(shardId) {
+        const id = Number(shardId);
+        let entry = adoptState.get(id);
+        if (!entry) {
+            entry = { shardId: id, attempts: 0, nextAttemptAt: 0, lastError: null, lastReason: null };
+            adoptState.set(id, entry);
+        }
+        return entry;
+    }
+
+    /**
+     * Clear adoption bookkeeping only for shards this node neither serves nor
+     * owns any more. Keeping the entries for owned-but-not-yet-adopted shards is
+     * what makes the retry bound reachable: clearing them every tick reset the
+     * counter to 0 and a failing adoption retried forever.
+     */
+    function clearAdoptState(keep = []) {
+        const alive = new Set([...keep, ...desiredShards].map(Number));
+        for (const id of [...adoptState.keys()]) if (!alive.has(id)) adoptState.delete(id);
+    }
+
+    function adoptBackoffMs(attempts) {
+        const base = Math.max(1000, Number(config.adoptBackoffMs) || 30000);
+        const cap = Math.max(base, Number(config.adoptBackoffMaxMs) || 600000);
+        return Math.min(cap, base * (2 ** Math.max(0, attempts - 1)));
+    }
+
+    /**
+     * Ask the process to restart so the claimed shard set is applied at login.
+     *
+     * This is the supported host lifecycle (`npm start` → `start-bot.js` →
+     * `index.js`, exit code 75 → relaunch), not a spawn-as-root trick. Without it
+     * a node that cannot adopt a shard at runtime keeps ownership of a shard it
+     * cannot serve, or stands by while the shard stays dark.
+     */
+    async function requestRestartForAdoption(reason, shardIds = []) {
+        const cooldown = Math.max(60000, Number(config.restartCooldownMs) || 600000);
+        const at = now();
+        if (at - lastRestartRequestAt < cooldown) {
+            logger.warn(`[SHARD-TRANSFER] restart for ${reason} suppressed — last request ${Math.round((at - lastRestartRequestAt) / 1000)}s ago (cooldown ${Math.round(cooldown / 1000)}s)`);
+            return { requested: false, reason: 'cooldown' };
+        }
+        lastRestartRequestAt = at;
+        const detail = { reason, shardIds: [...shardIds], role: identity.role };
+        await shardStore.recordEvent({
+            type: 'restart_required', shardId: null, fromRole: identity.role, toRole: null,
+            reason, detail,
+        }).catch(() => {});
+        if (typeof restartHook !== 'function') {
+            logger.error(`[SHARD-TRANSFER] ${identity.role} cannot adopt shard(s) ${shardIds.join(',') || 'none'} (${reason}) `
+                + 'and has no restart mechanism — restart this node manually to apply its shard set.');
+            return { requested: false, reason: 'no_restart_hook' };
+        }
+        try {
+            const result = await restartHook(detail);
+            logger.warn(`[SHARD-TRANSFER] restart requested for ${reason} (shard(s) ${shardIds.join(',') || 'none'}): `
+                + `${result && result.accepted === false ? `refused (${result.reason})` : 'accepted'}`);
+            return result || { requested: true };
+        } catch (err) {
+            logger.error(`[SHARD-TRANSFER] restart request failed: ${err.message}`);
+            return { requested: false, reason: 'hook_error', error: err.message };
+        }
+    }
+
     async function claim() {
         if (!enabled) return { shardIds: [], reason: 'disabled' };
         if (config.isStatic) {
@@ -679,49 +784,176 @@ function createShardRuntime({
             if (gatewayCapable) {
                 result = await coordinator.claim({ snapshot });
             } else {
-                // Cannot adopt new shards: keep what we have alive, never claim
-                // shards we could not serve.
-                await coordinator.renew();
-                result = {
-                    shardIds: [...currentShards],
-                    added: [], removed: [], released: [], changed: false,
-                    reason: 'renew_only',
-                };
+                // This build cannot add a shard to a live client, so a claimed
+                // shard only becomes serveable after a restart. Refusing to claim
+                // at all was the "detected offline, never transferred" failure:
+                // the dead node's shards were stranded because no survivor would
+                // take ownership it could not adopt. Claim, then restart (the
+                // supported lifecycle) — and release again if no restart is
+                // possible, so the shards are not held by a node that cannot
+                // serve them.
+                const claimed = await coordinator.claim({ snapshot }).catch(() => null);
+                if (claimed && (claimed.added || []).length) {
+                    logger.warn(`[SHARD-TRANSFER] ${identity.role} cannot adopt shard(s) ${claimed.added.join(',')} at runtime — `
+                        + 'requesting a restart so they are applied at login.');
+                    const restart = await requestRestartForAdoption('runtime_adoption_unsupported', claimed.added);
+                    if (restart && restart.accepted === false) {
+                        await coordinator.releaseShards(claimed.added).catch(() => {});
+                        logger.error(`[SHARD-TRANSFER] released shard(s) ${claimed.added.join(',')} again — this node cannot serve them `
+                            + `(${restart.reason || 'restart_refused'}). Another node must take them, or restart this one manually.`);
+                        result = {
+                            shardIds: [...currentShards],
+                            added: [], removed: [], released: claimed.added, changed: true,
+                            reason: 'adoption_unsupported_released',
+                        };
+                    } else {
+                        result = claimed;
+                    }
+                } else if (claimed) {
+                    result = claimed;
+                } else {
+                    await coordinator.renew();
+                    result = {
+                        shardIds: [...currentShards],
+                        added: [], removed: [], released: [], changed: false,
+                        reason: 'renew_only',
+                    };
+                }
             }
             lastFullReconcileAt = Date.now();
             lastRenewAt = lastFullReconcileAt;
+
+            // The registry answered: record exactly what it granted, so "the
+            // database moved the shard but nothing adopted it" is visible as two
+            // separate facts instead of one silent failure.
+            if (result.added && result.added.length) {
+                for (const shardId of result.added) {
+                    const failover = (result.failovers || []).find(f => Number(f.shardId) === Number(shardId));
+                    const epoch = result.epochs ? result.epochs[shardId] : null;
+                    pendingTransfers.set(Number(shardId), {
+                        fromRole: failover ? failover.fromRole : null,
+                        at: Date.now(),
+                        epoch,
+                    });
+                    logger.log(`[SHARD-TRANSFER] shard ${shardId} db=owned epoch=${epoch == null ? '?' : epoch}`
+                        + `${failover ? ` old=${failover.fromRole} new=${identity.role} reason=${failover.reason}` : ' (preferred)'}`
+                        + ' — adopting at runtime');
+                }
+            }
 
             const desired = result.shardIds.filter(id => !lost.includes(id));
             if (lost.length) {
                 logger.warn(`[SHARD] ownership lost for shard(s) ${lost.join(',')} — dropping them (fenced).`);
             }
 
+            let adoptOutcome = null;
             if (gatewayCapable) {
-                const applied = await gatewayController.apply(desired);
+                // A shard still inside its adoption backoff is NOT retried this
+                // tick: it stays ours (the lease keeps being renewed) instead of
+                // being thrown back to a peer that would fail identically.
+                const at = now();
+                const readyToAdopt = desired.filter((id) => {
+                    const entry = adoptEntry(id);
+                    return entry.nextAttemptAt <= at;
+                });
+                const waiting = desired.filter(id => !readyToAdopt.includes(id));
+                if (waiting.length) {
+                    logger.log(`[SHARD-TRANSFER] adoption backoff for shard(s) ${waiting.join(',')} — `
+                        + `retrying in ${Math.max(0, Math.round((Math.min(...waiting.map(id => adoptEntry(id).nextAttemptAt)) - at) / 1000))}s (ownership retained)`);
+                }
+                const applied = readyToAdopt.length
+                    ? await gatewayController.apply(readyToAdopt)
+                    : { supported: true, added: [], removed: [], current: gatewayController.currentIds(), desired: readyToAdopt, errors: [] };
                 const actual = Array.isArray(applied.current) ? applied.current : currentShards;
-                for (const shardId of applied.added || []) noteGatewayEvent('connect', shardId);
+                for (const shardId of applied.added || []) {
+                    noteGatewayEvent('connect', shardId);
+                    const entry = adoptEntry(shardId);
+                    const wasRetry = entry.attempts > 0;
+                    entry.attempts = 0;
+                    entry.nextAttemptAt = 0;
+                    entry.lastError = null;
+                    const fromRole = result.failovers && result.failovers.find(f => f.shardId === shardId);
+                    logger.log(`[SHARD-TRANSFER] shard ${shardId} runtime=adopted${wasRetry ? ' (after retry)' : ''}`
+                        + `${fromRole ? ` old=${fromRole.fromRole} new=${identity.role}` : ''}`
+                        + ` — DB assignment and gateway now agree`);
+                }
                 for (const shardId of applied.removed || []) {
                     const entry = gatewayEntry(shardId);
                     entry.connected = false;
                     entry.ready = false;
                     entry.guildCount = null;
                 }
-                const failed = desired.filter(id => !actual.includes(id));
-                if (failed.length) {
-                    logger.warn(`[SHARD] could not adopt shard(s) ${failed.join(',')} — releasing them so a peer can serve.`);
-                    await coordinator.releaseShards(failed).catch(() => {});
+                const failed = readyToAdopt.filter(id => !actual.includes(id));
+                const errors = (applied.errors || []).filter(Boolean);
+                const toRelease = [];
+                for (const shardId of failed) {
+                    const entry = adoptEntry(shardId);
+                    entry.attempts += 1;
+                    const failure = errors.find(e => Number(e.shardId) === Number(shardId)) || {};
+                    entry.lastReason = failure.reason || 'adopt_failed';
+                    entry.lastError = failure.error || null;
+                    if (entry.attempts >= config.adoptMaxFailures) {
+                        toRelease.push(shardId);
+                        entry.nextAttemptAt = 0;
+                        continue;
+                    }
+                    entry.nextAttemptAt = at + adoptBackoffMs(entry.attempts);
+                    logger.warn(`[SHARD-TRANSFER] shard ${shardId} runtime=adopt_failed `
+                        + `attempt=${entry.attempts}/${config.adoptMaxFailures} reason=${entry.lastReason}`
+                        + `${entry.lastError ? ` (${entry.lastError})` : ''} — keeping ownership, retry in `
+                        + `${Math.round(adoptBackoffMs(entry.attempts) / 1000)}s`);
+                }
+                if (toRelease.length) {
+                    // Only now does a peer get a chance: this node failed the same
+                    // adoption repeatedly, so leaving the shard with it would keep
+                    // it dark.
+                    for (const id of toRelease) {
+                        const transfer = pendingTransfers.get(id);
+                        pendingTransfers.delete(id);
+                        logger.error(`[SHARD-TRANSFER] failed: shard ${id}`
+                            + `${transfer && transfer.fromRole ? ` old=${transfer.fromRole} new=${identity.role}` : ''}`
+                            + ` — adopted=false after ${adoptEntry(id).attempts} attempt(s) (${adoptEntry(id).lastReason || 'adopt_failed'})`);
+                    }
+                    logger.error(`[SHARD-TRANSFER] shard(s) ${toRelease.join(',')} could not be adopted after `
+                        + `${config.adoptMaxFailures} attempt(s) — releasing them so a healthy peer can serve.`);
+                    await coordinator.releaseShards(toRelease).catch(() => {});
                     await shardStore.recordEvent({
                         type: 'adopt_failed',
                         fromRole: identity.role,
                         reason: 'gateway_adopt_failed',
-                        detail: { shards: failed, errors: applied.errors || [] },
+                        detail: {
+                            shards: toRelease,
+                            errors,
+                            attempts: toRelease.map(id => adoptEntry(id).attempts),
+                        },
                     }).catch(() => {});
+                    for (const id of toRelease) adoptState.delete(id);
                 }
                 currentShards = actual.filter(id => desired.includes(id));
+                adoptOutcome = {
+                    attempted: readyToAdopt.length,
+                    adopted: (applied.added || []).length,
+                    backoff: waiting,
+                    failed: failed.filter(id => !toRelease.includes(id)),
+                    released: toRelease,
+                    supported: applied.supported !== false,
+                };
+                // A shard this node owns but cannot serve, on a node that cannot
+                // adopt at all (or keeps failing), needs the supported lifecycle:
+                // restart so the shard set is applied at login.
+                const unsupported = applied.supported === false;
+                const unserved = desired.filter(id => !currentShards.includes(id));
+                if (unsupported || toRelease.length) {
+                    const reason = unsupported ? 'runtime_adoption_unsupported' : 'adoption_failed';
+                    const pending = unserved.length ? unserved : toRelease;
+                    await requestRestartForAdoption(reason, pending);
+                }
             } else {
                 currentShards = desired;
             }
 
+            desiredShards = desired;
+            clearAdoptState(currentShards);
             setServing(currentShards.length > 0, currentShards.length ? null : (lost.length ? 'ownership_lost' : 'no_shards'));
 
             // Preferred ownership restored: the shard is back where the plan
@@ -749,18 +981,24 @@ function createShardRuntime({
             // Only a gateway-capable node may take the cheap path: a node that
             // cannot adopt shards must keep verifying ownership on every tick so
             // a fenced shard is noticed promptly.
+            // Holding MORE than the preferred share is the expected steady state
+            // while a peer is down (temporary ownership), so it must not force a
+            // full two-read plan on every tick — that kept the query volume of a
+            // failed fleet permanently elevated. Holding FEWER shards than planned
+            // still needs the fast path.
             fleetStable = gatewayCapable
                 && !result.changed
                 && !lost.length
                 && (result.failovers || []).length === 0
                 && (result.capacityExhausted || []).length === 0
                 && (result.degradedTakeovers || []).length === 0
-                && currentShards.length === planned.length;
+                && currentShards.length >= planned.length;
 
             lastReconcile = {
                 ...result,
                 shardIds: [...currentShards],
                 lost,
+                adoption: adoptOutcome,
                 gateway: { supported: gatewayCapable, ready: state.shardReady, total: state.shardTotal },
                 at: Date.now(),
             };
@@ -841,6 +1079,16 @@ function createShardRuntime({
         // The process registers one hook: called once per serving transition,
         // so a node that stops serving can keep itself alive and say why.
         setServingHook(fn) { servingHook = typeof fn === 'function' ? fn : null; },
+        // The process registers how it can restart itself (index.js). Without a
+        // hook the runtime still logs the exact manual action, never silently
+        // gives up on a shard it owns.
+        setRestartHook(fn) { restartHook = typeof fn === 'function' ? fn : null; },
+        get pendingTransfers() {
+            return [...pendingTransfers.entries()].map(([id, t]) => ({ shardId: id, ...t }));
+        },
+        get adoptionState() {
+            return Object.fromEntries([...adoptState.entries()].map(([id, e]) => [id, { ...e }]));
+        },
         get serving() { return serving; },
         get idleReason() { return serving ? null : idleReason; },
         reconcile, startLoop, stopLoop, release, releaseShards, noteShardFailure, noteShardDisconnect,

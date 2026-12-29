@@ -911,6 +911,39 @@ const wh = require('./utils/webhookLogger');
  * that contract: stay alive, keep re-claiming (the reconcile loop does that),
  * and leave a record that says why it stopped serving.
  */
+/**
+ * How this process restarts itself so a claimed shard set is applied at login.
+ *
+ * The shard set (`client.options.shards`) is read once by the gateway, so a node
+ * that cannot adopt a shard at runtime has exactly one correct recovery: restart
+ * and log in with the new set. The supported lifecycle is the launcher —
+ * `npm start` → `start-bot.js` → `index.js`, where the child exits with the
+ * deployment code and the launcher starts it again (see
+ * `utils/deployment/restartPolicy.js`). Nothing here spawns anything privileged,
+ * and an unsupervised host gets an exact manual instruction instead of a guess.
+ */
+function wireShardRestartHook() {
+    if (!SHARDING_ENABLED) return;
+    const { DEPLOY_RESTART_EXIT_CODE, SUPERVISED_ENV, SUPERVISED_ENV_VALUE } = require('./utils/deployment/restartPolicy');
+    const supervised = String(process.env[SUPERVISED_ENV] || '') === SUPERVISED_ENV_VALUE;
+    shardRuntime.setRestartHook(async ({ reason, shardIds }) => {
+        const role = shardRuntime.identity.role;
+        if (!supervised) {
+            console.error(`[SHARD-TRANSFER] ${role} must be restarted to apply shard(s) ${shardIds.join(',') || 'none'} (${reason}). `
+                + `This host is not supervised by start-bot.js, so restart it from the panel (or start it with \`npm start\`).`);
+            return { accepted: false, reason: 'not_supervised' };
+        }
+        console.warn(`[SHARD-TRANSFER] ${role} restarting to apply shard(s) ${shardIds.join(',') || 'none'} (${reason}) — `
+            + `exiting ${DEPLOY_RESTART_EXIT_CODE} so the launcher starts this node again.`);
+        // Let the log line reach stdout before the process goes away.
+        setTimeout(() => {
+            try { gracefulShutdown().catch(() => {}); } catch (_) { /* already going */ }
+            setTimeout(() => process.exit(DEPLOY_RESTART_EXIT_CODE), 500);
+        }, 1000);
+        return { accepted: true, reason: 'supervised_restart' };
+    });
+}
+
 function wireShardServingHook() {
     if (!SHARDING_ENABLED) return;
     shardRuntime.setServingHook((state) => {
@@ -1099,6 +1132,7 @@ async function connectBot(leaseAlreadyAcquired = false) {
             // Registered before the first claim so the boot transition (served
             // nothing -> serving) is recorded too.
             wireShardServingHook();
+            wireShardRestartHook();
             // ── Active-active: claim this node's shards BEFORE login ───────
             // client.options.shards is read by discord.js when the gateway
             // connects, so setting it here is what limits this process to its
