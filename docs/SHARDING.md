@@ -281,6 +281,25 @@ adoption is what caused the bounce) but **not** in `shard_ready_ids`, so its
 guilds keep reading as offline until the gateway actually serves it. A transfer
 is logged complete only on the READY event.
 
+### Owned but never READY
+
+The gateway-lost watchdog only fires when **no** shard is ready, so a node that
+served its own shards but never got a session for one it had taken over kept it
+forever. The planner saw a live owner that "was serving", so it never reassigned
+it, and that shard's guilds stayed dark — the `Cluster 1 Online · 31 guilds ·
+0 online · Degraded` shape.
+
+`releaseUnreadyShards()` closes it: any owned shard without a READY session for
+`SHARD_GATEWAY_LOST_TIMEOUT_MS` is released on its own (the rest stay), and the
+peers claim it. Served means READY, never "a row exists". `unready_released` is
+recorded in `bot_shard_events`.
+
+Related: every path that changes what this process serves goes through
+`setServedShards()`. Before that, a release (gateway lost, ownership
+unverifiable, shard failure, explicit hand-back) left the old ids in the
+telemetry, so `bot_node_status.shard_ids` kept claiming the node served shards it
+had already given up — and no peer would take them.
+
 ### Transfer logs
 
 ```

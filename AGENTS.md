@@ -385,9 +385,15 @@ coordinator). Three **runtime** defects:
   (10 min) against loops; unsupervised logs the exact manual action and hands the
   shards back.
 
-`telemetry()` publishes **owned-but-not-ready** shards in `shard_ids` (so the
-planner does not release mid-adoption) while `shard_ready_ids` stays authoritative
-for guild status — never publish a shard as ready because it is owned. A transfer
+`telemetry()` publishes **owned-but-not-ready** shards in `shard_ids` **only while
+an adoption retry is live** (`adoptState` entry below `adoptMaxFailures`), because
+advertising a shard this node gave up is what stops a peer from taking it — and
+`setServedShards()` is the only place the served set may change (a release left
+`desiredShards` stale and produced "Online, 31 guilds, 0 online"). `shard_ready_ids`
+stays authoritative for guild status, and `releaseUnreadyShards()` hands back any
+owned shard without a READY session for `SHARD_GATEWAY_LOST_TIMEOUT_MS` (the
+per-shard version of the gateway-lost watchdog, which only fires when *no* shard is
+ready) — never publish a shard as ready because it is owned. A transfer
 is `[SHARD-TRANSFER] complete` only on the READY event. `createShardRuntime`
 accepts an injectable `now` so backoff/cooldown are testable. `fleetStable` treats
 holding MORE than the preferred share as stable (temporary ownership) and only

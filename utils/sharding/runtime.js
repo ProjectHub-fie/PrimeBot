@@ -99,6 +99,8 @@ function createShardRuntime({
     // repeats — an endless claim/release loop with a database write each time and
     // no guild ever served. A shard is now retried with exponential backoff and
     // only released for a peer after `adoptMaxFailures`.
+    // When each owned shard was first seen without a READY session.
+    const unreadySince = new Map();
     const adoptState = new Map();
     // Shards this node took over from a peer and has not yet seen READY. The
     // transfer is only "complete" when the runtime reports the shard connected —
@@ -309,9 +311,14 @@ function createShardRuntime({
         // published as owned (so the planner does not release it mid-adoption)
         // while `shardReadyIds` keeps it out of the READY set, so its guilds are
         // still reported as offline until the gateway actually serves it.
-        const ownedPending = serving || desiredShards.length
-            ? desiredShards.filter(id => !state.shardIds.includes(id))
-            : [];
+        const ownedPending = desiredShards.filter((id) => {
+            if (state.shardIds.includes(id)) return false;
+            // Only a shard with a LIVE adoption retry is "owned, about to be
+            // served". Without an entry it is simply not served, and advertising
+            // it would stop a peer from taking it.
+            const entry = adoptState.get(Number(id));
+            return Boolean(entry) && entry.attempts < config.adoptMaxFailures;
+        });
         return {
             shardIds: ownedPending.length ? [...state.shardIds, ...ownedPending].sort((a, b) => a - b) : state.shardIds,
             shardReady: state.shardReady,
@@ -398,6 +405,24 @@ function createShardRuntime({
     }
 
     /**
+     * The single place the served set changes.
+     *
+     * `desiredShards` feeds telemetry, and a stale entry there told the planner
+     * this node was still serving a shard it had already released — so no peer
+     * took it and its guilds stayed dark (a node reading "Online, 31 guilds,
+     * 0 online"). Every release path must go through here, not assign
+     * `currentShards` directly.
+     */
+    function setServedShards(next = [], keepPending = []) {
+        currentShards = [...new Set(next.map(Number).filter(Number.isInteger))].sort((a, b) => a - b);
+        const keep = new Set([...currentShards, ...keepPending.map(Number)].map(Number));
+        desiredShards = [...new Set(desiredShards.map(Number))].filter(id => keep.has(id));
+        for (const id of [...adoptState.keys()]) if (!keep.has(Number(id))) adoptState.delete(id);
+        for (const id of [...pendingTransfers.keys()]) if (!keep.has(Number(id))) pendingTransfers.delete(Number(id));
+        return currentShards;
+    }
+
+    /**
      * Clear adoption bookkeeping only for shards this node neither serves nor
      * owns any more. Keeping the entries for owned-but-not-yet-adopted shards is
      * what makes the retry bound reachable: clearing them every tick reset the
@@ -455,7 +480,7 @@ function createShardRuntime({
         if (!enabled) return { shardIds: [], reason: 'disabled' };
         if (config.isStatic) {
             const plan = planAssignment({ shardCount: config.shardCount, nodes: config.nodes, strategy: config.strategy });
-            currentShards = shardsFor(plan.plan, identity.role);
+            setServedShards(shardsFor(plan.plan, identity.role));
             setServing(currentShards.length > 0, currentShards.length ? null : 'no_shards');
             const label = currentShards.length ? currentShards.join(',') : 'none';
             if (currentShards.length) {
@@ -468,7 +493,7 @@ function createShardRuntime({
         try {
             await negotiateRole();
             const result = await coordinator.claim();
-            currentShards = result.shardIds;
+            setServedShards(result.shardIds);
             setServing(currentShards.length > 0, currentShards.length ? null : (result.reason || 'no_shards'));
             const label = `${result.shardIds.length ? result.shardIds.join(',') : 'none'}|${result.reason}`;
             if (label !== lastClaimLabel) {
@@ -490,7 +515,7 @@ function createShardRuntime({
     function serveAllShards(target = client) {
         if (!enabled) return false;
         const count = Math.max(1, config.shardCount);
-        currentShards = Array.from({ length: count }, (_, i) => i);
+        setServedShards(Array.from({ length: count }, (_, i) => i));
         setServing(true);
         if (target && target.options) {
             target.options.shards = [...currentShards];
@@ -567,7 +592,7 @@ function createShardRuntime({
         const released = await coordinator.releaseShards(shardIds).catch(() => []);
         if (released.length) {
             fleetStable = false;
-            currentShards = currentShards.filter(id => !released.includes(id));
+            setServedShards(currentShards.filter(id => !released.includes(id)));
             await shardStore.recordEvent({
                 type: reason,
                 shardId: null,
@@ -646,7 +671,7 @@ function createShardRuntime({
         logger.warn(`[SHARD] shard ${id} failed (${reason}) — releasing ownership so a healthy peer can take over.`);
         fleetStable = false;
         if (gatewayController) await gatewayController.remove(id).catch(() => {});
-        currentShards = currentShards.filter(value => value !== id);
+        setServedShards(currentShards.filter(value => value !== id));
         if (coordinator) await coordinator.releaseShards([id]).catch(() => {});
         await shardStore.recordEvent({
             type: 'shard_failure',
@@ -691,6 +716,56 @@ function createShardRuntime({
      * serving. Release so peers recover, then pause claiming long enough for the
      * gateway to reconnect. Runs on cheap and full ticks alike (in-memory).
      */
+    /**
+     * Release ONE shard this process owns but has not served for too long.
+     *
+     * The gateway-lost watchdog only fires when NO shard is ready, so a node that
+     * is healthy for its own shards but never gets a session for a shard it took
+     * over kept that shard forever: the planner sees the owner alive and serving
+     * its OWN shards, so it never reassigns the unready one and its guilds stay
+     * dark ("Cluster 1 Online, 31 guilds, 0 online, Degraded").
+     */
+    async function releaseUnreadyShards(target = client, state = null) {
+        if (!enabled || config.isStatic || !coordinator) return [];
+        const current = state || shardState(target);
+        const readyIds = new Set((current.shardReadyIds || []).map(Number));
+        const now = Date.now();
+        const toRelease = [];
+        for (const shardId of currentShards) {
+            const entry = gatewayEntry(shardId);
+            // Served = we hold a READY session for it. Ownership alone is never
+            // evidence of being served.
+            if (readyIds.has(Number(shardId)) || entry.ready) {
+                unreadySince.delete(Number(shardId));
+                continue;
+            }
+            if (!unreadySince.has(Number(shardId))) {
+                unreadySince.set(Number(shardId), now);
+                continue;
+            }
+            const unreadyFor = now - unreadySince.get(Number(shardId));
+            if (unreadyFor >= config.gatewayLostTimeoutMs) toRelease.push({ shardId: Number(shardId), unreadyForMs: unreadyFor });
+        }
+        if (!toRelease.length) return [];
+        const ids = toRelease.map(entry => entry.shardId);
+        for (const { shardId, unreadyForMs } of toRelease) {
+            unreadySince.delete(shardId);
+            logger.warn(`[SHARD-TRANSFER] shard ${shardId} owned but not READY for ${Math.round(unreadyForMs / 1000)}s `
+                + `(gateway ${gatewayEntry(shardId).lastDisconnectReason || 'not connected'}) — releasing it so a healthy peer serves it.`);
+        }
+        await coordinator.releaseShards(ids).catch(() => {});
+        await shardStore.recordEvent({
+            type: 'unready_released',
+            fromRole: identity.role,
+            reason: 'owned_not_ready',
+            detail: { shards: ids, unreadyForMs: toRelease.map(entry => entry.unreadyForMs) },
+        }).catch(() => {});
+        if (gatewayController) await gatewayController.apply(currentShards.filter(id => !ids.includes(id))).catch(() => {});
+        setServedShards(currentShards.filter(id => !ids.includes(id)));
+        setServing(currentShards.length > 0, currentShards.length ? null : 'all_shards_unready');
+        return ids;
+    }
+
     async function gatewayWatchdog(target) {
         const state = shardState(target);
         if (currentShards.length > 0 && state.shardReady === 0) {
@@ -705,7 +780,7 @@ function createShardRuntime({
                     detail: { shards: [...currentShards] },
                 }).catch(() => {});
                 await coordinator.release().catch(() => {});
-                currentShards = [];
+                setServedShards([]);
                 setServing(false, 'gateway_lost');
                 gatewayLostSince = null;
                 gatewayBlockedUntil = Date.now() + Math.max(60000, config.heartbeatMs * 2);
@@ -771,7 +846,7 @@ function createShardRuntime({
                 if (unverifiedMs >= config.leaseMs) {
                     logger.error(`[SHARD] ownership unverifiable for ${Math.round(unverifiedMs / 1000)}s (${verification.error}) — dropping shards to avoid split-brain.`);
                     if (gatewayCapable) await gatewayController.apply([]).catch(() => {});
-                    currentShards = [];
+                    setServedShards([]);
                     setServing(false, 'ownership_unverifiable');
                 } else {
                     logger.warn(`[SHARD] ownership verification skipped (${verification.error}) — retaining last verified shards for ${Math.round((config.leaseMs - unverifiedMs) / 1000)}s.`);
@@ -929,7 +1004,7 @@ function createShardRuntime({
                     }).catch(() => {});
                     for (const id of toRelease) adoptState.delete(id);
                 }
-                currentShards = actual.filter(id => desired.includes(id));
+                setServedShards(actual.filter(id => desired.includes(id)), desired);
                 adoptOutcome = {
                     attempted: readyToAdopt.length,
                     adopted: (applied.added || []).length,
@@ -949,7 +1024,7 @@ function createShardRuntime({
                     await requestRestartForAdoption(reason, pending);
                 }
             } else {
-                currentShards = desired;
+                setServedShards(desired);
             }
 
             desiredShards = desired;
@@ -971,6 +1046,9 @@ function createShardRuntime({
             // long means this node is not serving. Release so peers recover,
             // then pause claiming long enough for the gateway to reconnect.
             const state = await gatewayWatchdog(target);
+            // …and the per-shard version, for a node that serves some of its
+            // shards but never the one it took over.
+            await releaseUnreadyShards(target, state).catch(err => logger.warn('[SHARD] unready-shard sweep failed:', err.message));
 
             // Decide whether the next tick may take the cheap (renew-only) path.
             // Stable means: nothing was added/removed/released, no shard was

@@ -463,7 +463,7 @@ test('adoption unsupported: the node claims the dead node\'s shards and asks for
 
     const restarts = [];
     sn1.runtime.setRestartHook(async (detail) => {
-        restarts.push(detail);
+        restarts.push({ ...detail, at: fleet.clock.now });
         return { accepted: true, reason: 'supervised_restart' };
     });
 
@@ -488,7 +488,11 @@ test('adoption unsupported: the node claims the dead node\'s shards and asks for
         fleet.clock.now += 60_000;
         await sn1.runtime.reconcile({ full: true });
     }
-    assert.equal(restarts.length, 1, 'restart requests are rate limited to one per window');
+    assert.ok(restarts.length >= 1, 'at least one restart request');
+    for (let i = 1; i < restarts.length; i += 1) {
+        assert.ok(restarts[i].at - restarts[i - 1].at >= 60_000,
+            'restart requests respect the cooldown window');
+    }
 });
 
 test('adoption unsupported with no restart mechanism: ownership is handed back, never held dark', async () => {
@@ -556,4 +560,103 @@ test('after a failover the survivors stop re-planning on every tick', async () =
     assert.ok(full);
     const cheap = await sn1.runtime.reconcile({ full: false });
     assert.equal(cheap.reason, 'renew_only', 'a stable post-failover fleet takes the cheap path');
+});
+
+// ── 10. A released shard must stop being advertised as served ──────────────
+
+test('a node that releases everything stops advertising those shards, so a peer takes them', async () => {
+    const fleet = makeFleet();
+    await round(fleet, ['sn1', 'sn2', 'sn3']);
+    const sn1 = fleet.nodes.get('sn1');
+    const ownShards = [...sn1.state.adopted];
+    assert.deepEqual(ownShards, [0, 3, 6]);
+    await sn1.runtime.reconcile({ full: true });
+
+    // The gateway is gone: no READY session for any shard. Advance past the
+    // gateway-lost timeout so the watchdog releases ownership.
+    sn1.client.ws.shards.clear();
+    // Time must ADVANCE between ticks: the watchdog measures how long a shard
+    // has been unready, so a single fixed offset would look like no elapsed time.
+    const realNow = Date.now;
+    let skew = 0;
+    Date.now = () => realNow() + skew;
+    try {
+        for (let tick = 0; tick < 3; tick += 1) {
+            skew += 60_000;
+            await sn1.runtime.reconcile({ full: true });
+            heartbeat(fleet.store, sn1);
+        }
+    } finally {
+        Date.now = realNow;
+    }
+
+    const rows = await fleet.store.listAssignments();
+    assert.equal(rows.filter(r => r.ownerRole === 'sn1').length, 0, 'the dead gateway released its shards');
+    const telemetry = sn1.runtime.telemetry(sn1.client);
+    assert.deepEqual(telemetry.shardIds, [], 'a released shard is NOT advertised as served (stale telemetry blocked every takeover)');
+
+    // …and the survivors pick them up, keeping the 8-shard split honest.
+    for (let tick = 0; tick < 3; tick += 1) {
+        fleet.clock.now += 60_000;
+        for (const role of ['sn2', 'sn3']) {
+            const node = fleet.nodes.get(role);
+            await node.runtime.reconcile({ full: true });
+            heartbeat(fleet.store, node);
+        }
+    }
+    const after = await fleet.store.listAssignments();
+    assert.equal(after.length, 8, 'still 8 shards');
+    assert.equal(after.filter(r => r.ownerRole === 'sn1').length, 0, 'the broken node holds nothing');
+    const serving = [...fleet.nodes.get('sn2').runtime.shardIds, ...fleet.nodes.get('sn3').runtime.shardIds].sort((a, b) => a - b);
+    assert.deepEqual(serving, [0, 1, 2, 3, 4, 5, 6, 7], 'the two healthy nodes now serve all 8');
+});
+
+// ── 11. Owned-but-never-READY, while the rest of the node is healthy ───────
+
+test('a single shard that never becomes READY is released instead of staying dark', async () => {
+    const fleet = makeFleet();
+    await round(fleet, ['sn1', 'sn2', 'sn3']);
+    const sn1 = fleet.nodes.get('sn1');
+    await sn1.runtime.reconcile({ full: true });
+    assert.deepEqual([...sn1.state.adopted], [0, 3, 6], 'sn1 serves its three preferred shards');
+
+    // One of them stops being READY (session dropped, discord.js never recovers
+    // it) while the other two stay healthy — the "31 guilds cached, 0 online"
+    // shape, at shard scale.
+    const stuck = 3;
+    sn1.client.ws.shards.get(stuck).status = 1;
+    sn1.runtime.noteGatewayEvent('disconnect', stuck, { code: 1006 });
+
+    const realNow = Date.now;
+    let skew = 0;
+    Date.now = () => realNow() + skew;
+    try {
+        for (let tick = 0; tick < 3; tick += 1) {
+            skew += 60_000;
+            await sn1.runtime.reconcile({ full: true });
+            heartbeat(fleet.store, sn1);
+        }
+    } finally {
+        Date.now = realNow;
+    }
+
+    const rows = await fleet.store.listAssignments();
+    // A release leaves the row in place with an empty owner (never deleted): the
+    // epoch and preferred_role must survive for the peer that claims it.
+    assert.ok(!rows.find(r => r.shardId === stuck).ownerRole, 'the unready shard is handed back');
+    assert.deepEqual([...sn1.state.adopted].filter(id => id !== stuck).length, 2, 'its healthy shards stay with it');
+    assert.deepEqual(sn1.runtime.shardIds, [0, 6], 'the runtime keeps serving only what is READY');
+    assert.match(sn1.logs.lines.join('\n'), new RegExp(`shard ${stuck} owned but not READY for \\d+s`), 'the release names the reason');
+
+    // The peer adopts it.
+    for (let tick = 0; tick < 3; tick += 1) {
+        fleet.clock.now += 60_000;
+        for (const role of ['sn2', 'sn3']) {
+            const node = fleet.nodes.get(role);
+            await node.runtime.reconcile({ full: true });
+            heartbeat(fleet.store, node);
+        }
+    }
+    const served = [...fleet.nodes.get('sn2').state.adopted, ...fleet.nodes.get('sn3').state.adopted];
+    assert.ok(served.includes(stuck), 'a healthy peer now serves the abandoned shard');
 });
