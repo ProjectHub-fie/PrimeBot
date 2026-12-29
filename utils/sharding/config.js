@@ -52,6 +52,18 @@ const DEFAULTS = Object.freeze({
     renewIntervalMs: 0,
     disconnectFailureThreshold: 3,
     failoverEnabled: true,
+    // Runtime adoption of a newly claimed shard. Bounded because
+    // `WebSocketShard.connect()` waits for READY and never rejects on a hung
+    // handshake; retried with backoff because releasing on the first failure made
+    // two survivors ping-pong the same shard forever.
+    adoptTimeoutMs: 30000,
+    adoptMaxFailures: 3,
+    adoptBackoffMs: 30000,
+    adoptBackoffMaxMs: 600000,
+    // A node that cannot adopt its claimed shards needs a process restart (the
+    // shard set is applied at login). Rate-limited so a broken gateway cannot
+    // become a restart loop.
+    restartCooldownMs: 600000,
     // 'active-active' (alias 'dynamic') | 'static'
     mode: 'active-active',
 });
@@ -196,6 +208,11 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
             toInt(env.SHARD_FULL_RECONCILE_INTERVAL_MS, DEFAULTS.fullReconcileIntervalMs),
         ),
         degradedGraceMs: Math.max(0, toInt(env.SHARD_DEGRADED_GRACE_MS, DEFAULTS.degradedGraceMs)),
+        adoptTimeoutMs: Math.max(1000, toInt(env.SHARD_ADOPT_TIMEOUT_MS, DEFAULTS.adoptTimeoutMs)),
+        adoptMaxFailures: Math.max(1, toInt(env.SHARD_ADOPT_MAX_FAILURES, DEFAULTS.adoptMaxFailures)),
+        adoptBackoffMs: Math.max(1000, toInt(env.SHARD_ADOPT_BACKOFF_MS, DEFAULTS.adoptBackoffMs)),
+        adoptBackoffMaxMs: Math.max(1000, toInt(env.SHARD_ADOPT_BACKOFF_MAX_MS, DEFAULTS.adoptBackoffMaxMs)),
+        restartCooldownMs: Math.max(60000, toInt(env.SHARD_RESTART_COOLDOWN_MS, DEFAULTS.restartCooldownMs)),
         // A cheap tick renews at most this often. The loop still ticks quickly
         // (in-memory only) so failover detection is unchanged, but the lease
         // UPDATE is not repeated on every 10s tick.

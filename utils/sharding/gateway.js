@@ -74,10 +74,16 @@ function loadShardClass() {
 }
 
 class ShardGatewayController {
-    constructor({ client = null, logger = console, delayMs = 500, sleep = null } = {}) {
+    constructor({ client = null, logger = console, delayMs = 500, sleep = null, adoptTimeoutMs = 30000 } = {}) {
         this.client = client;
         this.logger = logger;
         this.delayMs = Math.max(0, Number(delayMs) || 0);
+        // A shard connect() waits for READY/RESUMED and NEVER rejects on a hung
+        // handshake. Awaiting it unbounded froze `apply()` forever, which left
+        // the runtime's `reconciling` flag set — so the node stopped reconciling
+        // AND stopped renewing its leases, and peers began stealing shards from a
+        // healthy node. Every adoption is therefore bounded.
+        this.adoptTimeoutMs = Math.max(1000, Number(adoptTimeoutMs) || 30000);
         this.sleep = sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
         const loaded = loadShardClass();
         this.ShardClass = loaded.Class;
@@ -136,10 +142,27 @@ class ShardGatewayController {
         return [...ids].filter(Number.isInteger).sort((a, b) => a - b);
     }
 
+    /** Resolve with `promise`, or reject after `ms` — never hang a reconcile. */
+    _withTimeout(promise, ms, label) {
+        let timer = null;
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                const err = new Error(`${label} timed out after ${ms}ms`);
+                err.code = 'ADOPT_TIMEOUT';
+                reject(err);
+            }, ms);
+            if (timer && typeof timer.unref === 'function') timer.unref();
+        });
+        return Promise.race([promise, timeout]).finally(() => {
+            if (timer) clearTimeout(timer);
+        });
+    }
+
     async add(shardId) {
         const { client, ws, strategy } = this._layers();
         if (!this.supports()) return { ok: false, reason: 'unsupported' };
         if (!Number.isInteger(shardId)) return { ok: false, reason: 'invalid_shard' };
+        const startedAt = Date.now();
         try {
             // The discord.js wrapper MUST exist before the underlying shard can
             // emit Ready/Dispatch: `attachEvents()` calls
@@ -156,16 +179,18 @@ class ShardGatewayController {
                 });
             }
             if (!strategy.shards.has(shardId)) {
-                await strategy.spawn([shardId]);
+                await this._withTimeout(strategy.spawn([shardId]), this.adoptTimeoutMs, `spawn(${shardId})`);
             }
             const underlyingShard = strategy.shards.get(shardId);
             if (underlyingShard && typeof underlyingShard.connect === 'function') {
-                await underlyingShard.connect();
+                await this._withTimeout(underlyingShard.connect(), this.adoptTimeoutMs, `connect(${shardId})`);
             }
-            this.logger.log(`[SHARD] Adopted shard ${shardId} at runtime (no reconnect of existing shards).`);
-            return { ok: true, shardId };
+            const durationMs = Date.now() - startedAt;
+            this.logger.log(`[SHARD] Adopted shard ${shardId} at runtime in ${durationMs}ms (no reconnect of existing shards).`);
+            return { ok: true, shardId, durationMs };
         } catch (err) {
-            this.logger.error(`[SHARD] Failed to adopt shard ${shardId}: ${err.message}`);
+            const reason = err && err.code === 'ADOPT_TIMEOUT' ? 'connect_timeout' : 'connect_failed';
+            this.logger.error(`[SHARD] Failed to adopt shard ${shardId} (${reason}) after ${Date.now() - startedAt}ms: ${err.message}`);
             // Do not leave a half-created shard in the collections: the runtime
             // would count it as connected and keep renewing ownership for a
             // shard this process cannot serve.
@@ -177,7 +202,7 @@ class ShardGatewayController {
                 if (strategy && strategy.shards) strategy.shards.delete(shardId);
                 if (ws && ws.shards) ws.shards.delete(shardId);
             } catch (_) { /* best effort */ }
-            return { ok: false, shardId, error: err.message };
+            return { ok: false, shardId, reason, error: err.message };
         }
     }
 
