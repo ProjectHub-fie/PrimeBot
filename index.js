@@ -154,6 +154,34 @@ const client = new Client({
 // enhanceConnection(client);
 
 
+// Give the shard runtime the Discord client it adopts shards into.
+//
+// `createShardRuntime()` runs before `new Client()` exists, so without this the
+// gateway controller was constructed with `client: null` — `supports()` could
+// only ever answer false and EVERY failover transfer logged
+// "runtime shard adoption is unavailable in this discord.js build" and asked for
+// a restart it could not perform. The claimed shards stayed owned-but-unserved
+// in the database, which is exactly the "15 guilds offline on a healthy node"
+// symptom. Wire the client the moment it exists.
+if (shardRuntime.enabled) {
+    shardRuntime.setClient(client);
+    console.log(`[SHARD] Runtime adoption ${shardRuntime.gatewaySupported ? 'AVAILABLE' : 'not ready yet'} `
+        + `(${JSON.stringify(shardRuntime.gatewayDiagnosis)}).`);
+}
+
+// ── Node/process diagnostics (one line, every boot) ───────────────────────
+// The lifecycle record answers "did this process exit, and why", but the boot
+// line is what makes pid/version/role/uptime comparable across restarts at a
+// glance in the panel log.
+try {
+    const mem = process.memoryUsage();
+    console.log(`[NODE] role=${shardRuntime.identity ? shardRuntime.identity.role : (process.env.NODE_ROLE || 'sn1')} `
+        + `pid=${process.pid} node=${process.version} platform=${process.platform} `
+        + `rss=${Math.round(mem.rss / 1024 / 1024)}MB heap=${Math.round(mem.heapUsed / 1024 / 1024)}MB `
+        + `uptime=${Math.round(process.uptime())}s sharding=${SHARDING_ENABLED ? `on (${shardRuntime.config.shardCount} shards)` : 'off'} `
+        + `supervised=${require('./utils/sharding/restartSupervisor').detectSupervisor(process.env).mode}`);
+} catch (_) { /* diagnostics must never break boot */ }
+
 // Expose the shard runtime to command handlers so /ping, /ses and /stats can
 // report the real cluster role/shard without importing index.js.
 client.shardRuntime = shardRuntime;
@@ -924,23 +952,88 @@ const wh = require('./utils/webhookLogger');
  */
 function wireShardRestartHook() {
     if (!SHARDING_ENABLED) return;
-    const { DEPLOY_RESTART_EXIT_CODE, SUPERVISED_ENV, SUPERVISED_ENV_VALUE } = require('./utils/deployment/restartPolicy');
-    const supervised = String(process.env[SUPERVISED_ENV] || '') === SUPERVISED_ENV_VALUE;
+    const { DEPLOY_RESTART_EXIT_CODE } = require('./utils/deployment/restartPolicy');
+    const supervisor = require('./utils/sharding/restartSupervisor');
+    const detected = supervisor.detectSupervisor(process.env);
+    // Publish the supervision mode before the first claim, so the heartbeat says
+    // whether this process could restart itself even before one is needed.
+    shardRuntime.setRestartStatus({
+        ...supervisor.describeSupervisor(process.env),
+        requested: false,
+        accepted: null,
+    });
+    console.log(`[SHARD] Restart supervision: mode=${detected.mode} restartable=${detected.restartable} (${detected.evidence})`
+        + `${detected.action ? ` — if a restart is ever needed: ${detected.action}` : ''}.`);
+    if (!detected.restartable) {
+        // Advisory, not fatal: the fleet still works (an unadoptable shard is
+        // released to a healthy peer), but a change that needs a restart will
+        // wait for the operator. Name the exact fix instead of hiding it.
+        console.warn('[SHARD] This host cannot restart itself. A shard set that must be applied at login will be released to a '
+            + `healthy peer instead. To let the bot apply it automatically, set the panel start command to \`npm start\` `
+            + '(start-bot.js), or set SHARD_RESTART_MODE=panel to allow a self-requested restart.');
+    }
+
     shardRuntime.setRestartHook(async ({ reason, shardIds }) => {
         const role = shardRuntime.identity.role;
-        if (!supervised) {
-            console.error(`[SHARD-TRANSFER] ${role} must be restarted to apply shard(s) ${shardIds.join(',') || 'none'} (${reason}). `
-                + `This host is not supervised by start-bot.js, so restart it from the panel (or start it with \`npm start\`).`);
-            return { accepted: false, reason: 'not_supervised' };
+        const journal = supervisor.readJournal();
+        const plan = supervisor.planRestart({
+            mode: detected.mode,
+            restartable: detected.restartable,
+            attempts: journal.attempts,
+            limits: {
+                maxAttempts: parseInt(process.env.SHARD_RESTART_MAX_ATTEMPTS, 10) || undefined,
+                windowMs: parseInt(process.env.SHARD_RESTART_WINDOW_MS, 10) || undefined,
+                baseDelayMs: parseInt(process.env.SHARD_RESTART_DELAY_MS, 10) || undefined,
+            },
+        });
+        if (!plan.canRestart) {
+            shardRuntime.setRestartStatus({
+                ...supervisor.describeSupervisor(process.env),
+                requested: true,
+                accepted: false,
+                reason: plan.reason,
+                shardIds: [...shardIds],
+                at: Date.now(),
+            });
+            console.error(`[SHARD-TRANSFER] ${role} cannot be restarted to apply shard(s) ${shardIds.join(',') || 'none'} (${reason}): `
+                + `${plan.reason}. ${detected.action ? `Action: ${detected.action}.` : ''} `
+                + 'Ownership will be released so a healthy peer can serve instead.');
+            return {
+                accepted: false,
+                reason: plan.reason,
+                mode: detected.mode,
+                action: detected.action,
+                shardIds: [...shardIds],
+            };
         }
-        console.warn(`[SHARD-TRANSFER] ${role} restarting to apply shard(s) ${shardIds.join(',') || 'none'} (${reason}) — `
-            + `exiting ${DEPLOY_RESTART_EXIT_CODE} so the launcher starts this node again.`);
+        // Journal the attempt BEFORE exiting: the restarted process is new, the
+        // file is not, which is what bounds a restart loop.
+        supervisor.recordAttempt(journal, { shards: shardIds, reason, now: Date.now() });
+        shardRuntime.setRestartStatus({
+            requested: true,
+            accepted: true,
+            reason: plan.reason,
+            mode: detected.mode,
+            attempt: plan.attempt,
+            maxAttempts: plan.maxAttempts,
+            shardIds: [...shardIds],
+            at: Date.now(),
+        });
+        console.warn(`[SHARD-TRANSFER] ${role} restarting in ${plan.delayMs}ms to apply shard(s) ${shardIds.join(',') || 'none'} (${reason}) — `
+            + `mode=${detected.mode}, attempt ${plan.attempt}/${plan.maxAttempts}; exiting ${DEPLOY_RESTART_EXIT_CODE} so the supervisor starts this node again.`);
         // Let the log line reach stdout before the process goes away.
         setTimeout(() => {
             try { gracefulShutdown().catch(() => {}); } catch (_) { /* already going */ }
             setTimeout(() => process.exit(DEPLOY_RESTART_EXIT_CODE), 500);
-        }, 1000);
-        return { accepted: true, reason: 'supervised_restart' };
+        }, plan.delayMs);
+        return {
+            accepted: true,
+            reason: plan.reason,
+            mode: detected.mode,
+            delayMs: plan.delayMs,
+            attempt: plan.attempt,
+            maxAttempts: plan.maxAttempts,
+        };
     });
 }
 
@@ -951,6 +1044,11 @@ function wireShardServingHook() {
         if (state.serving) {
             standbyKeepAlive.clear();
             console.log(`[SHARD] ${role} is serving shard(s) ${state.shardIds.join(',')}.`);
+            // The shard set the restart was requested for is now being served:
+            // the restart achieved its purpose, so the loop budget can reset.
+            try {
+                require('./utils/sharding/restartSupervisor').noteServing(state.shardIds);
+            } catch (_) { /* journal is diagnostics */ }
             nodeLifecycle.record('node_serving', {
                 role,
                 reason: 'serving',

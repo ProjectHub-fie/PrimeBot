@@ -109,21 +109,45 @@ class ShardGatewayController {
         return this.diagnose().supported;
     }
 
+    /** True when the client is not connected yet, so there is nothing to attach to. */
+    isPending() {
+        return this.diagnose().pending;
+    }
+
     /**
      * Why runtime adoption is (un)available. Surfaced in `/stats` so a fleet
      * that cannot adopt shards is visible instead of silently failing over into
      * nothing.
+     *
+     * Three states, and they must not be confused:
+     *   supported   the discord.js internals exist AND the client has a live
+     *               gateway manager that a shard can be attached to;
+     *   pending     `client.ws` exists but `client.ws._ws` has not been created
+     *               yet (before login, or between a destroy and the next
+     *               connect). A shard cannot be attached right now, but that is
+     *               NOT a missing feature — claiming "unsupported" here is what
+     *               made a healthy node ask for a restart it could not perform;
+     *   unsupported the installed build genuinely lacks the internals.
      */
     diagnose() {
-        const { ws, strategy } = this._layers();
+        const { client, ws, underlying, strategy } = this._layers();
         const missing = [];
-        if (!ws) missing.push('client.ws');
-        if (!strategy) missing.push('client.ws._ws.strategy');
-        if (ws && strategy && typeof strategy.spawn !== 'function') missing.push('strategy.spawn');
-        if (ws && strategy && !(strategy.shards && typeof strategy.shards.get === 'function')) missing.push('strategy.shards');
+        if (!client) missing.push('client.ws');
+        else if (!ws) missing.push('client.ws');
+        // `_ws` is constructed inside WebSocketManager#connect(). Its absence
+        // means "not logged in yet", never "this build cannot adopt".
+        const pending = Boolean(ws) && !underlying;
+        if (underlying) {
+            if (!strategy) missing.push('client.ws._ws.strategy');
+            else {
+                if (typeof strategy.spawn !== 'function') missing.push('strategy.spawn');
+                if (!(strategy.shards && typeof strategy.shards.get === 'function')) missing.push('strategy.shards');
+            }
+        }
         if (!this.ShardClass) missing.push(`WebSocketShard (${this.loadError || 'not found'})`);
         return {
-            supported: missing.length === 0,
+            supported: missing.length === 0 && !pending,
+            pending,
             missing,
             shardClass: this.shardClassPath || null,
         };
@@ -160,7 +184,10 @@ class ShardGatewayController {
 
     async add(shardId) {
         const { client, ws, strategy } = this._layers();
-        if (!this.supports()) return { ok: false, reason: 'unsupported' };
+        const diagnosis = this.diagnose();
+        if (!diagnosis.supported) {
+            return { ok: false, reason: diagnosis.pending ? 'client_not_ready' : 'unsupported' };
+        }
         if (!Number.isInteger(shardId)) return { ok: false, reason: 'invalid_shard' };
         const startedAt = Date.now();
         try {
@@ -185,9 +212,23 @@ class ShardGatewayController {
             if (underlyingShard && typeof underlyingShard.connect === 'function') {
                 await this._withTimeout(underlyingShard.connect(), this.adoptTimeoutMs, `connect(${shardId})`);
             }
+            // Do not report success on connect() alone: confirm the underlying
+            // shard actually exists and is READY in @discordjs/ws before the
+            // runtime treats the shard as attached. `connect()` resolves on the
+            // gateway READY, so a false positive here would make the DB
+            // ownership look served while nothing is connected.
+            const confirmed = strategy.shards.get(shardId);
+            const confirmedStatus = confirmed ? Number(confirmed.status) : null;
             const durationMs = Date.now() - startedAt;
             this.logger.log(`[SHARD] Adopted shard ${shardId} at runtime in ${durationMs}ms (no reconnect of existing shards).`);
-            return { ok: true, shardId, durationMs };
+            return {
+                ok: true,
+                shardId,
+                durationMs,
+                // @discordjs/ws status 3 = Ready.
+                ready: confirmedStatus === 3,
+                underlyingStatus: confirmedStatus,
+            };
         } catch (err) {
             const reason = err && err.code === 'ADOPT_TIMEOUT' ? 'connect_timeout' : 'connect_failed';
             this.logger.error(`[SHARD] Failed to adopt shard ${shardId} (${reason}) after ${Date.now() - startedAt}ms: ${err.message}`);
@@ -245,14 +286,20 @@ class ShardGatewayController {
      */
     async apply(desired = []) {
         const want = [...new Set(desired.map(Number).filter(Number.isInteger))].sort((a, b) => a - b);
-        if (!this.supports()) {
+        const diagnosis = this.diagnose();
+        if (!diagnosis.supported) {
             return {
                 supported: false,
+                pending: diagnosis.pending,
                 added: [],
                 removed: [],
+                deferred: diagnosis.pending ? want : [],
                 current: this.currentIds(),
                 desired: want,
-                reason: 'discord.js internals unavailable — a restart is required to change the shard set',
+                missing: diagnosis.missing,
+                reason: diagnosis.pending
+                    ? 'client is not connected yet — the shard set will be applied after login'
+                    : 'discord.js internals unavailable — a restart is required to change the shard set',
             };
         }
         const current = this.currentIds();

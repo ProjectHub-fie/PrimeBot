@@ -41,6 +41,11 @@ const metrics = {
     other: 0,
     failures: 0,
     slow: 0,
+    // Timeouts are counted separately from generic failures: a Neon cold start
+    // that exceeds the client-side query timeout is retryable, and knowing how
+    // often it happens is the only way to tell it apart from a broken query.
+    timeouts: 0,
+    lastTimeoutAt: null,
     totalMs: 0,
     maxMs: 0,
     batches: 0,        // batched flush operations (e.g. leveling XP flushes)
@@ -69,7 +74,7 @@ function normalizeQuery(text) {
 function poolCounters(label) {
     let c = metrics.byPool.get(label);
     if (!c) {
-        c = { queries: 0, reads: 0, writes: 0, failures: 0, slow: 0, totalMs: 0 };
+        c = { queries: 0, reads: 0, writes: 0, failures: 0, slow: 0, timeouts: 0, totalMs: 0 };
         metrics.byPool.set(label, c);
     }
     return c;
@@ -152,6 +157,19 @@ function instrumentPool(pool, label = 'pool') {
     return pool;
 }
 
+/**
+ * Record a query timeout (client-side `query_timeout`, connection timeout or a
+ * driver ETIMEDOUT). Called by `utils/dbRetry` when it sees one, so the count
+ * includes the retried attempt. Never throws.
+ */
+function recordTimeout(label, err) {
+    metrics.timeouts++;
+    metrics.lastTimeoutAt = Date.now();
+    const c = poolCounters(label);
+    c.timeouts++;
+    if (err) metrics.lastTimeoutMessage = String(err.message || '').slice(0, 200);
+}
+
 /** Record a batched flush (one statement covering N rows). */
 function recordBatch(rows = 0) {
     metrics.batches++;
@@ -196,6 +214,9 @@ function snapshot() {
         other: metrics.other,
         failures: metrics.failures,
         slow: metrics.slow,
+        timeouts: metrics.timeouts,
+        lastTimeoutAt: metrics.lastTimeoutAt,
+        lastTimeoutMessage: metrics.lastTimeoutMessage || null,
         slowThresholdMs: SLOW_MS,
         avgMs: metrics.queries ? Number((metrics.totalMs / metrics.queries).toFixed(2)) : 0,
         maxMs: Number(metrics.maxMs.toFixed(1)),
@@ -235,6 +256,7 @@ function formatReport() {
         `Batch writes:${String(s.batchWrites).padStart(7)}  (${s.batchedRows.toLocaleString()} rows)`,
         `Slow (>${s.slowThresholdMs}ms):${String(s.slow).padStart(5)}`,
         `Failed:      ${s.failures.toLocaleString()}`,
+        `Timeouts:    ${s.timeouts.toLocaleString()}${s.lastTimeoutAt ? `  (last: ${s.lastTimeoutMessage || 'timeout'})` : ''}`,
         `Avg:         ${s.avgMs}ms   Max: ${s.maxMs}ms`,
         `Cache hits:  ${s.cache.hitRate == null ? 'n/a' : s.cache.hitRate + '%'}  (${s.cache.hits} hit / ${s.cache.misses} miss)`,
         ...(s.pools.some(p => p.waiting)
@@ -259,6 +281,9 @@ function reset() {
     metrics.startedAt = Date.now();
     metrics.queries = metrics.reads = metrics.writes = metrics.other = 0;
     metrics.failures = metrics.slow = 0;
+    metrics.timeouts = 0;
+    metrics.lastTimeoutAt = null;
+    metrics.lastTimeoutMessage = null;
     metrics.totalMs = metrics.maxMs = 0;
     metrics.batches = metrics.batchedRows = 0;
     metrics.byPool.clear();
@@ -271,6 +296,7 @@ function reset() {
 
 module.exports = {
     instrumentPool,
+    recordTimeout,
     recordBatch,
     recordCache,
     snapshot,

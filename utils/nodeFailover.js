@@ -324,7 +324,15 @@ async function writeHeartbeat(role, active) {
             ${shard ? shard.shardReady ?? null : null},
             ${shard && Array.isArray(shard.shardReadyIds) ? JSON.stringify(shard.shardReadyIds) : null}::jsonb,
             ${shard ? shard.shardTotal ?? null : null},
-            ${shard && shard.timing ? JSON.stringify(shard.timing) : null}::jsonb,
+            ${shard && (shard.timing || shard.lifecycle)
+                ? JSON.stringify({
+                    ...(shard.timing || {}),
+                    // Process / gateway / serving health rides the existing
+                    // shard_timing JSONB column (no schema change) so the
+                    // dashboard can distinguish "owns a shard" from "serves it".
+                    ...(shard.lifecycle ? { lifecycle: shard.lifecycle } : {}),
+                })
+                : null}::jsonb,
             ${shard && shard.startedAt ? shard.startedAt : null},
             ${shard ? shard.cpuPercent ?? null : null},
             ${shard ? shard.ramMB ?? null : null},

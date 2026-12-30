@@ -88,6 +88,14 @@ function createShardRuntime({
     let lastFullReconcileAt = 0;
     let lastRenewAt = 0;
     let fleetStable = false;
+    // Runtime adoption health. A shard whose adoption cannot be performed (or
+    // keeps failing) is parked for the restart cooldown so the claim/release
+    // churn stops writing to the registry every tick.
+    let adoptionBlockedUntil = 0;
+    let adoptionBlockReason = null;
+    let reconcileFailures = 0;
+    let lastReconcileError = null;
+    let lastReconcileErrorAt = null;
     // Recoverable gateway closes per shard, used to decide when a shard that
     // discord.js keeps failing to reconnect should be handed to a peer.
     const disconnectFailures = new Map();
@@ -110,6 +118,7 @@ function createShardRuntime({
     // away" — that bounce is what made a failing adoption loop forever.
     let desiredShards = [];
     let restartHook = null;
+    let restartStatus = null;
     let lastRestartRequestAt = 0;
     let shardLost = false;
     let gatewayUnsupportedWarned = false;
@@ -236,6 +245,73 @@ function createShardRuntime({
         return out;
     }
 
+    /**
+     * Give the runtime the Discord client it will adopt shards into.
+     *
+     * `createShardRuntime()` runs at the top of index.js, before `new Client()`
+     * exists, so the gateway controller was constructed with `client: null` and
+     * `supports()` could only answer "unsupported" — every failover transfer
+     * then requested a restart it could not perform. The client is wired here
+     * once it exists (and again on every applyToClient, defensively).
+     */
+    function setClient(next) {
+        client = next || null;
+        if (gatewayController && typeof gatewayController.setClient === 'function') {
+            gatewayController.setClient(client);
+        }
+        return client;
+    }
+
+    /** Three-state adoption capability: supported | pending | unsupported. */
+    function adoptionInfo() {
+        if (!gatewayController) {
+            return { supported: false, pending: false, missing: ['no gateway controller (static mode?)'] };
+        }
+        if (typeof gatewayController.diagnose === 'function') return gatewayController.diagnose();
+        // A gateway adapter without `diagnose` (test doubles, older adapters)
+        // is judged by `supports()` alone; it has no pending concept.
+        const supported = typeof gatewayController.supports === 'function'
+            ? Boolean(gatewayController.supports())
+            : true;
+        return { supported, pending: false, missing: supported ? [] : ['adoption unsupported'] };
+    }
+
+    /** Shard ids the gateway layer actually has a session for right now. */
+    function attachedShardIds(target = client) {
+        const state = shardState(target);
+        return state.shardIds;
+    }
+
+    /**
+     * Ownership is a database fact; serving is a runtime fact. They are reported
+     * separately so "we own shard 2" can never be mistaken for "we serve shard 2".
+     */
+    function runtimeSummary(target = client) {
+        const state = shardState(target);
+        const adoption = adoptionInfo();
+        // `attached` is the GATEWAY truth. When the client has not reported yet
+        // the planned set is not an attachment, so it is not counted as serving.
+        const attached = state.known ? state.shardIds : [];
+        return {
+            attachedShardIds: attached,
+            readyShardIds: state.shardReadyIds,
+            ownedShardIds: [...new Set([...currentShards, ...desiredShards])].sort((a, b) => a - b),
+            serving: attached.length > 0,
+            adoption: {
+                supported: Boolean(adoption.supported),
+                pending: Boolean(adoption.pending),
+                missing: adoption.missing || [],
+                blockedUntil: adoptionBlockedUntil > Date.now() ? adoptionBlockedUntil : null,
+                blockReason: adoptionBlockReason,
+            },
+            reconcile: {
+                failures: reconcileFailures,
+                lastError: lastReconcileError,
+                lastErrorAt: lastReconcileErrorAt,
+            },
+        };
+    }
+
     function cpuPercent() {
         // Sampling resets the process.cpuUsage() window, so calling it twice in
         // quick succession (telemetry + a status read, or two heartbeats inside
@@ -273,7 +349,9 @@ function createShardRuntime({
             ? target.ws.shards
             : (target && target.shards ? target.shards : null);
         if (!collection || typeof collection[Symbol.iterator] !== 'function') {
-            return { shardIds: [...currentShards], shardReady: 0, shardTotal: currentShards.length, shardReadyIds: [] };
+            // No gateway collection at all (static mode / pre-login): the shard
+            // set is the PLAN, not an observed attachment.
+            return { shardIds: [...currentShards], shardReady: 0, shardTotal: currentShards.length, shardReadyIds: [], known: false };
         }
         const ids = [];
         const readyIds = [];
@@ -286,10 +364,17 @@ function createShardRuntime({
                 readyIds.push(id);
             }
         }
+        // An empty collection is only meaningful once the client is ready: before
+        // login the shards do not exist yet, so the planned set is the best
+        // information available. After READY, an empty collection is a fact —
+        // nothing is attached.
+        const readyClient = typeof target?.isReady === 'function' ? Boolean(target.isReady()) : false;
+        const known = ids.length > 0 || readyClient;
         return {
-            shardIds: ids.length ? ids.sort((a, b) => a - b) : [...currentShards],
+            shardIds: ids.length ? ids.sort((a, b) => a - b) : (known ? [] : [...currentShards]),
             shardReady: ready,
-            shardTotal: ids.length || currentShards.length,
+            shardTotal: ids.length || (known ? 0 : currentShards.length),
+            known,
             // WHICH shards are READY (not just how many). The dashboard maps a
             // guild to its shard, so a count alone cannot say whether that
             // guild is being served.
@@ -300,6 +385,8 @@ function createShardRuntime({
     /** Telemetry merged into the heartbeat row. */
     function telemetry(target = client) {
         const state = shardState(target);
+        const runtime = runtimeSummary(target);
+        const attached = runtime.attachedShardIds;
         // A single-active standby (sharding disabled) reports nothing. An
         // active-active node always publishes its cluster shard count, even
         // while it owns no shards, so a mismatched SHARD_COUNT is visible
@@ -336,6 +423,36 @@ function createShardRuntime({
             // The exact timing this process is using. The dashboard shows the
             // runtime values instead of the documented ones.
             timing: config.timing || null,
+            // Process health, gateway health and shard serving are three
+            // independent facts. They ride the existing `shard_timing` JSONB
+            // column under `lifecycle` (no schema change), so the dashboard can
+            // say "process up, owns shard 2, gateway not attached" instead of
+            // collapsing everything into one heartbeat age.
+            lifecycle: {
+                process: {
+                    pid: process.pid,
+                    startedAt: STARTED_AT,
+                    uptimeSeconds: Math.round(process.uptime()),
+                    nodeVersion: process.version,
+                    ramMB: memoryMB(),
+                    cpuPercent: cpuPercent(),
+                },
+                gateway: {
+                    attachedShardIds: attached,
+                    readyShardIds: runtime.readyShardIds,
+                    adoption: runtime.adoption,
+                },
+                ownership: {
+                    ownedShardIds: runtime.ownedShardIds,
+                    attachedShardIds: attached,
+                    // TRUE only when at least one owned shard has a gateway
+                    // session. Database ownership alone is never "serving".
+                    serving: runtime.serving,
+                    idleReason: runtime.serving ? null : (idleReason || 'no_shards'),
+                },
+                reconcile: runtime.reconcile,
+                restart: restartStatus,
+            },
         };
     }
 
@@ -438,16 +555,38 @@ function createShardRuntime({
         if (typeof restartHook !== 'function') {
             logger.error(`[SHARD-TRANSFER] ${identity.role} cannot adopt shard(s) ${shardIds.join(',') || 'none'} (${reason}) `
                 + 'and has no restart mechanism — restart this node manually to apply its shard set.');
-            return { requested: false, reason: 'no_restart_hook' };
+            restartStatus = {
+                requested: false, accepted: false, reason: 'no_restart_hook',
+                shardIds: [...shardIds], at: Date.now(),
+                action: 'restart this node manually (or run it with `npm start` so it can self-restart)',
+            };
+            return restartStatus;
         }
         try {
-            const result = await restartHook(detail);
+            const result = (await restartHook(detail)) || { accepted: true, reason: 'restart_requested' };
+            const accepted = result.accepted !== false;
+            restartStatus = {
+                requested: true,
+                accepted,
+                reason: result.reason || (accepted ? 'supervised_restart' : 'restart_refused'),
+                mode: result.mode || null,
+                action: result.action || null,
+                delayMs: result.delayMs == null ? null : Number(result.delayMs),
+                shardIds: [...shardIds],
+                at: Date.now(),
+            };
             logger.warn(`[SHARD-TRANSFER] restart requested for ${reason} (shard(s) ${shardIds.join(',') || 'none'}): `
-                + `${result && result.accepted === false ? `refused (${result.reason})` : 'accepted'}`);
-            return result || { requested: true };
+                + `${accepted ? 'accepted' : `refused (${restartStatus.reason})`}`
+                + `${restartStatus.mode ? ` [${restartStatus.mode}]` : ''}`);
+            return restartStatus;
         } catch (err) {
             logger.error(`[SHARD-TRANSFER] restart request failed: ${err.message}`);
-            return { requested: false, reason: 'hook_error', error: err.message };
+            restartStatus = {
+                requested: false, accepted: false, reason: 'hook_error',
+                shardIds: [...shardIds], at: Date.now(), error: err.message,
+                action: 'restart this node manually',
+            };
+            return restartStatus;
         }
     }
 
@@ -554,6 +693,7 @@ function createShardRuntime({
 
     /** Apply the claimed shards to the client (must run before client.login). */
     function applyToClient(target = client) {
+        if (target && target !== client) setClient(target);
         if (!enabled || !target || !target.options) return false;
         if (!currentShards.length) return false;
         target.options.shards = [...currentShards];
@@ -725,10 +865,37 @@ function createShardRuntime({
         if (Date.now() < gatewayBlockedUntil) return lastReconcile;
         reconciling = true;
         try {
-            const gatewayCapable = Boolean(gatewayController && gatewayController.supports());
-            if (!gatewayCapable && !gatewayUnsupportedWarned) {
+            const adoption = adoptionInfo();
+            const gatewayCapable = Boolean(adoption.supported);
+            // `pending` means the discord.js gateway manager does not exist yet
+            // (before login, or between a destroy and the next connect). It is
+            // NOT a missing feature: claiming or restarting at that moment is
+            // what caused the restart storm in the field.
+            const gatewayPending = Boolean(adoption.pending);
+            if (!gatewayCapable && !gatewayPending && !gatewayUnsupportedWarned) {
                 gatewayUnsupportedWarned = true;
-                logger.warn('[SHARD] runtime shard adoption is unavailable in this discord.js build — the shard set is fixed until a restart.');
+                logger.warn(`[SHARD] runtime shard adoption is unavailable in this discord.js build (missing: ${(adoption.missing || []).join(', ') || 'unknown'}) — the shard set is fixed until a restart. `
+                    + 'Run this node with `npm start` (start-bot.js) so a restart can apply it, or see SHARD_RESTART_MODE for panel hosting.');
+            }
+
+            // Adoption was refused (unsupervised restart / repeated failures).
+            // Park the shard set for the cooldown instead of re-claiming and
+            // re-releasing it every tick: that loop wrote to the registry on
+            // every pass and never served anything.
+            if (!gatewayCapable && !gatewayPending && Date.now() < adoptionBlockedUntil) {
+                const now = Date.now();
+                if (now - lastRenewAt >= (config.renewIntervalMs || 0)) {
+                    await coordinator.renew().catch(() => {});
+                    lastRenewAt = now;
+                }
+                lastReconcile = {
+                    ...(lastReconcile || {}),
+                    shardIds: [...currentShards],
+                    reason: 'adoption_blocked',
+                    adoption: { supported: false, pending: false, blocked: true, blockReason: adoptionBlockReason },
+                    at: now,
+                };
+                return lastReconcile;
             }
 
             // ── Cheap tick ────────────────────────────────────────────────────
@@ -736,7 +903,7 @@ function createShardRuntime({
             // gateway, without re-reading both registry tables. `shouldFull`
             // forces a full plan while anything is moving or the bot is in use.
             const wantFull = typeof full === 'boolean' ? full : shouldFullReconcile();
-            if (!wantFull && gatewayCapable) {
+            if (!wantFull && (gatewayCapable || gatewayPending)) {
                 const now = Date.now();
                 if (now - lastRenewAt >= (config.renewIntervalMs || 0)) {
                     await coordinator.renew().catch(() => {});
@@ -783,6 +950,17 @@ function createShardRuntime({
             let result;
             if (gatewayCapable) {
                 result = await coordinator.claim({ snapshot });
+            } else if (gatewayPending) {
+                // The client is not connected yet. Taking ownership now would
+                // leave the shard assigned to this process while it has no
+                // gateway to serve it — exactly the state where guilds read
+                // offline on a healthy node. Keep what we already hold, renew
+                // it, and let the next tick (after login) claim.
+                await coordinator.renew().catch(() => {});
+                result = {
+                    shardIds: [...currentShards], added: [], removed: [], released: [],
+                    changed: false, reason: 'client_pending',
+                };
             } else {
                 // This build cannot add a shard to a live client, so a claimed
                 // shard only becomes serveable after a restart. Refusing to claim
@@ -799,8 +977,13 @@ function createShardRuntime({
                     const restart = await requestRestartForAdoption('runtime_adoption_unsupported', claimed.added);
                     if (restart && restart.accepted === false) {
                         await coordinator.releaseShards(claimed.added).catch(() => {});
+                        // Park further claims for the restart cooldown so the
+                        // next ticks do not repeat claim → release → claim.
+                        adoptionBlockedUntil = Date.now() + Math.max(60000, config.restartCooldownMs || 600000);
+                        adoptionBlockReason = restart.reason || 'restart_refused';
                         logger.error(`[SHARD-TRANSFER] released shard(s) ${claimed.added.join(',')} again — this node cannot serve them `
-                            + `(${restart.reason || 'restart_refused'}). Another node must take them, or restart this one manually.`);
+                            + `(${adoptionBlockReason}); not requesting another restart for ${Math.round((adoptionBlockedUntil - Date.now()) / 1000)}s. `
+                            + `${restart.action ? `Action: ${restart.action}.` : 'Another node must take them.'}`);
                         result = {
                             shardIds: [...currentShards],
                             added: [], removed: [], released: claimed.added, changed: true,
@@ -835,9 +1018,12 @@ function createShardRuntime({
                         at: Date.now(),
                         epoch,
                     });
+                    const mode = gatewayCapable
+                        ? 'adopting at runtime'
+                        : (gatewayPending ? 'deferred until the client is connected' : 'restart required to apply');
                     logger.log(`[SHARD-TRANSFER] shard ${shardId} db=owned epoch=${epoch == null ? '?' : epoch}`
                         + `${failover ? ` old=${failover.fromRole} new=${identity.role} reason=${failover.reason}` : ' (preferred)'}`
-                        + ' — adopting at runtime');
+                        + ` — ${mode}`);
                 }
             }
 
@@ -948,8 +1134,30 @@ function createShardRuntime({
                     const pending = unserved.length ? unserved : toRelease;
                     await requestRestartForAdoption(reason, pending);
                 }
-            } else {
+            } else if (!gatewayPending) {
+                // Unsupported adoption: retain ownership (the lease is renewed)
+                // while the restart/handover path runs, but `runtimeSummary()`
+                // reports these shards as NOT attached so nothing treats the
+                // database row as proof of service.
                 currentShards = desired;
+                adoptOutcome = {
+                    supported: false,
+                    pending: false,
+                    attempted: 0,
+                    adopted: 0,
+                    released: result.released || [],
+                    reason: result.reason || 'adoption_unsupported',
+                };
+            } else {
+                if (!currentShards.length) currentShards = [];
+                adoptOutcome = {
+                    supported: false,
+                    pending: true,
+                    attempted: 0,
+                    adopted: 0,
+                    released: [],
+                    reason: 'client_pending',
+                };
             }
 
             desiredShards = desired;
@@ -1004,6 +1212,9 @@ function createShardRuntime({
             };
             return lastReconcile;
         } catch (err) {
+            reconcileFailures += 1;
+            lastReconcileError = err.message;
+            lastReconcileErrorAt = Date.now();
             const diagnostics = typeof shardStore.diagnostics === 'function' ? shardStore.diagnostics() : null;
             logger.error('[SHARD] reconcile failed:', JSON.stringify({
                 error: err.message,
@@ -1076,6 +1287,11 @@ function createShardRuntime({
         enabled, config, identity, coordinator,
         gateway: gatewayController,
         claim, negotiateRole, applyToClient, serveAllShards, checkStore, telemetry,
+        setClient,
+        /** Record how/why this process may be restarted (see utils/sharding/restartSupervisor). */
+        setRestartStatus(status) { restartStatus = status || null; },
+        get restartStatus() { return restartStatus; },
+        runtimeSummary,
         // The process registers one hook: called once per serving transition,
         // so a node that stops serving can keep itself alive and say why.
         setServingHook(fn) { servingHook = typeof fn === 'function' ? fn : null; },

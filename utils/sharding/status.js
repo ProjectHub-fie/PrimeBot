@@ -213,6 +213,16 @@ function describeFleet({
             recovering: health === 'recovering',
             stableSinceAgeMs: node?.stableSinceAgeMs == null ? null : Math.round(Number(node.stableSinceAgeMs)),
             reasons,
+            // Process / gateway / serving are independent facts published by
+            // the runtime in `shard_timing.lifecycle`. Pass them through so the
+            // guild table can say WHY a guild is offline instead of only that it
+            // is ("node idle", "restart required", "adoption unsupported").
+            heartbeatIntervalMs: node?.heartbeatIntervalMs == null ? null : Number(node.heartbeatIntervalMs),
+            serving: node?.serving === undefined ? null : node.serving,
+            idleReason: node?.idleReason || null,
+            adoption: node?.adoption || null,
+            restart: node?.restart || null,
+            processHealth: node?.processHealth || null,
         };
     });
 

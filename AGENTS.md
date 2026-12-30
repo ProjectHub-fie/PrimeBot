@@ -3835,3 +3835,63 @@ Investigation and full numbers: `docs/CPU_FAILOVER_INVESTIGATION.md`.
 - **Tests:** `tests/shardingCpuProtection.test.js` (12). `shardFailover`
   scenario E still pins "a CPU-blocked node takes nothing new inside the grace
   window".
+
+## Why sn3 kept going dark: adoption was never wired, and "offline" counted rows
+
+Two independent defects produced the reported fleet (`Cluster 1 Online 31/36`,
+`Cluster 2 Online 24/34`, `Cluster 3 Offline`) plus the recurring log
+`[SHARD] runtime shard adoption is unavailable in this discord.js build`. Both
+are fixed; the invariants below must not regress.
+
+- **`createShardRuntime()` runs before `new Client()`.** It therefore built the
+  gateway controller with `client: null`, and `supports()` could only answer
+  false on a discord.js 14 build that DOES expose `client.ws._ws.strategy`.
+  Every transfer logged "adoption is unavailable", requested a restart, the
+  panel-launched process refused it (`not_supervised`), and the node released
+  the shard again — so a dead node's shards were never served by a survivor.
+  `index.js` now calls `shardRuntime.setClient(client)` immediately after
+  `new Client(...)` (and `applyToClient()` wires it defensively). `diagnose()`
+  has **three** states — `supported` / `pending` (`client.ws._ws` does not exist
+  yet, i.e. before login) / `unsupported`. `pending` must never claim a shard or
+  request a restart; that was the claim→release churn.
+- **Restart supervision is detected, never assumed.** `utils/sharding/restartSupervisor.js`:
+  `launcher` (PRIMEBOT_SUPERVISED=start-bot → exit 75 → relaunch), `panel`
+  (Pterodactyl/Wispbyte running `node index.js`; restart only with
+  `SHARD_RESTART_MODE=panel` / `PRIMEBOT_PANEL_SUPERVISED=true`), `none`.
+  Attempts are journalled (`.primebot-shard-restart.json`) BEFORE exiting, so the
+  budget survives the restart (`SHARD_RESTART_MAX_ATTEMPTS`/`WINDOW_MS`,
+  exponential `SHARD_RESTART_DELAY_MS`) and a broken boot stops at
+  `restart_loop_detected` instead of looping. A refused restart releases the
+  shard, records `restart_required` in `bot_shard_events`, and parks further
+  claims for the cooldown. Do not "fix" a panel by faking `accepted: true`.
+- **Ownership ≠ service.** `telemetry()` now publishes `lifecycle` inside
+  `shard_timing` (process / gateway / ownership / reconcile / restart — no schema
+  change), and `runtimeSummary()` exposes `attachedShardIds` from the gateway
+  while `ownedShardIds` comes from the registry. `shardState()` returns
+  `known:false` until the client is ready, so a pre-login plan is never reported
+  as attached. `shard_ready_ids` stays authoritative for guild reachability.
+- **Guild status reads the runtime, and the node's own cadence.**
+  `guildStatus.nodeHealth()` uses `heartbeat_interval_ms × heartbeatMisses`
+  (default 3), not a fixed constant. `classifyGuild()` returns `node_not_serving`
+  when the owner publishes `serving:false` and readiness is unknown, and
+  `guildCacheComplete()` refuses to infer online from a cache in that state.
+  `/api/status/fleet` (and the `Why` column) carry `healthReason`, `serving`,
+  `idleReason`, `adoption`, `restart`.
+- **Transient DB reads are retried once.** `utils/dbRetry.js`
+  (`withDbRetry`/`isTransientDbError`) wraps the shard store's `listNodes`,
+  `listAssignments`, `listEvents` and the schema bootstrap. A Neon resume can
+  exceed the client timeout; the registry was never down. `poolConfig` now has a
+  separate `DB_QUERY_TIMEOUT_MS` (30 s) **longer** than `DB_STATEMENT_TIMEOUT_MS`
+  (15 s) — equal values cancelled the first query after every idle window — and
+  `DB_POOL_CONNECTION_TIMEOUT_MS` defaults to 20 s. Timeouts are counted in
+  `dbUsage` (`timeouts`, `lastTimeoutAt`, `lastTimeoutMessage`).
+- **YouTube is isolated and backs off.** A quota-exhausted/unreachable
+  `YOUTUBE_DATABASE_URL` (the `[YOUTUBE DB] Table init failed` +
+  `[YOUTUBE] Poll loop error: … exceeded the quota` pairs) no longer logs every
+  3 minutes: the manager backs off geometrically (cap 6 h), logs on change, and
+  resets on the first healthy cycle. It has no path into shard management.
+- **Tests:** `tests/shardAdoptionWiring.test.js` (client wiring, real gateway
+  adoption, pending deferral), `tests/shardRestartSupervisor.test.js` (modes,
+  budget, journal, refused vs accepted restart, peer takes the released shard
+  exactly once), `tests/shardOwnershipTruth.test.js` (owned vs attached, guild
+  reasons, cadence), `tests/dbRetry.test.js`, `tests/youtubeDbBackoff.test.js`.

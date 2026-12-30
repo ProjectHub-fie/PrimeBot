@@ -51,7 +51,28 @@
         standby: 'Standby',
         offline: 'Offline',
         unknown: 'Unknown',
+        restart_required: 'Restart required',
+        adoption_blocked: 'Adoption blocked',
     };
+
+    /**
+     * One short, honest explanation of the node's state. Never invents a reason:
+     * an older build that publishes nothing shows a dash.
+     */
+    function whyLabel(node) {
+        if (node.restart && node.restart.accepted === false && node.restart.reason) {
+            return `Restart refused (${node.restart.reason})`;
+        }
+        if (node.adoption && node.adoption.supported === false) {
+            return node.adoption.pending ? 'Gateway connecting' : 'Runtime adoption unavailable';
+        }
+        if (node.serving === false) return `Not serving (${node.idleReason || 'no shards'})`;
+        if (node.healthReason && node.healthReason !== 'heartbeat_fresh' && node.healthReason !== 'never_reported') {
+            return node.healthReason.replace(/_/g, ' ');
+        }
+        if (node.serving === true) return 'Serving owned shards';
+        return node.healthReason === 'never_reported' ? 'No heartbeat yet' : '—';
+    }
 
     function cell(text, className) {
         const td = document.createElement('td');
@@ -67,7 +88,7 @@
         if (!Array.isArray(nodes) || nodes.length === 0) {
             const tr = document.createElement('tr');
             const td = document.createElement('td');
-            td.colSpan = 11;
+            td.colSpan = 12;
             td.className = 'fleet-guilds-empty';
             td.textContent = 'No cluster data yet.';
             tr.appendChild(td);
@@ -89,6 +110,7 @@
             tr.appendChild(cell(fmt(node.incorrectClassifications), 'fg-incorrect'));
             tr.appendChild(cell(ageLabel(node.lastHeartbeatAgeMs)));
             tr.appendChild(cell(FAILOVER_LABEL[node.failoverStatus] || node.failoverStatus || '—'));
+            tr.appendChild(cell(whyLabel(node), 'fg-why'));
             body.appendChild(tr);
         }
     }

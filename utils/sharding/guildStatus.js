@@ -58,13 +58,19 @@ function indexNodes(nodes = []) {
  * A STALE heartbeat is still online (its data is merely late); it is not an
  * outage. Only an age beyond the failure timeout is `offline`.
  */
-function nodeHealth(node, { failureTimeoutMs = 60000 } = {}) {
+function nodeHealth(node, { failureTimeoutMs = 60000, heartbeatMisses = 3 } = {}) {
     if (!node) return 'never';
     const age = num(node.ageMs);
     if (age == null) return 'never';
-    if (age > failureTimeoutMs) return 'offline';
+    // Judge staleness against the cadence the node PUBLISHES, not a fixed
+    // constant. A node that legitimately heartbeat every 30s must not be
+    // declared offline after one late beat just because the reader assumed a
+    // 15s cadence; `heartbeatMisses` consecutive missed beats are required.
+    const interval = num(node.heartbeatIntervalMs);
+    const timeout = Math.max(failureTimeoutMs, interval ? interval * Math.max(1, heartbeatMisses) : 0);
+    if (age > timeout) return 'offline';
     if (node.processHealth && ['dead', 'stopped'].includes(node.processHealth)) return 'offline';
-    if (age > failureTimeoutMs / 2) return 'stale';
+    if (age > timeout / 2) return 'stale';
     return 'online';
 }
 
@@ -156,6 +162,9 @@ function buildOwnership({ assignments = [], nodes = new Map() } = {}) {
 function guildCacheComplete(node, assignedGuildCount) {
     if (!node) return false;
     if (node.active === false) return false;
+    // The runtime published "not serving" (no gateway session at all): a full
+    // guild cache is then not evidence of reachability.
+    if (node.serving === false) return false;
     const cached = num(node.guildCount);
     const assigned = num(assignedGuildCount);
     if (cached == null || assigned == null || assigned <= 0) return false;
@@ -195,13 +204,24 @@ function classifyGuild(guildId, {
     const node = nodes.get(owner.role) || null;
     const health = nodeHealth(node, { failureTimeoutMs });
     const ready = shardReadiness(node, shardId);
-    const base = { guildId: id, shardId, ownerRole: owner.role, nodeHealth: health, ready };
+    // `serving` is the runtime's own answer ("does this process hold a gateway
+    // session for an owned shard?"). Only an explicitly published `false` is
+    // used; `null` means an older build that never reported it.
+    const nodeServing = node && node.serving !== undefined ? node.serving : null;
+    const base = { guildId: id, shardId, ownerRole: owner.role, nodeHealth: health, ready, nodeServing };
 
     if (health === 'never' || health === 'offline') {
         return { ...base, status: 'offline', online: false, reason: 'owner_offline' };
     }
     if (ready === false) {
         return { ...base, status: 'offline', online: false, reason: 'shard_not_ready', confidence: 'observed' };
+    }
+    if (ready == null && nodeServing === false) {
+        // The owner is alive and the registry says it owns the shard, but its
+        // runtime says it has no gateway session at all. Database ownership is
+        // not service: report the guild offline with the runtime reason instead
+        // of inferring it is online from a complete guild cache.
+        return { ...base, status: 'offline', online: false, reason: 'node_not_serving', confidence: 'observed' };
     }
     if (ready == null) {
         // The owner is alive but did not publish which shard is ready. Its
@@ -313,8 +333,11 @@ function buildNodeGuildReport({
         const recovering = Boolean(node) && health !== 'offline' && health !== 'never'
             && stableAge != null && stableAge < recoveryStabilityMs;
         let failoverStatus = 'unknown';
+        const restartRefused = node && node.restart && node.restart.accepted === false
+            && ['not_supervised', 'panel_restart_not_enabled', 'restart_loop_detected'].includes(node.restart.reason);
         if (!node) failoverStatus = 'unknown';
         else if (health === 'never' || health === 'offline') failoverStatus = 'offline';
+        else if (restartRefused && node.serving === false) failoverStatus = 'restart_required';
         else if (recovering) failoverStatus = 'recovering';
         else if (ownedShards.length === 0) failoverStatus = 'standby';
         else if (unknownShards.length === ownedShards.length && cacheComplete) failoverStatus = 'serving';
@@ -335,6 +358,20 @@ function buildNodeGuildReport({
             label: `Cluster ${ROLE_ORDER.indexOf(role) >= 0 ? ROLE_ORDER.indexOf(role) + 1 : roles.indexOf(role) + 1}`,
             nodeName: node ? node.nodeName || null : null,
             health,
+            // Why the node is in this state, in one word the UI can show next to
+            // the Online/Offline chip. Never fabricates a reason for a node
+            // that simply has not reported yet.
+            healthReason: !node
+                ? 'never_reported'
+                : (health === 'never' ? 'never_reported'
+                    : (health === 'offline' ? 'heartbeat_expired'
+                        : (node.serving === false ? `idle:${node.idleReason || 'no_shards'}`
+                            : (health === 'stale' ? 'heartbeat_late' : 'heartbeat_fresh')))),
+            // Process / gateway / serving are independent; carry all three.
+            serving: node && node.serving !== undefined ? node.serving : null,
+            idleReason: node ? node.idleReason || null : null,
+            adoption: node ? node.adoption || null : null,
+            restart: node ? node.restart || null : null,
             online: health === 'online' || health === 'stale',
             failoverStatus,
             recovering,
