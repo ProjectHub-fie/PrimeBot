@@ -134,6 +134,37 @@ async function abortRollout({ nodes, secret, releaseId, commitSha, request, node
  * @param {string} params.secret
  * @param {Function} params.request  fetch-compatible
  */
+/**
+ * Render a node's git failure as log lines.
+ *
+ * `command` already carries the program (`git fetch`), so the arguments are
+ * joined under it only when they add information — `git fetch fetch …` reads
+ * like a mistake.
+ */
+function describeGitFailureForLog(git = {}) {
+    const args = Array.isArray(git.args) ? git.args : [];
+    const invocation = args.length
+        ? `git ${args.join(' ')}`
+        : (git.command || 'git');
+    const exit = git.exitCode == null ? (git.signal || 'unknown') : git.exitCode;
+    const lines = [
+        `git: ${invocation} · exit ${exit} · category ${git.category}`
+            + `${git.recoverable ? ' (recoverable)' : ''}`,
+    ];
+    if (git.stderr) lines.push(`stderr: ${git.stderr}`);
+    if (git.hint) lines.push(`hint: ${git.hint}`);
+    if (Array.isArray(git.recovery) && git.recovery.length) {
+        lines.push(`recoveries applied: ${git.recovery.join(', ')}`);
+    }
+    for (const attempt of git.attempts || []) {
+        const outcome = attempt.ok
+            ? 'ok'
+            : `${attempt.category || 'failed'}${attempt.exitCode != null ? ` exit ${attempt.exitCode}` : ''}`;
+        lines.push(`attempt ${attempt.label}: ${outcome}`);
+    }
+    return lines;
+}
+
 async function runRollout({
     nodes, secret, releaseId, commitSha, workflowRunId = null, owner = 'github-actions',
     request = globalThis.fetch, sleep = sleepDefault, log = console.log,
@@ -222,7 +253,18 @@ async function runRollout({
         if (response && (!response.ok || !body || body.ok !== true)) {
             const error = (body && (body.error || body.reason)) || `http_${response.status}`;
             log(`✖ ${node.nodeId}: request rejected (${error})`);
-            return stop(node.nodeId, { status: 'REJECTED', error });
+            // A git failure must name the failing command, its exit code and the
+            // (already sanitized) stderr. Without this the run log said only
+            // `git_command_failed`, so the only way forward was to guess and
+            // retry. `git` is present on every node from the receiver build that
+            // reports diagnostics.
+            const git = body && body.git ? body.git : null;
+            if (git) {
+                for (const line of describeGitFailureForLog(git)) log(`  ${line}`);
+            } else if (body && body.message) {
+                log(`  ${body.message}`);
+            }
+            return stop(node.nodeId, { status: 'REJECTED', error, git });
         }
 
         const deadline = now() + nodeTimeoutMs;
@@ -313,12 +355,21 @@ async function main() {
     });
     console.log(`::group::Rollout summary`);
     for (const row of result.results) {
-        console.log(`${row.nodeId}: ${row.status}${row.error ? ` — ${row.error}` : ''}`);
+        const gitDetail = row.git
+            ? ` [git ${row.git.category}${row.git.exitCode != null ? `, exit ${row.git.exitCode}` : ''}`
+                + `${row.git.command ? `, ${row.git.command}` : ''}]`
+            : '';
+        console.log(`${row.nodeId}: ${row.status}${row.error ? ` — ${row.error}` : ''}${gitDetail}`);
     }
     console.log('::endgroup::');
     if (!result.ok) {
         const failed = result.results.find(r => r.nodeId === result.failedAt) || {};
-        console.error(`::error::deployment stopped at ${result.failedAt}: ${failed.error || failed.status}`);
+        const gitDetail = failed.git
+            ? ` — git ${failed.git.category}${failed.git.exitCode != null ? ` exit ${failed.git.exitCode}` : ''}`
+                + `${failed.git.command ? ` (${failed.git.command})` : ''}`
+                + `${failed.git.stderr ? `: ${failed.git.stderr}` : ''}`
+            : '';
+        console.error(`::error::deployment stopped at ${result.failedAt}: ${failed.error || failed.status}${gitDetail}`);
         process.exitCode = 1;
     }
     return result;

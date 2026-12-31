@@ -163,6 +163,27 @@ artifacts (`untrackedCount`, never blocking), `checkoutRevision` returns
 `alreadyCheckedOut: true` without fetching when HEAD is the requested SHA, and
 `.npm/` is gitignored. A tracked edit still refuses and is never discarded.
 
+**`git_command_failed` used to be undiagnosable — it now names the command and heals
+the safe cases.** Rollout `e869a7672e8b-r34` stopped on SN1 with only
+`request rejected (git_command_failed)`: every git problem threw the same reason and
+`utils/deployment/git.js` discarded the stderr, so the failing command was never
+recorded. `utils/deployment/gitDiagnostics.js` now attaches `command`/`args`/
+`exitCode`/`signal`/`durationMs`/sanitized `stderr` (credentials → `https://***@host`)
+and a stable CATEGORY to every failure; the receiver returns it (`body.git`), logs
+`checkout_failed`, stores it on the node row (`detail.git`), and `deploy-rollout.js`
+prints `git: <cmd> · exit N · category X` + stderr + hint. Recoverable categories are
+retried ONCE: `index_lock` (lock older than `DEPLOYMENT_GIT_STALE_LOCK_MS` and held by
+no git process — `gitProcessesUsing` scans `/proc`), `untracked_overwrite` (blocking
+UNTRACKED files moved to `.git/primebot-deploy-backup/<ts>/`, never deleted; a tracked
+path refuses), `remote_missing`/`remote_unreachable` (fetch from `DEPLOYMENT_GIT_URL`
+without rewriting the remote), `commit_not_found` (full fetch). Never `reset --hard`,
+never `clean -fd`. A failure that changed nothing deletes its checkout journal; one
+that left a partial tree keeps it for the existing safe resume.
+`inspectRepository` + `GET /deploy/repo` (control secret) + `deploy-control.js repo
+[--cwd|--url]` answer "is SN1's checkout valid?" (HEAD, origin, locks + age, drift,
+requested commit, `release-<id>` tag, verdict) without deploying. Tests:
+`tests/deploymentGitRecovery.test.js` (19).
+
 **The approval handoff is step 7 -> step 12 -> the node; all three carry the same
 evidence.** Step 7 writes `approver/approved_at/approval_mode`; step 12 sends
 `--release-id/--sha/--deploy-run-id/--approval-mode`; the node re-reads

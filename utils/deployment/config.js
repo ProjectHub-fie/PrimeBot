@@ -28,6 +28,7 @@ const DEFAULTS = Object.freeze({
     restartTimeoutMs: 2 * 60 * 1000,
     stageOrder: ['sn1', 'sn2', 'sn3'],
     githubRepo: 'ProjectHub-fie/PrimeBot',
+    gitStaleLockMs: 60 * 1000,
     releaseWorkflow: 'release-deploy.yml',
     deployWorkflow: 'release-deploy.yml',
     // The ONE workflow whose COMPLETED successful runs may serve as release
@@ -157,6 +158,15 @@ function resolveDeploymentConfig(env = process.env) {
         port: toInt(env.DEPLOYMENT_PORT, DEFAULTS.port),
         bind: String(env.DEPLOYMENT_BIND || DEFAULTS.bind),
         repoDir,
+        // Where the receiver fetches from when the checkout's own `origin` is
+        // missing or broken (a panel-uploaded tree, a stale remote). Derived
+        // from the verified repository, so a node can never be pointed at a
+        // different source by accident; `DEPLOYMENT_GIT_URL` overrides it.
+        repoUrl: firstNonBlank(env.DEPLOYMENT_GIT_URL)
+            || `https://github.com/${firstNonBlank(env.DEPLOYMENT_GITHUB_REPO) || DEFAULTS.githubRepo}.git`,
+        // A lock file older than this (and held by no git process) is treated as
+        // stale. Below it, a deploy refuses rather than risk a live git process.
+        gitStaleLockMs: toInt(env.DEPLOYMENT_GIT_STALE_LOCK_MS, DEFAULTS.gitStaleLockMs),
         restartCommand: String(env.DEPLOYMENT_RESTART_COMMAND || '').trim() || null,
         restartTimeoutMs: toInt(env.DEPLOYMENT_RESTART_TIMEOUT_MS, DEFAULTS.restartTimeoutMs),
         healthTimeoutMs: toInt(env.DEPLOYMENT_HEALTH_TIMEOUT_MS, DEFAULTS.healthTimeoutMs),

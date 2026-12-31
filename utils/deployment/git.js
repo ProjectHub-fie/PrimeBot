@@ -11,108 +11,34 @@
  *     Wispbyte node (`dirty_checkout`, 1767 cache files, requested SHA already
  *     checked out). Git itself refuses a checkout that would overwrite an
  *     untracked path, so proceeding cannot clobber one.
+ *
+ * Failure handling (see gitDiagnostics.js): every failed invocation carries the
+ * command, exit code/signal, sanitized stderr and a CATEGORY, and the categories
+ * with a safe recovery are retried once — stale lock files (old, and only when no
+ * git process holds the repository), untracked files that block the checkout
+ * (moved to `.git/primebot-deploy-backup`, never deleted), a missing/broken
+ * `origin` (fetch straight from the configured repository URL), and an
+ * unadvertised exact-SHA fetch (full fetch). Nothing here ever runs
+ * `git reset --hard`, `git clean -fd`, or discards a tracked edit.
  */
 
-const { execFile } = require('child_process');
-const { promisify } = require('util');
 const fs = require('fs');
 const path = require('path');
 const { normalizeSha } = require('../../shared/buildInfo');
+const { git, gitChanged, GitError } = require('./gitExec');
+const {
+    currentHead, inspectWorkingTree, isClean, absoluteGitDir, recoverStaleLocks,
+    findLockFiles, gitProcessesUsing, inspectRepository, DEFAULT_STALE_LOCK_MS,
+} = require('./gitRepository');
+const { parseUntrackedOverwritePaths } = require('./gitDiagnostics');
 
-const run = promisify(execFile);
-const MAX_BUFFER = 4 * 1024 * 1024;
 const MARKER = '.primebot-release.json';
 const CHECKOUT_JOURNAL = 'primebot-deployment-checkout.json';
+const BACKUP_DIR = 'primebot-deploy-backup';
+const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
+const DEFAULT_FULL_FETCH_TIMEOUT_MS = 180_000;
+const DEFAULT_CHECKOUT_TIMEOUT_MS = 60_000;
 
-class GitError extends Error {
-    constructor(reason, message) {
-        super(message || reason);
-        this.name = 'GitError';
-        this.reason = reason;
-    }
-}
-
-async function git(repoDir, args, { timeout = 60_000, trim = true } = {}) {
-    try {
-        const { stdout } = await run('git', args, { cwd: repoDir, timeout, maxBuffer: MAX_BUFFER });
-        const output = String(stdout);
-        return trim ? output.trim() : output;
-    } catch (err) {
-        const detail = String(err.stderr || err.message || '').trim().slice(0, 500);
-        throw new GitError('git_command_failed', `git ${args[0]} failed: ${detail}`);
-    }
-}
-
-async function gitChanged(repoDir, args) {
-    try {
-        await run('git', args, { cwd: repoDir, timeout: 60_000, maxBuffer: MAX_BUFFER });
-        return false;
-    } catch (err) {
-        if (err.code === 1) return true;
-        const detail = String(err.stderr || err.message || '').trim().slice(0, 500);
-        throw new GitError('git_command_failed', `git ${args[0]} failed: ${detail}`);
-    }
-}
-
-async function currentHead({ repoDir }) {
-    try {
-        return normalizeSha(await git(repoDir, ['rev-parse', 'HEAD']));
-    } catch {
-        return null;
-    }
-}
-
-function parseStatusEntries(output) {
-    const tokens = output.split('\0');
-    const entries = [];
-    for (let index = 0; index < tokens.length; index++) {
-        const entry = tokens[index];
-        if (!entry) continue;
-        const code = entry.slice(0, 2);
-        entries.push({ code, path: entry.slice(3) });
-        if (/^[RC]/.test(code) && tokens[index + 1]) {
-            entries.push({ code, path: tokens[++index] });
-        }
-    }
-    return entries;
-}
-
-async function inspectWorkingTree({ repoDir }) {
-    const absoluteRepoDir = path.resolve(repoDir);
-    const [head, status] = await Promise.all([
-        currentHead({ repoDir: absoluteRepoDir }),
-        git(absoluteRepoDir, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { trim: false }),
-    ]);
-    let branch = null;
-    try {
-        branch = await git(absoluteRepoDir, ['symbolic-ref', '--short', '-q', 'HEAD']);
-    } catch (err) {
-        if (err.reason !== 'git_command_failed') throw err;
-    }
-    const entries = parseStatusEntries(status);
-    // `??` is untracked: build output, caches, the release marker. Only a
-    // modification/deletion/rename of a TRACKED path means the working tree no
-    // longer is the commit.
-    const tracked = entries.filter(entry => entry.code !== '??').map(entry => entry.path);
-    const untracked = entries.filter(entry => entry.code === '??').map(entry => entry.path);
-    return {
-        repoDir: absoluteRepoDir,
-        branch: branch || '(detached)',
-        commitSha: head,
-        dirty: tracked.length > 0,
-        dirtyCount: tracked.length,
-        dirtyFiles: tracked.slice(0, 100),
-        dirtyFilesTruncated: tracked.length > 100,
-        // Reported so a refusal or a no-op is explainable, never blocking.
-        untrackedCount: untracked.length,
-        untrackedFiles: untracked.slice(0, 20),
-    };
-}
-
-async function isClean({ repoDir }) {
-    const inspection = await inspectWorkingTree({ repoDir });
-    return !inspection.dirty;
-}
 
 async function checkoutJournalPath(repoDir) {
     const gitPath = await git(repoDir, ['rev-parse', '--git-path', CHECKOUT_JOURNAL]);
@@ -184,7 +110,7 @@ async function recoverInterruptedCheckout({ repoDir }) {
 
     const head = await currentHead({ repoDir });
     if (head !== journal.targetSha) {
-        await git(repoDir, ['checkout', '--detach', journal.targetSha], { timeout: 60_000 });
+        await git(repoDir, ['checkout', '--detach', journal.targetSha], { timeout: DEFAULT_CHECKOUT_TIMEOUT_MS });
     }
     const recovered = await inspectWorkingTree({ repoDir });
     if (recovered.commitSha !== journal.targetSha || recovered.dirty) {
@@ -200,20 +126,189 @@ function writeCheckoutJournal(journalPath, journal) {
     fs.renameSync(temporaryPath, journalPath);
 }
 
+// ── Checkout ────────────────────────────────────────────────────────────────
+
+function isInside(root, candidate) {
+    const relative = path.relative(path.resolve(root), path.resolve(candidate));
+    return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+async function isTrackedPath(repoDir, relativePath) {
+    const listed = await git(repoDir, ['ls-files', '-z', '--', relativePath], { trim: false });
+    return listed.length > 0;
+}
+
+/**
+ * Move untracked files that block the checkout out of the way — never delete
+ * them, and never touch a tracked path.
+ */
+
+async function quarantineUntrackedConflicts({ repoDir, gitDir, paths, now = Date.now(), log = () => {} }) {
+    const backupRoot = path.join(gitDir, BACKUP_DIR, new Date(now).toISOString().replace(/[:.]/g, '-'));
+    const moved = [];
+    for (const relativePath of paths) {
+        const absolutePath = path.resolve(repoDir, relativePath);
+        if (!isInside(repoDir, absolutePath)) {
+            return { ok: false, reason: `refusing to move a path outside the checkout: ${relativePath}`, moved };
+        }
+        if (!fs.existsSync(absolutePath)) continue;
+        if (await isTrackedPath(repoDir, relativePath)) {
+            return { ok: false, reason: `refusing to move a tracked path: ${relativePath}`, moved };
+        }
+        const destination = path.join(backupRoot, relativePath);
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.renameSync(absolutePath, destination);
+        moved.push({ path: relativePath, backup: destination });
+        log(`moved untracked ${relativePath} to ${destination} (the release provides this path)`);
+    }
+    return { ok: true, moved, backupRoot };
+}
+
+/**
+ * Fetch exactly `commitSha`.
+ *
+ * Recovery ladder, each step chosen from the classified failure:
+ *   - `commit_not_found` (the server refuses an unadvertised exact SHA) → full
+ *     fetch of the remote;
+ *   - `remote_missing` / `remote_unreachable` (no/broken `origin`) → fetch from
+ *     the configured repository URL directly, without rewriting the remote;
+ *   - then verify the object is actually present locally, because a fetch that
+ *     "succeeded" without the commit would fail later with a confusing message.
+ */
+
+async function fetchRevision({
+    repoDir, remote, remoteUrl, sha, fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    fullFetchTimeoutMs = DEFAULT_FULL_FETCH_TIMEOUT_MS, recovery = [], attempts = [], log = () => {},
+}) {
+    const fallbackUrl = remoteUrl && remoteUrl !== remote ? remoteUrl : null;
+    const attempt = async (args, timeout, label) => {
+        try {
+            await git(repoDir, args, { timeout, recovery, attempts });
+            attempts.push({ label, ok: true });
+            return null;
+        } catch (err) {
+            attempts.push({
+                label, ok: false, category: err.category, exitCode: err.exitCode, stderr: err.stderr,
+            });
+            log(`${label} failed [${err.category}]: ${err.stderr || err.message}`);
+            return err;
+        }
+    };
+
+    let failure = await attempt(['fetch', '--depth=1', '--no-tags', remote, sha], fetchTimeoutMs, 'fetch_sha');
+
+    if (failure && (failure.category === 'commit_not_found' || failure.category === 'corrupt_object')) {
+        const full = await attempt(['fetch', '--no-tags', remote], fullFetchTimeoutMs, 'fetch_full');
+        if (!full) {
+            recovery.push('full_fetch');
+            failure = null;
+        } else {
+            failure = full;
+        }
+    }
+
+    if (failure && fallbackUrl
+        && ['remote_missing', 'remote_unreachable', 'commit_not_found'].includes(failure.category)) {
+        recovery.push('repository_url_fallback');
+        failure = await attempt(['fetch', '--depth=1', '--no-tags', fallbackUrl, sha], fetchTimeoutMs, 'fetch_sha_url');
+        if (failure && failure.category === 'commit_not_found') {
+            const fullUrl = await attempt(['fetch', '--no-tags', fallbackUrl], fullFetchTimeoutMs, 'fetch_full_url');
+            if (!fullUrl) {
+                recovery.push('full_fetch');
+                failure = null;
+            } else {
+                failure = fullUrl;
+            }
+        }
+    }
+
+    if (failure) {
+        failure.recovery = recovery;
+        failure.attempts = attempts;
+        throw failure;
+    }
+
+    try {
+        await git(repoDir, ['cat-file', '-e', `${sha}^{commit}`], { recovery, attempts });
+    } catch (err) {
+        throw new GitError(
+            'commit_not_found',
+            `commit ${sha} is not present locally after fetching (${err.stderr || err.message})`,
+            {
+                command: 'git cat-file', args: ['cat-file', '-e', `${sha}^{commit}`],
+                exitCode: err.exitCode, stderr: err.stderr, category: 'commit_not_found',
+                recoverable: false,
+                hint: 'the commit exists on GitHub but the node could not fetch it; check the remote URL and the network',
+                repoDir, recovery, attempts,
+            },
+        );
+    }
+    return attempts;
+}
+
+async function checkoutDetached({
+    repoDir, sha, checkoutCommand, timeout = DEFAULT_CHECKOUT_TIMEOUT_MS, recovery, attempts,
+}) {
+    try {
+        await checkoutCommand(repoDir, ['checkout', '--detach', sha], { timeout, recovery, attempts });
+        return null;
+    } catch (err) {
+        // The injected command may throw a plain Error (tests) or a real
+        // execFile error; only a real one carries a category.
+        if (err instanceof GitError) return err;
+        if (err && (err.stderr || Number.isInteger(err.code))) {
+            return toGitError(repoDir, ['checkout', '--detach', sha], err, { recovery, attempts });
+        }
+        throw err;
+    }
+}
+
 /**
  * Fetch and check out exactly `commitSha`.
  * @returns {Promise<{commitSha: string, previousSha: string|null}>}
  */
+
 async function checkoutRevision({
-    repoDir, commitSha, allowDirty = false, remote = 'origin', checkoutCommand = git,
+    repoDir, commitSha, allowDirty = false, remote = 'origin', remoteUrl = null,
+    checkoutCommand = git, staleLockMs = DEFAULT_STALE_LOCK_MS, now = () => Date.now(),
+    processInspector = gitProcessesUsing, log = () => {},
 }) {
     const sha = normalizeSha(commitSha);
     if (!sha || sha.length !== 40) throw new GitError('invalid_commit_sha', 'a full 40-character SHA is required');
     if (!fs.existsSync(path.join(repoDir, '.git'))) {
         throw new GitError('not_a_git_checkout', `${repoDir} is not a git checkout`);
     }
+    const recovery = [];
+    const attempts = [];
     const recovered = await recoverInterruptedCheckout({ repoDir });
-    const before = await inspectWorkingTree({ repoDir });
+    if (recovered) recovery.push('interrupted_checkout');
+
+    // A lock left by a killed git process blocks every later command; clear it
+    // first, but only when it is stale and nothing holds the repository.
+    const gitDir = await absoluteGitDir(repoDir);
+    const locks = recoverStaleLocks({
+        repoDir, gitDir, staleLockMs, now: now(), processInspector, log,
+    });
+    if (locks.removed.length) recovery.push('stale_lock_removed');
+
+    let before;
+    try {
+        before = await inspectWorkingTree({ repoDir });
+    } catch (err) {
+        if (err instanceof GitError && err.category === 'index_lock') {
+            const retryLocks = recoverStaleLocks({
+                repoDir, gitDir, staleLockMs, now: now(), processInspector, log,
+            });
+            if (!retryLocks.removed.length) {
+                err.recovery = recovery;
+                throw err;
+            }
+            recovery.push('stale_lock_removed');
+            before = await inspectWorkingTree({ repoDir });
+        } else {
+            throw err;
+        }
+    }
     if (!allowDirty && before.dirty) {
         throw new GitError('dirty_checkout',
             `working tree has ${before.dirtyCount} modified tracked file(s); refusing to overwrite them`);
@@ -226,23 +321,75 @@ async function checkoutRevision({
         return { commitSha: sha, previousSha: before.commitSha, alreadyCheckedOut: true };
     }
     const previousSha = before.commitSha;
-    try {
-        await git(repoDir, ['fetch', '--depth=1', remote, sha], { timeout: 120_000 });
-    } catch (err) {
-        // Some remotes refuse fetching a bare SHA; a full fetch is the fallback.
-        if (err.reason !== 'git_command_failed') throw err;
-        await git(repoDir, ['fetch', remote], { timeout: 180_000 });
-    }
+    await fetchRevision({
+        repoDir, remote, remoteUrl, sha, recovery, attempts, log,
+    });
+
     const journalPath = await checkoutJournalPath(repoDir);
     const checkoutBase = recovered ? recovered.commitSha : previousSha;
     writeCheckoutJournal(journalPath, { previousSha: checkoutBase, targetSha: sha });
-    await checkoutCommand(repoDir, ['checkout', '--detach', sha], { timeout: 60_000 });
+
+    let failure = await checkoutDetached({
+        repoDir, sha, checkoutCommand, recovery, attempts,
+    });
+    if (failure && failure.category === 'untracked_overwrite') {
+        const blocked = parseUntrackedOverwritePaths(failure.stderr);
+        if (blocked.length) {
+            const quarantine = await quarantineUntrackedConflicts({
+                repoDir, gitDir, paths: blocked, now: now(), log,
+            });
+            if (quarantine.ok) {
+                recovery.push('untracked_quarantined');
+                failure = await checkoutDetached({
+                    repoDir, sha, checkoutCommand, recovery, attempts,
+                });
+            } else {
+                log(`cannot clear the checkout conflict: ${quarantine.reason}`);
+                failure.hint = quarantine.reason;
+            }
+        }
+    }
+    if (failure && failure.category === 'index_lock') {
+        const retryLocks = recoverStaleLocks({
+            repoDir, gitDir, staleLockMs, now: now(), processInspector, log,
+        });
+        if (retryLocks.removed.length) {
+            recovery.push('stale_lock_removed');
+            failure = await checkoutDetached({
+                repoDir, sha, checkoutCommand, recovery, attempts,
+            });
+        }
+    }
+
+    if (failure) {
+        // Never leave a half-applied checkout recorded: if HEAD and the tracked
+        // tree are untouched, the attempt changed nothing and the journal is
+        // removed so the next deploy starts clean. If something DID change, the
+        // journal stays so `recoverInterruptedCheckout` can finish it safely.
+        const after = await inspectWorkingTree({ repoDir }).catch(() => null);
+        if (after && after.commitSha === previousSha && !after.dirty) {
+            try { fs.unlinkSync(journalPath); } catch { /* nothing to clean */ }
+        }
+        failure.recovery = recovery;
+        failure.attempts = attempts;
+        throw failure;
+    }
+
     const head = await currentHead({ repoDir });
     if (head !== sha) {
-        throw new GitError('checkout_sha_mismatch', `checked out ${head || 'unknown'} instead of ${sha}`);
+        throw new GitError('checkout_sha_mismatch', `checked out ${head || 'unknown'} instead of ${sha}`, {
+            repoDir, recovery, attempts,
+        });
     }
     fs.unlinkSync(journalPath);
-    return { commitSha: sha, previousSha };
+    const result = { commitSha: sha, previousSha };
+    // Only present when something had to be recovered, so a plain checkout keeps
+    // its minimal shape (and its existing test contract).
+    if (recovery.length) {
+        result.recovery = recovery;
+        result.attempts = attempts;
+    }
+    return result;
 }
 
 /**
@@ -250,6 +397,7 @@ async function checkoutRevision({
  * reads this, so it reports the approved SHA even when `.git` is absent or the
  * host restarts the app from a snapshot.
  */
+
 async function writeReleaseMarker({ repoDir, releaseId, commitSha }) {
     const target = path.join(repoDir, MARKER);
     const payload = {
@@ -263,5 +411,14 @@ async function writeReleaseMarker({ repoDir, releaseId, commitSha }) {
 
 module.exports = {
     checkoutRevision, writeReleaseMarker, currentHead, inspectWorkingTree, isClean,
-    recoverInterruptedCheckout, GitError, MARKER, CHECKOUT_JOURNAL,
+    inspectRepository, recoverInterruptedCheckout, recoverStaleLocks, findLockFiles,
+    gitProcessesUsing, quarantineUntrackedConflicts, GitError, MARKER, CHECKOUT_JOURNAL,
+    BACKUP_DIR,
+};
+
+module.exports = {
+    checkoutRevision, writeReleaseMarker, currentHead, inspectWorkingTree, isClean,
+    inspectRepository, recoverInterruptedCheckout, recoverStaleLocks, findLockFiles,
+    gitProcessesUsing, quarantineUntrackedConflicts, GitError, MARKER, CHECKOUT_JOURNAL,
+    BACKUP_DIR,
 };

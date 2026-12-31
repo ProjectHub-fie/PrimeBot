@@ -1145,6 +1145,68 @@ cannot clobber one. Two further changes:
 
 A genuine edit to a tracked file still refuses the rollout and is never discarded.
 
+### `git_command_failed` — the exact command, its exit code, and safe recovery
+
+The rollout of `e869a7672e8b-r34` stopped on SN1 with nothing to act on:
+
+```
+▶ sn1: requesting e869a7672e8b-r34 (e869a7672e8b)
+✖ sn1: request rejected (git_command_failed)
+```
+
+Every git problem produced that one reason — a stale `.git/index.lock`, an
+untracked file in the way, a missing `origin`, a refused exact-SHA fetch, a DNS
+failure — and `utils/deployment/git.js` threw the stderr away. The pre-fix build
+therefore **never recorded which command failed**, which is why the only visible
+option was to guess and retry.
+
+Now every failed invocation carries `command`, `args`, `exitCode`/`signal`,
+`durationMs`, the sanitized `stderr` (credentials stripped: `https://***@host`)
+and a stable **category**, and the receiver returns it:
+
+```
+✖ sn1: request rejected (git_command_failed)
+  git: git fetch fetch --depth=1 --no-tags origin e869a7672e8b… · exit 128 · category remote_missing (recoverable)
+  stderr: fatal: 'origin' does not appear to be a git repository …
+  hint: the checkout has no usable origin remote; the receiver fetches from the configured repository URL instead
+  attempt fetch_sha: remote_missing exit 128
+  attempt fetch_sha_url: ok
+```
+
+The same detail is written as a `checkout_failed` structured log line, stored on
+the node row (`detail.git`) and printed in the rollout summary/annotation.
+
+Categories and what happens next:
+
+| Category | Recoverable | Recovery (automatic, once) |
+| --- | --- | --- |
+| `index_lock` | yes | a lock older than `DEPLOYMENT_GIT_STALE_LOCK_MS` (60 s) is removed **only** when no git process is using the repository; a recent lock or a live process is reported and left alone |
+| `untracked_overwrite` | yes | the blocking **untracked** files are moved to `.git/primebot-deploy-backup/<timestamp>/<path>` (never deleted), then the checkout is retried |
+| `remote_missing`, `remote_unreachable` | yes | fetch straight from `DEPLOYMENT_GIT_URL` (default `https://github.com/<DEPLOYMENT_GITHUB_REPO>.git`) — the remote configuration is not rewritten |
+| `commit_not_found` | yes | full `git fetch` of the remote, then of the repository URL |
+| `checkout_conflict`, `dirty_checkout` | no | tracked edits are never discarded; revert them by hand |
+| `dubious_ownership` | no | `chown` the checkout to the service user (or set `safe.directory`) |
+| `auth_failed` | no | configure a token/credential helper for the service user |
+| `timeout`, `unknown`, `disk_space`, `corrupt_object` | no | reported with the failing command and hint |
+
+Nothing in this path runs `git reset --hard` or `git clean -fd`. A checkout that
+fails without changing anything removes its journal, so the next attempt starts
+clean; one that leaves a partial tree keeps the journal for the existing safe
+resume.
+
+Inspect a node **without deploying**:
+
+```bash
+# this machine's checkout
+node scripts/deploy-control.js repo --cwd /home/container --sha <sha12> --release-id <id>
+# a node's checkout (signed, control secret, read-only)
+node scripts/deploy-control.js repo --url "$DEPLOY_CONTROL_URL"
+```
+
+It prints HEAD, branch, shallow/detached, the sanitized `origin`, lock files with
+their age, tracked drift, and whether the requested commit and `release-<id>` tag
+exist locally, plus a verdict (`ok` / `attention` / `broken`).
+
 ### The approval handoff (step 7 -> step 12 -> the node)
 
 Three places carry the same evidence and must agree:
@@ -1346,6 +1408,7 @@ workflow, and every behaviour on a host without `DEPLOYMENT_ENABLED`.
 | `no control host accepted the registration` / `fetch failed` | The Actions runner could not reach any receiver, or the receiver did not answer before timeout | Read the structured attempt records for endpoint host, `cause.code`, `timedOut`, and retry count. Confirm the public receiver URL/port and host availability, then retry registration. A network failure is not evidence that registration succeeded. |
 | `deployment_lock_held` | Another rollout is running, or a runner died mid-stage and the lock has not expired | Wait for expiry (`DEPLOYMENT_LOCK_TTL_MS`) or let the failed stage's `/deploy/abort` release it, then re-run. |
 | `dirty_checkout` | Local edits on the host | Commit/stash them, or set `DEPLOYMENT_ALLOW_DIRTY=true` deliberately. |
+| `git_command_failed` | A git command on the node exited non-zero. The rollout now prints `git: <command> · exit <code> · category <category>` plus the sanitized stderr and hint. | Read the category: `index_lock` / `untracked_overwrite` / `remote_missing` / `remote_unreachable` / `commit_not_found` self-heal on the next attempt (see §4 "`git_command_failed`"); `dubious_ownership` needs `chown`, `auth_failed` needs a token, `checkout_conflict` needs the tracked edit reverted. Inspect the node first with `node scripts/deploy-control.js repo --url <node>`. |
 | `restart_command_unconfigured` | No `DEPLOYMENT_RESTART_COMMAND` | Restart the host manually; the panel shows `RESTART_REQUIRED`. |
 | `stale_node` | Node reported a different SHA | Restart the host and re-run. |
 | `insufficient_capacity:4>0` | Remaining nodes cannot absorb the shards | Add capacity or lower `SHARD_MAX_PER_NODE` pressure before retrying. |
