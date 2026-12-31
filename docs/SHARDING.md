@@ -310,7 +310,82 @@ legacy lease timeout therefore cannot step down a healthy active-active node.
 `tests/shardFailover.test.js` (scenario G) asserts those guards against
 `index.js`.
 
-## 8. Limitations
+## 8. Runtime adoption, restart supervision, and what "offline" means
+
+### The client must be wired into the runtime
+
+`createShardRuntime()` runs at the top of `index.js`, before `new Client()`
+exists. It used to leave the gateway controller with `client: null`, so
+`supports()` could only answer false and every failover transfer logged
+
+```
+[SHARD] runtime shard adoption is unavailable in this discord.js build — the shard set is fixed until a restart.
+[SHARD-TRANSFER] sn3 cannot adopt shard(s) 2 at runtime — requesting a restart so they are applied at login.
+```
+
+on a build (discord.js 14) that does expose the internals. `shardRuntime.setClient(client)`
+now runs the moment the client exists (and again in `applyToClient`), so adoption
+is available. `diagnose()` distinguishes three states:
+
+| state | meaning | action |
+|---|---|---|
+| `supported` | internals present **and** a live gateway manager exists | adopt at runtime |
+| `pending` | `client.ws._ws` does not exist yet (before login) | defer; never claim or restart |
+| `unsupported` | the build genuinely lacks the internals | claim + restart, else release |
+
+A **pending** controller is never treated as a broken build: claiming at that
+moment is what left shards owned-but-unserved.
+
+### Restart supervision is detected, not assumed
+
+`utils/sharding/restartSupervisor.js` classifies the host:
+
+- `launcher` — `npm start` → `start-bot.js` (sets `PRIMEBOT_SUPERVISED=start-bot`).
+  A restart is requested with exit 75 and the launcher relaunches `index.js`.
+- `panel` — Pterodactyl/Wispbyte runs `node index.js` directly. There is no
+  launcher, so a restart is **only** attempted with the explicit opt-in
+  (`SHARD_RESTART_MODE=panel` or `PRIMEBOT_PANEL_SUPERVISED=true`).
+- `none` — no supervisor known. The request is refused.
+
+Every attempt is journalled to `.primebot-shard-restart.json` before exiting.
+The file survives the restart, so the budget (`SHARD_RESTART_MAX_ATTEMPTS` in
+`SHARD_RESTART_WINDOW_MS`, exponential delay from `SHARD_RESTART_DELAY_MS`) bounds
+a boot that cannot adopt its shards. When the budget is spent, the request is
+refused as `restart_loop_detected`. Once the restarted process serves the shard
+it asked for, the journal is cleared.
+
+**When a restart is refused, the shard is released** (so a healthy peer serves
+it), `restart_required` is written to `bot_shard_events`, and further claims are
+parked for `SHARD_RESTART_COOLDOWN_MS` — a claim → release → claim loop would
+otherwise write to the registry every tick and serve nothing.
+
+### Ownership is not service
+
+`telemetry()` publishes a `lifecycle` block inside `shard_timing` (no schema
+change):
+
+```
+lifecycle.process    pid, startedAt, uptimeSeconds, nodeVersion, ramMB, cpuPercent
+lifecycle.gateway    attachedShardIds, readyShardIds, adoption {supported,pending,missing,blockedUntil,blockReason}
+lifecycle.ownership  ownedShardIds, attachedShardIds, serving, idleReason
+lifecycle.reconcile  failures, lastError, lastErrorAt
+lifecycle.restart    { requested, accepted, reason, mode, action, attempt, shardIds }
+```
+
+- `serving` is TRUE only when at least one owned shard has a gateway session.
+- `shard_ready_ids` (READY) remains authoritative for guild reachability.
+- The dashboard's guild table uses them: a guild on an owned-but-unattached
+  shard is **offline** with reason `node_not_serving`, and the node row shows
+  `Why = Restart refused (not_supervised)` instead of a healthy-looking chip.
+- Missing telemetry (an older build) stays **unknown**, never offline.
+
+### Status is judged against the node's own cadence
+
+`guildStatus.nodeHealth()` uses the node's published `heartbeat_interval_ms`
+with `heartbeatMisses` (default 3) rather than a fixed constant, so a 30 s
+cadence is not declared offline after one late beat.
+
+## 9. Limitations
 
 - Runtime adoption depends on discord.js internals. If a future release changes
   them, `diagnose()` reports it in `/stats` and the fleet falls back to

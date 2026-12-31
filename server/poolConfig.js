@@ -39,9 +39,24 @@ function idleTimeoutMs() {
     return Number.isFinite(raw) && raw >= 0 ? raw : 10000;
 }
 
+// Acquiring a connection from the pool. A Neon endpoint that has autosuspended
+// must resume before `pg` can hand out the connection, and a cold resume can
+// take well over 10s on a small compute unit. Too short a value turns every
+// post-idle tick into a failed reconcile ("Query read timeout"/connect timeout)
+// even though the database is healthy.
 function connectionTimeoutMs() {
     const raw = parseInt(process.env.DB_POOL_CONNECTION_TIMEOUT_MS, 10);
-    return Number.isFinite(raw) && raw > 0 ? raw : 10000;
+    return Number.isFinite(raw) && raw > 0 ? raw : 20000;
+}
+
+// Client-side cap on a single query. This is the "socket never answers" guard,
+// NOT the runaway-statement guard: it must include the cold-start resume time,
+// so it is deliberately longer than `statement_timeout` (which only starts once
+// the backend is executing the statement). A 15s client cap was shorter than a
+// Neon resume and cancelled the first query after every idle period.
+function queryTimeoutMs() {
+    const raw = parseInt(process.env.DB_QUERY_TIMEOUT_MS, 10);
+    return Number.isFinite(raw) && raw >= 0 ? raw : 30000;
 }
 
 // Cap on a single statement. A query that exceeds this is a runaway query
@@ -87,6 +102,7 @@ function configFromUrl(connectionStr) {
 function poolOptions(overrides = {}) {
     const { max, ...rest } = overrides;
     const statementTimeout = statementTimeoutMs();
+    const queryTimeout = queryTimeoutMs();
     return {
         max: max != null ? max : poolMax(),
         idleTimeoutMillis: idleTimeoutMs(),
@@ -95,8 +111,11 @@ function poolOptions(overrides = {}) {
         // A runaway statement must not hold Neon compute open indefinitely.
         // `statement_timeout` cancels server-side; `query_timeout` is the
         // client-side belt-and-braces that stops a socket that never answers
-        // from holding a pool slot (and Neon compute) open.
-        ...(statementTimeout > 0 ? { statement_timeout: statementTimeout, query_timeout: statementTimeout } : {}),
+        // from holding a pool slot (and Neon compute) open. They are separate
+        // values because the client timer also covers a suspended endpoint
+        // resuming, which the server-side timer cannot see.
+        ...(statementTimeout > 0 ? { statement_timeout: statementTimeout } : {}),
+        ...(queryTimeout > 0 ? { query_timeout: queryTimeout } : {}),
         ...rest,
     };
 }
@@ -109,4 +128,5 @@ module.exports = {
     idleTimeoutMs,
     connectionTimeoutMs,
     statementTimeoutMs,
+    queryTimeoutMs,
 };

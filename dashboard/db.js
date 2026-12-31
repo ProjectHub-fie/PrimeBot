@@ -4599,8 +4599,23 @@ async function getNodeStats() {
         : (Number(process.env.SHARD_LEASE_MS)
             || Math.max(90000, ...rows.map(r => (Number(r.heartbeat_interval_ms) || 30000) * 3)));
 
+    // `shard_timing` carries the runtime's own timing plus a `lifecycle` block
+    // (process / gateway / serving / restart). pg returns JSONB parsed, but an
+    // older driver may hand back a string; tolerate both.
+    const timingOf = (row) => {
+        const raw = row.shard_timing;
+        if (!raw) return null;
+        if (typeof raw === 'string') {
+            try { return JSON.parse(raw); } catch (_) { return null; }
+        }
+        return raw;
+    };
+
     const fleet = describeFleet({
-        nodes: rows.map(row => ({
+        nodes: rows.map(row => {
+            const timing = timingOf(row);
+            const lifecycle = timing && timing.lifecycle ? timing.lifecycle : null;
+            return {
             role: String(row.role || '').toLowerCase(),
             nodeName: row.node_name,
             active: row.active === true,
@@ -4609,7 +4624,18 @@ async function getNodeStats() {
             shardReady: row.shard_ready == null ? null : Number(row.shard_ready),
             shardReadyIds: toShardIdArray(row.shard_ready_ids),
             shardTotal: row.shard_total == null ? null : Number(row.shard_total),
-            timing: row.shard_timing || null,
+            timing,
+            lifecycle,
+            // Published heartbeat cadence, so "offline" is judged against the
+            // cadence the node actually uses (misses), never a fixed constant.
+            heartbeatIntervalMs: row.heartbeat_interval_ms == null ? null : Number(row.heartbeat_interval_ms),
+            // Serving is a RUNTIME fact. null means "not published" (older
+            // build), and must not be read as "not serving".
+            serving: lifecycle && lifecycle.ownership ? lifecycle.ownership.serving : null,
+            idleReason: lifecycle && lifecycle.ownership ? lifecycle.ownership.idleReason : null,
+            adoption: lifecycle && lifecycle.gateway ? lifecycle.gateway.adoption : null,
+            restart: lifecycle ? lifecycle.restart || null : null,
+            processHealth: (row.age_ms != null && Number(row.age_ms) <= staleAfterMs) ? 'running' : 'dead',
             guildCount: row.guild_count == null ? null : Number(row.guild_count),
             memberCount: row.member_count == null ? null : Number(row.member_count),
             uptimeSeconds: row.uptime_s == null ? null : Math.round(Number(row.uptime_s)),
@@ -4624,7 +4650,8 @@ async function getNodeStats() {
             stableSinceAgeMs: row.stable_since == null
                 ? null
                 : Math.max(0, Date.now() - new Date(row.stable_since).getTime()),
-        })),
+            };
+        }),
         assignments,
         events: shardEvents,
         shardCount,

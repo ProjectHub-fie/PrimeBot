@@ -14,6 +14,7 @@
  */
 
 const { seasonPool, seasonPoolDiagnostics } = require('../../server/seasonDb');
+const { withDbRetry } = require('../dbRetry');
 
 const DDL = [
     `CREATE TABLE IF NOT EXISTS bot_shard_assignment (
@@ -67,11 +68,11 @@ let ready = null;
 
 function ensureTables() {
     if (!ready) {
-        ready = (async () => {
+        ready = withDbRetry(async () => {
             for (const statement of DDL) {
                 await seasonPool.query(statement);
             }
-        })().catch((err) => {
+        }, { label: 'SEASON DB schema bootstrap' }).catch((err) => {
             ready = null; // retry on the next call
             throw err;
         });
@@ -123,14 +124,14 @@ class PostgresShardStore {
 
     async listNodes() {
         await ensureTables();
-        const { rows } = await seasonPool.query(`
+        const { rows } = await withDbRetry(() => seasonPool.query(`
             SELECT role, node_name, shard_ids, pid, cpu_pct, ram_mb, ram_total_mb,
                    max_shards, shard_count,
                    EXTRACT(EPOCH FROM (NOW() - last_heartbeat)) * 1000 AS age_ms,
                    CASE WHEN stable_since IS NULL THEN NULL
                         ELSE EXTRACT(EPOCH FROM (NOW() - stable_since)) * 1000 END AS stable_age_ms
             FROM bot_node_status
-        `);
+        `), { label: 'shard store listNodes' });
         return (rows || []).map(row => {
             const shardIds = toShardIds(row.shard_ids);
             return {
@@ -154,12 +155,12 @@ class PostgresShardStore {
 
     async listAssignments() {
         await ensureTables();
-        const { rows } = await seasonPool.query(`
+        const { rows } = await withDbRetry(() => seasonPool.query(`
             SELECT shard_id, owner_role, owner_node, preferred_role, epoch,
                    assignment_reason, recovery_status, assigned_at,
                    EXTRACT(EPOCH FROM (NOW() - renewed_at)) * 1000 AS age_ms
             FROM bot_shard_assignment
-        `);
+        `), { label: 'shard store listAssignments' });
         return (rows || []).map(row => ({
             shardId: Number(row.shard_id),
             ownerRole: String(row.owner_role).toLowerCase(),
@@ -271,12 +272,12 @@ class PostgresShardStore {
     async listEvents(limit = 50) {
         await ensureTables();
         const safeLimit = Math.max(1, Math.min(500, Number(limit) || 50));
-        const { rows } = await seasonPool.query(`
+        const { rows } = await withDbRetry(() => seasonPool.query(`
             SELECT event_type, shard_id, from_role, to_role, reason, detail, created_at
             FROM bot_shard_events
             ORDER BY created_at DESC
             LIMIT $1
-        `, [safeLimit]);
+        `, [safeLimit]), { label: 'shard store listEvents' });
         return (rows || []).map(row => ({
             type: row.event_type,
             shardId: row.shard_id == null ? null : Number(row.shard_id),

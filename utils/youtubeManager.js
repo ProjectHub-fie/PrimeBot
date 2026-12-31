@@ -36,6 +36,19 @@ const CONCURRENCY = Math.max(1, Math.min(8, parseInt(process.env.YOUTUBE_CONCURR
 const MAX_BACKOFF_MS = 60 * 60 * 1000; // cap retry backoff at 1 hour
 const BASE_BACKOFF_MS = 2 * 60 * 1000; // first retry after 2 minutes
 const MAX_PER_CHECK = 5;               // announce at most N new videos per subscription per check
+// A database that has exhausted its Neon quota (or is unreachable) does not
+// recover on the 3-minute poll cadence. Retrying that often only fills the log
+// and keeps waking the database; back off geometrically up to this cap.
+const MAX_DB_BACKOFF_MS = Math.max(POLL_INTERVAL_MS, parseInt(process.env.YOUTUBE_MAX_BACKOFF_MS, 10) || 6 * 60 * 60 * 1000);
+const DB_ERROR_LOG_INTERVAL_MS = 30 * 60 * 1000;
+
+/** True for a database error that will not clear by hammering the poll loop. */
+function isDatabaseUnavailable(err) {
+    const message = String((err && err.message) || '');
+    if (/exceeded the quota|quota|upgrade your plan|insufficient_quota|too many connections|does not exist|not configured/i.test(message)) return true;
+    const code = String((err && err.code) || '').toUpperCase();
+    return ['42P01', '53300', '57P03', '08006', '08001', 'ECONNREFUSED', 'ENOTFOUND'].includes(code);
+}
 
 function newHolderId() {
     return `${process.env.FAILOVER_NODE || process.env.NODE_ROLE || 'node'}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
@@ -56,7 +69,11 @@ class YouTubeManager {
             lastRunCount: 0,
             lastError: null,
             consecutiveErrors: 0,
+            pausedUntil: null,      // next attempt after a DB backoff
+            backoffMs: 0,
         };
+        this._lastLoggedDbError = null;
+        this._lastLoggedDbErrorAt = 0;
     }
 
     /** Await boot so a command path never races initialization. */
@@ -89,13 +106,18 @@ class YouTubeManager {
     async _loop() {
         if (this._running) { this._schedule(); return; }
         this._running = true;
+        let nextDelay = POLL_INTERVAL_MS;
         try {
             const owned = await acquirePollLease(this.holderId, LEASE_TTL_SECONDS);
             this.status.active = owned;
+            // The database answered, so any quota/unreachable backoff is over —
+            // whether or not this node holds the polling lease.
+            this.status.consecutiveErrors = 0;
+            this.status.lastError = null;
+            this.status.pausedUntil = null;
+            this.status.backoffMs = 0;
             if (owned) {
                 await this._runDueChecks();
-                this.status.consecutiveErrors = 0;
-                this.status.lastError = null;
             } else {
                 // Not the lease holder — stay quiet and let the owner work.
                 this.status.lastRunAt = this.status.lastRunAt || null;
@@ -103,10 +125,29 @@ class YouTubeManager {
         } catch (err) {
             this.status.consecutiveErrors++;
             this.status.lastError = err.message;
-            console.error('[YOUTUBE] Poll loop error:', err.message);
+            if (isDatabaseUnavailable(err)) {
+                // Bounded exponential backoff, and log only when the state
+                // changes or the reminder window elapses — never every poll.
+                const exponent = Math.min(6, Math.max(0, this.status.consecutiveErrors - 1));
+                const backoff = Math.min(MAX_DB_BACKOFF_MS, POLL_INTERVAL_MS * (2 ** exponent));
+                nextDelay = backoff;
+                this.status.backoffMs = backoff;
+                this.status.pausedUntil = new Date(Date.now() + backoff);
+                this.status.active = false;
+                const now = Date.now();
+                const changed = err.message !== this._lastLoggedDbError;
+                if (changed || now - this._lastLoggedDbErrorAt >= DB_ERROR_LOG_INTERVAL_MS) {
+                    this._lastLoggedDbError = err.message;
+                    this._lastLoggedDbErrorAt = now;
+                    console.error(`[YOUTUBE] YouTube database unavailable (${err.message}) — polling paused for ${Math.round(backoff / 60000)} min. `
+                        + 'This is isolated from shard management; fix YOUTUBE_DATABASE_URL or the plan quota.');
+                }
+            } else {
+                console.error('[YOUTUBE] Poll loop error:', err.message);
+            }
         } finally {
             this._running = false;
-            this._schedule();
+            this._schedule(nextDelay);
         }
     }
 

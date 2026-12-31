@@ -117,11 +117,24 @@ const CREATE_SQL = `
     );
 `;
 
+// A quota/unreachable database fails the table bootstrap on every call, and the
+// poll loop calls it each cycle. Log at most once per window so an exhausted
+// plan does not fill the log (the manager backs off independently).
+const TABLE_ERROR_LOG_INTERVAL_MS = 10 * 60 * 1000;
+let lastTableErrorAt = 0;
+let lastTableErrorMessage = null;
+
 async function ensureYoutubeTables() {
     return once('youtubeTables', async () => {
         await youtubePool.query(CREATE_SQL);
     }).catch((err) => {
-        console.error('[YOUTUBE DB] Table init failed:', err.message);
+        const now = Date.now();
+        const changed = err.message !== lastTableErrorMessage;
+        if (changed || now - lastTableErrorAt >= TABLE_ERROR_LOG_INTERVAL_MS) {
+            lastTableErrorAt = now;
+            lastTableErrorMessage = err.message;
+            console.error(`[YOUTUBE DB] Table init failed (YouTube database ${/quota/i.test(err.message) ? 'quota exhausted' : 'unavailable'}):`, err.message);
+        }
     });
 }
 

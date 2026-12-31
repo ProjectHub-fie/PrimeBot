@@ -665,6 +665,13 @@ app.get('/api/status/fleet', async (req, res) => {
                 lastHeartbeatAgeMs: n.lastHeartbeatAgeMs,
                 lastHeartbeat: n.lastHeartbeat,
                 generation: n.generation,
+                // Process / gateway / serving / restart reasons — the "why" next
+                // to the health chip. Non-sensitive (no guild ids, no secrets).
+                healthReason: n.healthReason || null,
+                serving: n.serving === undefined ? null : n.serving,
+                idleReason: n.idleReason || null,
+                adoption: n.adoption || null,
+                restart: n.restart || null,
             })),
             totals: report.totals,
             guildListAvailable: Array.isArray(botGuilds),
@@ -713,6 +720,26 @@ app.get('/api/status/fleet/guilds', requireAuth, async (req, res) => {
                     actualMember: actualIds.length ? actualIds.includes(String(g.id)) : null,
                 };
             }),
+            // Per-shard diagnostics: owner, preferred owner, fencing epoch and
+            // the exact state, so "shard 5 says sn2 owns it but nothing serves
+            // it" is answerable without reading the database. No guild ids.
+            shards: Array.isArray(stats.shards) ? stats.shards.map(row => ({
+                shardId: row.shardId,
+                ownerRole: row.ownerRole || null,
+                ownerNode: row.ownerNode || null,
+                preferredRole: row.preferredRole || null,
+                epoch: row.epoch == null ? null : Number(row.epoch),
+                state: row.state || null,
+                capacityBlocked: row.capacityBlocked || null,
+                leaseValid: row.leaseValid === undefined ? null : row.leaseValid,
+                nodeAlive: row.nodeAlive === undefined ? null : row.nodeAlive,
+                gatewayConnected: row.connected === undefined ? null : row.connected,
+                gatewayKnown: row.gatewayKnown === undefined ? null : row.gatewayKnown,
+                ready: row.ready === undefined ? null : row.ready,
+                temporary: row.isTemporary === undefined ? null : row.isTemporary,
+                lastDisconnectReason: row.lastDisconnectReason || null,
+                reconnectAttempts: row.reconnectAttempts == null ? null : Number(row.reconnectAttempts),
+            })) : [],
             guildListAvailable: Array.isArray(botGuilds),
             generatedAt: new Date().toISOString(),
         });

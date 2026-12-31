@@ -67,13 +67,21 @@ test('reset clears query and pool diagnostics', async () => {
 
 test('pool options cap a runaway query on both sides of the socket', () => {
     const previous = process.env.DB_STATEMENT_TIMEOUT_MS;
+    const previousQuery = process.env.DB_QUERY_TIMEOUT_MS;
     delete process.env.DB_STATEMENT_TIMEOUT_MS;
+    delete process.env.DB_QUERY_TIMEOUT_MS;
     try {
         const options = poolOptions();
-        assert.ok(options.statement_timeout > 0);
-        assert.equal(options.query_timeout, options.statement_timeout);
+        assert.ok(options.statement_timeout > 0, 'the server cancels a runaway statement');
+        // The client cap must be LONGER: it also covers a suspended Neon
+        // endpoint resuming, which the server-side timer cannot see. Equal
+        // timeouts cancelled the first query after every idle window.
+        assert.ok(options.query_timeout > 0);
+        assert.ok(options.query_timeout > options.statement_timeout);
     } finally {
         if (previous === undefined) delete process.env.DB_STATEMENT_TIMEOUT_MS;
         else process.env.DB_STATEMENT_TIMEOUT_MS = previous;
+        if (previousQuery === undefined) delete process.env.DB_QUERY_TIMEOUT_MS;
+        else process.env.DB_QUERY_TIMEOUT_MS = previousQuery;
     }
 });
