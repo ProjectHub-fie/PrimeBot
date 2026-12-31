@@ -1287,6 +1287,9 @@ function createShardRuntime({
                         + 'requesting a restart so they are applied at login.');
                     const restart = await requestRestartForAdoption('runtime_adoption_unsupported', claimed.added);
                     if (restart && restart.accepted === false) {
+                        // Released, so it must also stop being PUBLISHED as owned
+                        // (the dashboard's ownership fallback reads shard_ids).
+                        markReleased(claimed.added, 'adoption_unsupported');
                         await coordinator.releaseShards(claimed.added).catch(() => {});
                         // Park further claims for the restart cooldown so the
                         // next ticks do not repeat claim → release → claim.
