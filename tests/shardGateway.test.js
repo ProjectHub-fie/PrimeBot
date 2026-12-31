@@ -70,7 +70,15 @@ test('does not spawn twice and applies add/remove to match the desired set', asy
     assert.deepEqual(second.added, []);
     assert.deepEqual(second.current, [1]);
     assert.equal(shard0.destroyed, true);
-    assert.equal(h.wrappers.has(0), false);
+    // The discord.js wrapper stays behind as a tombstone: discord.js's packet
+    // handlers dereference `this.shards.get(shardId)` WITHOUT a guard, so
+    // deleting the wrapper while the socket's last events drain throws inside
+    // the gateway handler and kills the process. A tombstone can never be
+    // counted as attached or READY.
+    assert.equal(h.wrappers.has(0), true, 'wrapper kept as a tombstone');
+    assert.equal(h.wrappers.get(0).status, 5, 'tombstone is Status.Disconnected');
+    assert.deepEqual(h.controller.currentIds(), [1], 'tombstone is not a live socket');
+    assert.equal(h.controller.verify(0).attached, false);
 });
 
 test('removing a shard drops its cached guilds so jobs cannot act off-shard', async () => {
@@ -97,8 +105,11 @@ test('a failed adoption is cleaned up instead of reported as connected', async (
     const result = await h.controller.add(4);
     assert.equal(result.ok, false);
     assert.match(result.error, /identify failed/);
-    assert.equal(h.wrappers.has(4), false, 'failed shard is not left in the wrapper collection');
     assert.equal(h.underlying.has(4), false, 'failed shard is not left in the strategy collection');
+    assert.deepEqual(h.controller.currentIds(), [], 'failed shard is not reported attached');
+    assert.equal(h.controller.verify(4).attached, false);
+    assert.equal(h.wrappers.has(4), true, 'tombstone keeps discord.js packet handlers safe');
+    assert.equal(h.wrappers.get(4).status, 5);
 });
 
 test('reports unsupported instead of guessing when internals are missing', async () => {

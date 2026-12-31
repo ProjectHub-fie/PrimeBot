@@ -839,7 +839,16 @@ if (SHARDING_ENABLED) {
         shardRuntime.noteGatewayEvent('reconnecting', shardId);
     });
     client.on('shardResume', (shardId) => {
-        shardRuntime.noteGatewayEvent('connect', shardId);
+        // RESUMED is Discord confirming the shard is serving again — it is not a
+        // mere "connected". Recording it as `connect` left a resumed shard
+        // 'connected but never READY', so a transfer that arrived with a resume
+        // never completed and its guilds stayed offline.
+        let guildCount = null;
+        try {
+            guildCount = client.guilds.cache.reduce((sum, g) => sum + (Number(g.shardId) === Number(shardId) ? 1 : 0), 0);
+        } catch (_) { /* cache may be empty */ }
+        shardRuntime.noteGatewayEvent('resumed', shardId, { guildCount });
+        console.log(`[SHARD] Shard ${shardId} RESUMED on ${shardRuntime.identity.role}${guildCount == null ? '' : ` (${guildCount} guilds)`}.`);
     });
     client.on('shardError', (error, shardId) => {
         shardRuntime.noteGatewayEvent('error', shardId, { reason: error && error.message ? error.message : 'error' });

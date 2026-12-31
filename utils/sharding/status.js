@@ -223,6 +223,18 @@ function describeFleet({
             adoption: node?.adoption || null,
             restart: node?.restart || null,
             processHealth: node?.processHealth || null,
+            // Gateway / transfer / guild-cache facts published by the runtime, so
+            // every consumer of this aggregation can separate "node up",
+            // "shard READY" and "this guild reachable".
+            gateway: node?.gateway || null,
+            transfers: node?.transfers || null,
+            releasedShards: Array.isArray(node?.releasedShards) ? node.releasedShards : null,
+            attachedShardIds: node?.attachedShardIds || null,
+            guildsAvailable: node?.guildsAvailable == null ? null : Number(node.guildsAvailable),
+            guildsUnavailable: node?.guildsUnavailable == null ? null : Number(node.guildsUnavailable),
+            unavailableGuildIds: Array.isArray(node?.unavailableGuildIds) ? node.unavailableGuildIds : null,
+            guildCountsByShard: node?.guildCountsByShard || null,
+            guildSyncAt: node?.guildSyncAt || null,
         };
     });
 

@@ -3895,3 +3895,55 @@ are fixed; the invariants below must not regress.
   budget, journal, refused vs accepted restart, peer takes the released shard
   exactly once), `tests/shardOwnershipTruth.test.js` (owned vs attached, guild
   reasons, cadence), `tests/dbRetry.test.js`, `tests/youtubeDbBackoff.test.js`.
+
+## A transfer is not recovery: guild availability from runtime facts
+
+Reported state (8 shards, 3 clusters, 70 guilds): failover had already run —
+sn3 was `Offline` with 0 shards and sn1/sn2 held every shard row — yet the board
+read `55 online · 15 offline` with 5 offline on Cluster 1 and 10 on Cluster 2,
+`Failover: Degraded`, and no reason. The shard ROWS had moved; the shards were
+never verified as serving, and guild availability was derived from "the node is
+healthy / the row exists" instead of from the owner's gateway.
+
+- **READY is the only proof.** `utils/sharding/gateway.js` `verify(shardId)` reports
+  `{attached, connected, ready, wrapperStatus, socketStatus}` — `ready` is
+  discord.js' wrapper `Status.Ready` (guild list delivered); `currentIds()` reads
+  the live `@discordjs/ws` sockets (a released shard's wrapper tombstone is not a
+  socket), `apply()` returns the shards it attached but which are **pending**
+  READY, and `waitForReady(id, ms)` is bounded.
+- **`runtime` tracks every claimed→attached shard as `transfers.pending`** until
+  verified, and the **verify pass runs on every reconcile** — so a dropped
+  `shardReady` event cannot strand a serving shard (completed `via: 'ready' |
+  'resumed' | 'verify'`). `index.js` records `shardResume` as **`resumed`**, not
+  `connect`: RESUMED is Discord confirming service, and recording it as a bare
+  connect left resumed transfers permanently "connected but never READY".
+- **Attached-but-never-READY is a failure, not a success.** After
+  `SHARD_READY_TIMEOUT_MS` (60 s) the shard is re-adopted from scratch (socket
+  destroyed, re-created, attempt counted) and released after
+  `SHARD_ADOPT_MAX_FAILURES`. Releasing **detaches** it (socket destroyed, id
+  dropped from `shard_ids`) and starts `SHARD_RELEASED_COOLDOWN_MS` (10 min) during
+  which this node will not claim that same shard again — without it the loop is
+  release → claim → fail → release, one registry write per pass, and no peer ever
+  gets a turn. Published as `releasedShards` (`retryAfterMs`) and shown in the
+  cluster table as `released 2 (retry in 540s)`.
+- **Guild availability = owner runtime facts.** `guildStatus.classifyGuild` adds
+  `shard_transfer_pending` (ownership moved, not READY yet) and
+  `guild_unavailable` (the owner itself reports Discord did not deliver the guild),
+  and an **unowned** shard is now `offline`/`shard_unowned` **when the caller loaded
+  the assignment table** (nobody serves those guilds) while staying `unknown` for an
+  empty registry. `guild_cache_complete` inference is per SHARD (`byShard`), not the
+  node total — a node can be "complete" overall and still be short one shard.
+- **Wrapper tombstones are filtered from telemetry.** `shardState()` skips
+  `Status.Disconnected` (5) and `Idle` (3) entries: the wrapper stays in
+  `client.ws.shards` (discord.js dereferences it unguarded on the next packet) but
+  must never be published as owned.
+- **Per-guild diagnostics:** `/api/status/fleet/guilds` carries `ownerRole`,
+  `nodeName`, `shardId`, `status`, `reason`, `confidence` (`observed|inferred`),
+  `nodeHealth`, `shardStatus`, `shardReadyAt`, `nodeLastHeartbeatAgeMs`; the node
+  table gained a `Transfers` column (pending / failed / released).
+- Tests: `tests/shardTransferReadiness.test.js` (11 — 10 of them fail against the
+  pre-fix code): READY-only completion, pending transfers stay offline with a
+  reason, verify completes a missed READY event, RESUMED counts, never-READY is
+  re-adopted then released exactly once and not re-claimed, `guild_unavailable`,
+  per-shard cache inference, `node_not_serving`, the 70-guild production report
+  before/after, and no duplicate ownership while a transfer is stuck.

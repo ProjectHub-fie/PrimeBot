@@ -672,6 +672,21 @@ app.get('/api/status/fleet', async (req, res) => {
                 idleReason: n.idleReason || null,
                 adoption: n.adoption || null,
                 restart: n.restart || null,
+                // ── Monitoring: node / shard / guild availability, separately ──
+                assignedShards: n.assignedShards || [],
+                activeShards: n.activeShards || [],
+                connectedShards: n.connectedShards,
+                gatewayReadyShards: n.gatewayReadyShards,
+                resumedShards: n.resumedShards,
+                pendingTransfers: n.pendingTransfers || [],
+                pendingTransferShards: n.pendingTransferShards || [],
+                failedTransfers: n.failedTransfers || [],
+                completedTransfers: n.completedTransfers || [],
+                lastGatewayReadyAt: n.lastGatewayReadyAt,
+                lastGatewayAckAt: n.lastGatewayAckAt,
+                lastGuildSyncAgeMs: n.lastGuildSyncAgeMs,
+                guildsAvailable: n.guildsAvailable,
+                guildsUnavailable: n.guildsUnavailable,
             })),
             totals: report.totals,
             guildListAvailable: Array.isArray(botGuilds),
@@ -740,6 +755,17 @@ app.get('/api/status/fleet/guilds', requireAuth, async (req, res) => {
                 lastDisconnectReason: row.lastDisconnectReason || null,
                 reconnectAttempts: row.reconnectAttempts == null ? null : Number(row.reconnectAttempts),
             })) : [],
+            // Every transfer that is still in flight (claimed, not READY) or was
+            // abandoned, so "failover started but nothing serves yet" is visible
+            // instead of hiding inside a guild count.
+            transfers: (report.nodes || []).map(n => ({
+                role: n.role,
+                label: n.label,
+                pending: n.pendingTransfers || [],
+                failed: n.failedTransfers || [],
+                completed: n.completedTransfers || [],
+                released: Array.isArray(n.releasedShards) ? n.releasedShards : [],
+            })),
             guildListAvailable: Array.isArray(botGuilds),
             generatedAt: new Date().toISOString(),
         });

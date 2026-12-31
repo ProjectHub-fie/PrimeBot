@@ -80,6 +80,10 @@ const RELEASE_CRITICAL_GROUPS = Object.freeze({
         'tests/staticFailover.test.js',
         'tests/shardStoreContract.test.js',
         'tests/shardGateway.test.js',
+        // Transfer completeness: a shard is recovered only when Discord confirms
+        // READY, and guild availability is derived from runtime facts.
+        'tests/shardFailoverTransfer.test.js',
+        'tests/shardTransferReadiness.test.js',
         'tests/shardingCpuProtection.test.js',
     ],
     // 8. Serial SN1 → SN2 → SN3 rollout, including the shard-safety gate.

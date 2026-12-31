@@ -159,16 +159,51 @@ function buildOwnership({ assignments = [], nodes = new Map() } = {}) {
  * INFERENCE (`guild_cache_complete`), never reported as a direct observation,
  * and it is refused when the node says it is not serving or the cache is short.
  */
-function guildCacheComplete(node, assignedGuildCount) {
+function guildCacheComplete(node, assignedGuildCount, shardId = null, shardAssignedCount = null) {
     if (!node) return false;
     if (node.active === false) return false;
     // The runtime published "not serving" (no gateway session at all): a full
     // guild cache is then not evidence of reachability.
     if (node.serving === false) return false;
+    // Strongest evidence available: the node published how many guilds it holds
+    // PER SHARD. If that count matches what the registry assigns to the shard,
+    // the gateway delivered every guild on it — a node-wide total can be right
+    // while one shard is missing guilds.
+    const byShard = node.guildCountsByShard;
+    if (byShard && shardId != null && shardAssignedCount != null) {
+        const cachedForShard = num(byShard[shardId] != null ? byShard[shardId] : byShard[String(shardId)]);
+        if (cachedForShard != null && shardAssignedCount > 0) return cachedForShard >= shardAssignedCount;
+    }
     const cached = num(node.guildCount);
     const assigned = num(assignedGuildCount);
     if (cached == null || assigned == null || assigned <= 0) return false;
     return cached >= assigned;
+}
+
+const toIdList = (value) => {
+    if (!value) return null;
+    const raw = value instanceof Set ? [...value] : (Array.isArray(value) ? value : null);
+    if (!raw) return null;
+    return new Set(raw.map(String));
+};
+
+/**
+ * Guilds the owner's runtime says Discord has NOT delivered to it.
+ * A `null` means the node published nothing (older build) — never "none".
+ */
+function unavailableGuilds(node) {
+    if (!node) return null;
+    return toIdList(node.unavailableGuildIds);
+}
+
+/** Shards the owner is still transferring in (claimed, not yet READY). */
+function pendingTransfersFor(node) {
+    if (!node || !node.transfers) return null;
+    const list = Array.isArray(node.transfers.pendingShardIds)
+        ? node.transfers.pendingShardIds
+        : (Array.isArray(node.transfers.pending) ? node.transfers.pending.map(t => t && t.shardId) : null);
+    if (!list) return null;
+    return new Set(list.map(Number).filter(Number.isInteger));
 }
 
 /**
@@ -185,6 +220,9 @@ function classifyGuild(guildId, {
     ownerByShard = new Map(),
     assignedGuildCounts = null,
     failureTimeoutMs = 45000,
+    // TRUE when the caller loaded the full assignment table, so "no owner" is a
+    // fact (nobody serves the guild) rather than missing data.
+    ownershipKnown = false,
 } = {}) {
     const id = String(guildId);
     const shardId = shardIdFor(id, shardCount);
@@ -196,9 +234,18 @@ function classifyGuild(guildId, {
     }
     const owner = ownerByShard.get(shardId) || null;
     if (!owner) {
+        // No node owns this shard. When the caller loaded the full assignment
+        // table that is a FACT — nobody serves the guild, so it is offline (with
+        // an actionable reason) rather than "unknown". Without the registry (an
+        // empty assignment list) it stays unknown: missing data is not an outage.
+        const known = ownershipKnown === true;
         return {
             guildId: id, shardId, ownerRole: null, nodeHealth: 'unknown',
-            status: 'unknown', online: null, ready: null, reason: 'shard_unowned',
+            status: known ? 'offline' : 'unknown',
+            online: known ? false : null,
+            ready: null,
+            reason: 'shard_unowned',
+            confidence: known ? 'observed' : 'unknown',
         };
     }
     const node = nodes.get(owner.role) || null;
@@ -212,6 +259,30 @@ function classifyGuild(guildId, {
 
     if (health === 'never' || health === 'offline') {
         return { ...base, status: 'offline', online: false, reason: 'owner_offline' };
+    }
+    // The owner's own cache says Discord has not delivered this guild (an outage,
+    // or GUILD_CREATE with `unavailable: true`). A READY shard does not make an
+    // unavailable guild reachable, so this is checked before the online path.
+    const unavailable = unavailableGuilds(node);
+    if (unavailable && unavailable.has(id)) {
+        return {
+            ...base, status: 'offline', online: false,
+            reason: 'guild_unavailable', confidence: 'observed',
+        };
+    }
+    if (ready === true) {
+        return { ...base, status: 'online', online: true, reason: 'ready', confidence: 'observed' };
+    }
+    const pending = pendingTransfersFor(node);
+    if (pending && pending.has(Number(shardId))) {
+        // Ownership was transferred to this node but Discord has not confirmed
+        // READY yet: the transfer is in progress, NOT a completed failover. This
+        // is checked before `shard_not_ready` because "still transferring" is a
+        // different diagnosis (and a different fix) from "the shard is dead".
+        return {
+            ...base, status: 'offline', online: false,
+            reason: 'shard_transfer_pending', confidence: 'observed',
+        };
     }
     if (ready === false) {
         return { ...base, status: 'offline', online: false, reason: 'shard_not_ready', confidence: 'observed' };
@@ -230,7 +301,10 @@ function classifyGuild(guildId, {
         const assigned = assignedGuildCounts instanceof Map
             ? assignedGuildCounts.get(owner.role)
             : null;
-        if (guildCacheComplete(node, assigned)) {
+        const shardAssigned = assignedGuildCounts instanceof Map && assignedGuildCounts.byShard
+            ? assignedGuildCounts.byShard.get(Number(shardId))
+            : null;
+        if (guildCacheComplete(node, assigned, shardId, shardAssigned)) {
             return {
                 ...base, status: 'online', online: true,
                 reason: 'guild_cache_complete', confidence: 'inferred',
@@ -238,18 +312,23 @@ function classifyGuild(guildId, {
         }
         return { ...base, status: 'unknown', online: null, reason: 'shard_readiness_unknown' };
     }
-    return { ...base, status: 'online', online: true, reason: 'ready', confidence: 'observed' };
+    return { ...base, status: 'unknown', online: null, reason: 'shard_readiness_unknown' };
 }
 
 /** Guilds per owner role, for the cache-completeness fallback. */
 function assignedCountsByRole(guildIds, { shardCount, ownerByShard }) {
     const counts = new Map();
+    const byShard = new Map();
     for (const guildId of guildIds || []) {
         const shardId = shardIdFor(String(guildId), shardCount);
         const owner = shardId == null ? null : ownerByShard.get(shardId);
         if (!owner) continue;
         counts.set(owner.role, (counts.get(owner.role) || 0) + 1);
+        if (shardId != null) byShard.set(shardId, (byShard.get(shardId) || 0) + 1);
     }
+    // Attached as a property so existing callers (which use it as a Map) keep
+    // working; the per-shard counts are only needed for the cache inference.
+    counts.byShard = byShard;
     return counts;
 }
 
@@ -286,6 +365,8 @@ function buildNodeGuildReport({
 } = {}) {
     const byRole = nodes instanceof Map ? nodes : indexNodes(nodes);
     const { ownerByShard, duplicates } = buildOwnership({ assignments, nodes: byRole });
+    // A full assignment table means "unowned" is a real answer, not missing data.
+    const ownershipKnown = Array.isArray(assignments) && assignments.length > 0;
     const actualMembers = actualMemberIds ? new Set([...actualMemberIds].map(String)) : null;
     const assignedGuildCounts = assignedCountsByRole(
         (guilds || []).map(entry => String(typeof entry === 'object' && entry !== null ? entry.id : entry)),
@@ -295,14 +376,25 @@ function buildNodeGuildReport({
     const classified = (guilds || []).map(entry => {
         const guildId = String(typeof entry === 'object' && entry !== null ? entry.id : entry);
         const result = classifyGuild(guildId, {
-            shardCount, nodes: byRole, ownerByShard, assignedGuildCounts, failureTimeoutMs,
+            shardCount, nodes: byRole, ownerByShard, assignedGuildCounts, failureTimeoutMs, ownershipKnown,
         });
         const reportedValue = reported instanceof Map
             ? reported.get(guildId)
             : (reported ? reported[guildId] : undefined);
         const actual = actualMembers ? actualMembers.has(guildId) : undefined;
+        const ownerNode = result.ownerRole ? byRole.get(result.ownerRole) || null : null;
+        const ownerShard = ownerNode && Array.isArray(ownerNode.gatewayShards)
+            ? ownerNode.gatewayShards.find(row => Number(row.shardId) === Number(result.shardId)) || null
+            : null;
         return {
             ...result,
+            // Per-guild diagnostics: who is responsible, and the freshest fact
+            // that explains the state, so an offline guild can be traced to its
+            // node + shard without guessing.
+            ownerNodeName: ownerNode ? ownerNode.nodeName || null : null,
+            nodeLastHeartbeatAgeMs: ownerNode ? num(ownerNode.ageMs) : null,
+            shardReadyAt: ownerShard ? ownerShard.readyAt || ownerShard.lastReadyAt || null : null,
+            shardStatus: ownerShard ? (ownerShard.wrapperStatus || ownerShard.socketStatus || null) : null,
             reportedPresent: reportedValue === undefined ? null : Boolean(reportedValue),
             actualMember: actual === undefined ? null : actual,
             // The dashboard's presence answer disagreed with the bot's actual
@@ -399,6 +491,41 @@ function buildNodeGuildReport({
             shardTotal: node ? num(node.shardTotal) : null,
             guildCount: node ? num(node.guildCount) : null,
             generation: node ? num(node.generation) : null,
+            // ── Monitoring: node health, shard health and guild availability are
+            // three separate answers, so each is published on its own. ──
+            assignedShards: ownedShards,
+            // Attached = a socket exists (may still be CONNECTING).
+            activeShards: node && Array.isArray(node.attachedShardIds)
+                ? [...node.attachedShardIds].map(Number).filter(Number.isInteger).sort((a, b) => a - b)
+                : healthyShards,
+            connectedShards: node && node.gateway && node.gateway.connectedCount != null
+                ? Number(node.gateway.connectedCount)
+                : null,
+            gatewayReadyShards: node && node.gateway && node.gateway.readyCount != null
+                ? Number(node.gateway.readyCount)
+                : healthyShards.length,
+            resumedShards: node && node.gateway && node.gateway.resumedCount != null
+                ? Number(node.gateway.resumedCount)
+                : null,
+            pendingTransfers: node && node.transfers ? (node.transfers.pending || []) : [],
+            pendingTransferShards: node && node.transfers && Array.isArray(node.transfers.pendingShardIds)
+                ? node.transfers.pendingShardIds
+                : [],
+            failedTransfers: node && node.transfers ? (node.transfers.failed || []) : [],
+            completedTransfers: node && node.transfers ? (node.transfers.completed || []) : [],
+            // Released with a cooldown: this node will not re-claim them yet.
+            releasedShards: node && Array.isArray(node.releasedShards) ? node.releasedShards : [],
+            lastGatewayReadyAt: node && node.gateway && node.gateway.lastReadyAt != null
+                ? Number(node.gateway.lastReadyAt)
+                : null,
+            lastGatewayAckAt: node && node.gateway && node.gateway.lastAckAt != null
+                ? Number(node.gateway.lastAckAt)
+                : null,
+            lastGuildSyncAgeMs: node && node.guildSyncAt != null
+                ? Math.max(0, Date.now() - Number(node.guildSyncAt))
+                : null,
+            guildsAvailable: node && node.guildsAvailable != null ? Number(node.guildsAvailable) : null,
+            guildsUnavailable: node && node.guildsUnavailable != null ? Number(node.guildsUnavailable) : null,
         };
     });
 
@@ -469,6 +596,9 @@ function timingSummary(config = {}) {
 
 module.exports = {
     ROLE_ORDER,
+    // Discord's guild → shard mapping; re-exported so every consumer and test
+    // uses the SAME function instead of re-deriving it.
+    shardIdFor,
     indexNodes,
     nodeHealth,
     shardReadiness,

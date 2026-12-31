@@ -323,7 +323,7 @@ test('a shard that can never be adopted is released once, after the bounded retr
     const unique = [...new Set(released)];
     assert.equal(released.length, unique.length, 'each shard is released exactly once, never repeatedly');
     assert.match(sn1.logs.lines.join('\n'), /could not be adopted after 2 attempt\(s\) — releasing them/);
-    assert.match(sn1.logs.lines.join('\n'), /\[SHARD-TRANSFER] failed: shard \d+ old=sn2 new=sn1 — adopted=false after 2 attempt/);
+    assert.match(sn1.logs.lines.join('\n'), /\[SHARD-TRANSFER] failed: shard \d+ old=sn2 new=sn1 — connect_failed after 2 attempt/);
 });
 
 // ── 4. Duplicate ownership prevention ──────────────────────────────────────
@@ -449,8 +449,12 @@ test('the real gateway controller bounds a connect that never resolves', async (
     const result = await controller.add(4);
     assert.equal(result.ok, false);
     assert.equal(result.reason, 'connect_timeout');
-    assert.equal(strategy.shards.has(4), false, 'a failed adoption leaves no half-created shard behind');
-    assert.equal(client.ws.shards.has(4), false);
+    assert.equal(strategy.shards.has(4), false, 'a failed adoption leaves no socket behind');
+    // The discord.js wrapper is kept as a tombstone: discord.js reads
+    // `this.shards.get(shardId).status` unguarded, so deleting it can throw in
+    // the gateway handler and kill the process. It is never attached/READY.
+    assert.equal(client.ws.shards.get(4).status, 5, 'tombstone wrapper (Status.Disconnected)');
+    assert.deepEqual(controller.currentIds(), []);
 });
 
 // ── 7. Adoption unsupported → the supported restart lifecycle ──────────────

@@ -57,6 +57,12 @@ const DEFAULTS = Object.freeze({
     // handshake; retried with backoff because releasing on the first failure made
     // two survivors ping-pong the same shard forever.
     adoptTimeoutMs: 30000,
+    // How long a transferred shard may stay connected-but-not-READY before the
+    // adoption is treated as failed and retried. discord.js marks a shard READY
+    // once every expected guild arrives (or after `waitGuildTimeout`, 15s), so
+    // this must be comfortably larger — a shorter value would re-adopt shards
+    // Discord is still filling.
+    shardReadyTimeoutMs: 90000,
     adoptMaxFailures: 3,
     adoptBackoffMs: 30000,
     adoptBackoffMaxMs: 600000,
@@ -64,6 +70,12 @@ const DEFAULTS = Object.freeze({
     // shard set is applied at login). Rate-limited so a broken gateway cannot
     // become a restart loop.
     restartCooldownMs: 600000,
+    // After this node gives up a shard (adopted-but-never-READY, fatal close,
+    // repeated reconnects) it must not immediately claim the SAME shard again:
+    // that is the release -> claim -> fail loop with a registry write each pass.
+    // The cooldown gives the registry a stable "unowned" window for the rest of
+    // the fleet to act on, and makes the failure visible instead of a quiet loop.
+    releasedShardCooldownMs: 600000,
     // 'active-active' (alias 'dynamic') | 'static'
     mode: 'active-active',
 });
@@ -209,10 +221,12 @@ function resolveShardConfig(env = process.env, { role = null } = {}) {
         ),
         degradedGraceMs: Math.max(0, toInt(env.SHARD_DEGRADED_GRACE_MS, DEFAULTS.degradedGraceMs)),
         adoptTimeoutMs: Math.max(1000, toInt(env.SHARD_ADOPT_TIMEOUT_MS, DEFAULTS.adoptTimeoutMs)),
+        shardReadyTimeoutMs: Math.max(1000, toInt(env.SHARD_READY_TIMEOUT_MS, DEFAULTS.shardReadyTimeoutMs)),
         adoptMaxFailures: Math.max(1, toInt(env.SHARD_ADOPT_MAX_FAILURES, DEFAULTS.adoptMaxFailures)),
         adoptBackoffMs: Math.max(1000, toInt(env.SHARD_ADOPT_BACKOFF_MS, DEFAULTS.adoptBackoffMs)),
         adoptBackoffMaxMs: Math.max(1000, toInt(env.SHARD_ADOPT_BACKOFF_MAX_MS, DEFAULTS.adoptBackoffMaxMs)),
         restartCooldownMs: Math.max(60000, toInt(env.SHARD_RESTART_COOLDOWN_MS, DEFAULTS.restartCooldownMs)),
+        releasedShardCooldownMs: Math.max(60000, toInt(env.SHARD_RELEASED_COOLDOWN_MS, DEFAULTS.releasedShardCooldownMs)),
         // A cheap tick renews at most this often. The loop still ticks quickly
         // (in-memory only) so failover detection is unchanged, but the lease
         // UPDATE is not repeated on every 10s tick.
