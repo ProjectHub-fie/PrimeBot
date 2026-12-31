@@ -435,7 +435,7 @@ test('repository inspection: a directory that is not a checkout is reported, not
 
 // ── 8. Receiver + rollout surface the exact failure ─────────────────────────
 
-function receiverHarness({ gitOps } = {}) {
+function receiverHarness({ gitOps, secret = SECRET, controlSecret = SECRET } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'primebot-receiver-repo-'));
     const logger = { lines: [], log() {}, warn() {}, error() {} };
     const state = { releaseId: 'rel-1', commitSha: 'a'.repeat(40), status: 'DEPLOYING', stage: 'sn1' };
@@ -462,7 +462,7 @@ function receiverHarness({ gitOps } = {}) {
     };
     const config = {
         enabled: true, requested: true, problems: [], nodeId: 'sn1', role: 'sn1',
-        secret: SECRET, controlSecret: SECRET, repoDir: dir,
+        secret, controlSecret, repoDir: dir,
         bind: '127.0.0.1', port: 0, replayWindowMs: 5 * 60 * 1000, restartCommand: null,
         githubToken: null, credentialMode: 'dual_secret', env: {}, repoUrl: 'https://example.invalid/repo.git',
         gitStaleLockMs: 60_000,
@@ -609,4 +609,45 @@ test('rollout: a rejected node reports the git category, command and stderr in i
     assert.match(text, /category index_lock \(recoverable\)/);
     assert.match(text, /index\.lock/);
     assert.match(text, /hint: a stale git lock file/);
+});
+
+test('receiver: read-only control endpoints accept either credential (dual-secret node)', async () => {
+    // Regression: `/deploy/repo` and `/deploy/status` verified against the
+    // webhook secret only, while `deploy-control.js` signs them with the control
+    // secret — a node with two different secrets answered its own operator with
+    // `401 bad_signature`. Both credentials are already trusted on the rollout
+    // path, so accepting either on a read-only endpoint widens nothing.
+    const CONTROL = 'local-control-secret-0123456789abcd';
+    const WEBHOOK = 'local-webhook-secret-0123456789abcd';
+    const report = { repoDir: '/app', verdict: 'ok', head: 'b'.repeat(40), locks: [], problems: [] };
+    const h = receiverHarness({
+        secret: WEBHOOK,
+        controlSecret: CONTROL,
+        gitOps: {
+            async inspectRepository() { return report; },
+            async checkoutRevision() { return { commitSha: 'a'.repeat(40), previousSha: null }; },
+            async writeReleaseMarker() { return null; },
+        },
+    });
+    const signedGet = async (path, key) => {
+        const signed = signRequest({ secret: key, body: '' });
+        return fetch(h.url(path), {
+            headers: {
+                'x-primebot-timestamp': signed.timestamp,
+                'x-primebot-nonce': signed.nonce,
+                'x-primebot-signature': signed.signature,
+            },
+        });
+    };
+    try {
+        await h.receiver.start();
+        assert.equal((await signedGet('/deploy/repo', CONTROL)).status, 200, 'control secret (what the CLI signs with)');
+        assert.equal((await signedGet('/deploy/repo', WEBHOOK)).status, 200, 'webhook secret still works');
+        assert.equal((await signedGet('/deploy/status', CONTROL)).status, 200, 'status accepts the control secret');
+        assert.equal((await signedGet('/deploy/status', WEBHOOK)).status, 200);
+        const wrong = await signedGet('/deploy/repo', 'a-completely-different-secret-012345');
+        assert.equal(wrong.status, 401, 'a third secret is still refused');
+        assert.equal((await wrong.json()).error, 'bad_signature');
+        assert.equal((await fetch(h.url('/deploy/repo'))).status, 401, 'unsigned is refused');
+    } finally { await h.close(); }
 });

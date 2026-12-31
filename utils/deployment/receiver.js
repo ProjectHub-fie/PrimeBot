@@ -160,6 +160,28 @@ function createDeploymentReceiver({
         });
     }
 
+    /**
+     * Authenticate a READ-ONLY control request with either credential.
+     *
+     * `deploy-control.js` signs its control-scoped commands (`status`, `repo`,
+     * `check-secret`) with `DEPLOYMENT_CONTROL_SECRET`, but these endpoints used
+     * to verify against `config.secret` alone — so a node running with two
+     * different secrets answered `401 bad_signature` to its own operator. Both
+     * credentials are already accepted on the rollout path (which is strictly
+     * more powerful), so accepting either here widens nothing. Nothing is
+     * consumed: a GET has no nonce to burn.
+     */
+    function authenticateRead(req, body) {
+        let first = null;
+        for (const candidate of rolloutCredentials()) {
+            if (!candidate.value) continue;
+            const attempt = authenticate(req, body, candidate.value);
+            if (attempt.ok) return { ...attempt, variable: candidate.variable };
+            first = first || attempt;
+        }
+        return first || { ok: false, reason: 'missing_auth_headers' };
+    }
+
     function triggerRestart() {
         if (restart) return restart();
         if (!config.restartCommand) return null;
@@ -870,7 +892,7 @@ function createDeploymentReceiver({
 
     async function handleStatus(req, res) {
         const body = await readBody(req).catch(() => '');
-        const auth = authenticate(req, body);
+        const auth = authenticateRead(req, body);
         if (!auth.ok) return json(res, 401, { ok: false, error: auth.reason });
         const build = buildInfo();
         const state = await store.getState();
@@ -989,7 +1011,7 @@ function createDeploymentReceiver({
      */
     async function handleRepo(req, res) {
         const body = await readBody(req).catch(() => '');
-        const auth = authenticate(req, body);
+        const auth = authenticateRead(req, body);
         if (!auth.ok) return json(res, 401, { ok: false, error: auth.reason });
         const state = await store.getState().catch(() => ({}));
         const releaseId = state && state.releaseId ? state.releaseId : null;

@@ -1205,7 +1205,10 @@ node scripts/deploy-control.js repo --url "$DEPLOY_CONTROL_URL"
 
 It prints HEAD, branch, shallow/detached, the sanitized `origin`, lock files with
 their age, tracked drift, and whether the requested commit and `release-<id>` tag
-exist locally, plus a verdict (`ok` / `attention` / `broken`).
+exist locally, plus a verdict (`ok` / `attention` / `broken`). `/deploy/repo` and
+`/deploy/status` accept **either** credential (control or webhook), so a node that
+runs with two different secrets can still be inspected by the operator — both are
+already trusted on the rollout path, so this widens nothing.
 
 ### The approval handoff (step 7 -> step 12 -> the node)
 

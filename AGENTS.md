@@ -179,10 +179,14 @@ path refuses), `remote_missing`/`remote_unreachable` (fetch from `DEPLOYMENT_GIT
 without rewriting the remote), `commit_not_found` (full fetch). Never `reset --hard`,
 never `clean -fd`. A failure that changed nothing deletes its checkout journal; one
 that left a partial tree keeps it for the existing safe resume.
-`inspectRepository` + `GET /deploy/repo` (control secret) + `deploy-control.js repo
-[--cwd|--url]` answer "is SN1's checkout valid?" (HEAD, origin, locks + age, drift,
-requested commit, `release-<id>` tag, verdict) without deploying. Tests:
-`tests/deploymentGitRecovery.test.js` (19).
+`inspectRepository` + `GET /deploy/repo` + `deploy-control.js repo [--cwd|--url]`
+answer "is SN1's checkout valid?" (HEAD, origin, locks + age, drift, requested
+commit, `release-<id>` tag, verdict) without deploying. `/deploy/repo` and
+`/deploy/status` verify with **either** credential (`authenticateRead`): the CLI
+signs them with the control secret while they used to verify against the webhook
+secret, so a dual-secret node answered `401 bad_signature` to its own operator —
+both are already trusted on the rollout path, so this widens nothing. Tests:
+`tests/deploymentGitRecovery.test.js` (20).
 
 **The approval handoff is step 7 -> step 12 -> the node; all three carry the same
 evidence.** Step 7 writes `approver/approved_at/approval_mode`; step 12 sends
