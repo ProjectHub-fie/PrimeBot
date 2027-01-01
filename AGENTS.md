@@ -2662,6 +2662,56 @@ be double-active:
 Tests: `tests/failoverIdentity.test.js` (12) — includes the wait returning as soon
 as the peer is inactive, treating a stale heartbeat as gone, timing out while the
 peer is genuinely active, and never blocking on a DB error.
+## Broadcast automation — EDITOR → RECEIVER → CONTROLLER → SENDER → TRACKING → REPORT
+
+Every automated broadcast (Discord commands AND the `Broadcast Automation`
+workflow) runs through one pipeline backed by the shared automation database
+(`AUTOMATION_DATABASE_URL` → `FALLBACK_DATABASE_URL` → `DATABASE_URL`). Full
+guide: `docs/BROADCAST_AUTOMATION.md`.
+
+- **Six stages, six modules** in `utils/broadcast/`: `editor` (validate/normalise,
+  ids, idempotency key, the card), `receiver` (source/scope isolation +
+  permission/signature), `controller` (`planTargets` + state machine +
+  finalisation + recovery), `sender` (per-node claim + delivery + error
+  classification), `automationRepo` (all SQL), `report` (embed + markdown).
+  Triggers (`commands/broadcast.js`, the `$broadcast` case in
+  `events/messageCreate.js`, `broadcast_confirm` in
+  `events/interactionCreate.js`) only queue a job — they must never loop over
+  guilds again (a static test pins that).
+- **Scope is derived from the source, never requested.** Discord → `cluster`
+  (only guilds whose shard this cluster owns); GitHub Actions → `global`. A
+  conflicting request is refused (`scope_not_allowed_for_source`), and the
+  receiver re-checks every target (`scope_mismatch`).
+- **`COMPLETED` means "every target has a recorded result".**
+  `finalizeJobIfDone` only fires when nothing is open; zero delivered → `FAILED`,
+  a mix → `PARTIAL`. A job with no eligible target is `FAILED`
+  (`no_eligible_targets`), never "completed with 0".
+- **Exactly-once delivery.** `claimTargets` uses `FOR UPDATE SKIP LOCKED` and
+  `broadcast_targets` is `UNIQUE (job_id, guild_id)`. Permanent failures (missing
+  permissions, unknown channel/guild, invalid payload, opt-out, no text channel)
+  are recorded once; rate limits/5xx/network/timeout retry with bounded backoff
+  (`RETRY` in `constants.js`).
+- **Idempotency covers CONCURRENT duplicates only.** A double click or a retried
+  workflow step collapses into the running job; once the job is terminal the same
+  text is a new broadcast (`createJob` retries the insert with a NULL key).
+- **Recovery.** A `PROCESSING` row whose worker vanished is requeued
+  (`recoverStaleTargets`); a dead cluster's open targets move to a live one
+  (`reassignOpenTargets`) which delivers over REST. Node liveness is
+  `broadcast_node_status` with a 10-minute freshness window, refreshed on every
+  sender tick.
+- **The workflow never holds Discord credentials or a database URL.** It signs
+  HMAC requests to `POST /broadcast/request` on a node
+  (`utils/broadcast/controlApi.js`, opt-in `BROADCAST_CONTROL_ENABLED` +
+  `BROADCAST_CONTROL_SECRET` ≥16 chars) via `scripts/broadcast-control.js`.
+  Three jobs: `control` (register) → `sender` (wait for REAL results) → `report`
+  (always runs, fails the run on FAILED/CANCELLED, warns on PARTIAL).
+- **No blocking interactions.** `watchJob` follows a job in the background with an
+  unref'd timer; `/broadcast status <id>` is the authoritative read.
+- Tests: `tests/broadcastAutomation.test.js` (31), `tests/broadcastCommands.test.js`
+  (11), `tests/broadcastControlApi.test.js` (6), `tests/broadcastWorkflow.test.js`
+  (7), `tests/broadcastToggle.test.js` (6, incl. a real `/broadcast` →
+  sender → opt-out run). Fakes live in `tests/helpers/broadcastFakes.js`.
+
 ## Broadcast announcement card (Components V2) + $stats command count
 
 The announcement delivered to servers by `/broadcast` and `$broadcast` is a **Components V2 card** — one `ContainerBuilder` (type 17) holding text displays, an optional media gallery, the reach line, the footer, the manage hint and an action row with **`Broadcast setting`** (`broadcast_setting`) and **`Broadcast channel`** (`broadcast_channel`). The hint text is `MANAGE_TEXT` in `utils/broadcastPayload.js` ("Tap 'Broadcast setting' … 'Broadcast channel' …") — the old `Use $broadcast enable / …` line was removed and must not come back.

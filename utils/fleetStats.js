@@ -232,6 +232,46 @@ function describeFleetSize(client, counts) {
     return `${total} (this node: ${local})`;
 }
 
+/**
+ * Every guild id the bot is in, across the whole fleet.
+ *
+ * `client.guilds.cache` only holds this node's shards, so a fleet-wide
+ * operation (a global broadcast, an audit) cannot enumerate targets from it.
+ * REST is shard-independent; the local cache is only the last resort and the
+ * caller is told which one answered.
+ *
+ * @returns {Promise<Array<string>|null>} ids, or null when REST is unavailable
+ */
+async function fetchFleetGuildIds(client) {
+    const token = client?.token;
+    if (!token || typeof client?.rest?.get !== 'function') return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FLEET_COUNT_TIMEOUT_MS);
+    try {
+        const ids = [];
+        let after = '0';
+        for (let page = 0; page < MAX_PAGES; page++) {
+            const query = new URLSearchParams({ limit: String(PAGE_LIMIT) });
+            if (after !== '0') query.set('after', after);
+            const rows = await client.rest.get(Routes.userGuilds(), {
+                query,
+                signal: controller.signal,
+                auth: false,
+                headers: { Authorization: `Bot ${token}` },
+            });
+            if (!Array.isArray(rows) || rows.length === 0) break;
+            for (const row of rows) if (row && row.id) ids.push(String(row.id));
+            if (rows.length < PAGE_LIMIT) break;
+            after = rows.reduce((max, row) => (String(row.id) > max ? String(row.id) : max), after);
+        }
+        return ids.length ? ids : null;
+    } catch (_) {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 module.exports = {
     getFleetCounts,
     getFleetGuildCount,
@@ -239,5 +279,6 @@ module.exports = {
     describeFleetSize,
     describeReadyCounts,
     servesWholeFleet,
+    fetchFleetGuildIds,
     FLEET_COUNT_TTL_MS,
 };

@@ -7,6 +7,14 @@ const betaManager = require('../utils/betaManager');
 const { isBetaFeature } = require('../utils/betaFeatureMatcher');
 const { logEvent } = require('../utils/serverLogger');
 const { emoji } = require('../utils/emoji');
+const {
+    startBroadcast,
+    buildStartEmbed: buildBroadcastStartEmbed,
+    rejectionText: broadcastRejectionText,
+    draftFromEmbed: draftFromBroadcastEmbed,
+    watchJob: watchBroadcastJob,
+} = require('../utils/broadcast/commands');
+const { SOURCE: BROADCAST_SOURCE } = require('../utils/broadcast/constants');
 
 function helpCategoryLines(client = null, prefix = config.prefix) {
     try {
@@ -851,147 +859,59 @@ module.exports = {
                         });
                         return;
                     } else if (interaction.customId === 'broadcast_confirm') {
-                        console.log('[BROADCAST] Broadcast confirmation button clicked');
-                        // Handle broadcast confirmation - this now directly processes the broadcast
-                        // Get the broadcast embed from the original message
-                        const originalMessage = interaction.message;
-                        const broadcastEmbed = originalMessage.embeds.length > 1 ? originalMessage.embeds[1] : null;
+                        // The preview exists so the operator approves exactly what
+                        // will be sent, so the job is created from the shown embed.
+                        // Delivery then runs through the automation pipeline (the
+                        // owning clusters send, every result is recorded) instead of
+                        // a loop inside this interaction.
+                        const shown = interaction.message.embeds.length > 1
+                            ? interaction.message.embeds[1]
+                            : interaction.message.embeds[0];
 
-                        if (!broadcastEmbed) {
+                        if (!shown) {
                             await interaction.update({
-                                content: 'Error: Could not find broadcast embed. Broadcast cancelled.',
+                                content: 'Error: Could not find the broadcast preview. Nothing was sent.',
                                 embeds: [],
-                                components: []
+                                components: [],
                             });
                             return;
                         }
 
-                        // Update the message to show that broadcasting has started
                         await interaction.update({
-                            content: '📣 Broadcasting message to all servers...',
-                            embeds: [broadcastEmbed],
-                            components: []
+                            content: '📣 Queuing the broadcast...',
+                            embeds: [shown],
+                            components: [],
                         });
 
-                        // Track statistics
-                        let successCount = 0;
-                        let failCount = 0;
-                        let skippedOptOut = 0;
-                        let totalGuilds = getFleetGuildCount(client) || client.guilds.cache.size;
+                        const started = await startBroadcast({
+                            client,
+                            source: BROADCAST_SOURCE.DISCORD_SLASH,
+                            actorId: interaction.user.id,
+                            actorTag: interaction.user.tag,
+                            draft: draftFromBroadcastEmbed(shown),
+                        });
 
-                        // Get count of receptive servers
-                        const receptiveServers = client.serverSettingsManager ?
-                            client.serverSettingsManager.getBroadcastReceptionCount() : totalGuilds;
-
-                        // Broadcast to guilds that haven't opted out
-                        console.log(`[BROADCAST] Starting broadcast to ${receptiveServers} guilds that haven't opted out (total: ${totalGuilds})`);
-
-                        // Helper function for progress bar
-                        function createProgressBar(percentage) {
-                            const barLength = 20;
-                            const filledLength = Math.round((percentage / 100) * barLength);
-                            const emptyLength = barLength - filledLength;
-
-                            const filled = '█'.repeat(filledLength);
-                            const empty = '░'.repeat(emptyLength);
-
-                            return `[${filled}${empty}]`;
+                        if (!started.ok) {
+                            await interaction.editReply({
+                                content: `📣 ${broadcastRejectionText(started.result)}`,
+                                embeds: [],
+                            }).catch(() => {});
+                            return;
                         }
-
-                        // Process each guild
-                        let processedCount = 0;
-                        const startTime = Date.now();
-
-                        for (const guild of client.guilds.cache.values()) {
-                            try {
-                                console.log(`[BROADCAST] Processing guild: ${guild.name} (${guild.id})`);
-                                processedCount++;
-
-                                // Check if the guild has opted out of broadcasts
-                                if (client.serverSettingsManager && !client.serverSettingsManager.receivesBroadcasts(guild.id)) {
-                                    console.log(`[BROADCAST] Guild ${guild.name} has opted out of broadcasts, skipping`);
-                                    skippedOptOut++;
-                                    continue;
-                                }
-
-                                // The server's chosen broadcast channel, else the first text channel.
-                                const channel = require('../utils/broadcastPayload')
-                                    .resolveBroadcastChannel(guild, client.serverSettingsManager);
-
-                                if (!channel) {
-                                    console.log(`[BROADCAST] No suitable text channel found in guild: ${guild.name}`);
-                                    failCount++;
-                                    continue;
-                                }
-
-                                console.log(`[BROADCAST] Selected channel: ${channel.name} (${channel.id})`);
-
-                                // Check bot permissions
-                                const hasPermission = channel.permissionsFor(guild.members.me).has("SendMessages");
-                                console.log(`[BROADCAST] Bot has SendMessages permission: ${hasPermission}`);
-
-                                if (hasPermission) {
-                                    await channel.send(
-                                        require('../utils/broadcastPayload').buildBroadcastPayloadFromEmbed(broadcastEmbed)
-                                    );
-                                    console.log(`[BROADCAST] Successfully sent broadcast to guild: ${guild.name}`);
-                                    successCount++;
-                                } else {
-                                    console.log(`[BROADCAST] Missing SendMessages permission in channel: ${channel.name}`);
-                                    failCount++;
-                                }
-
-                                // Update progress every 5 guilds or when done
-                                if (processedCount % 5 === 0 || processedCount === totalGuilds) {
-                                    try {
-                                        // Calculate progress percentage and display
-                                        const progressPercent = Math.round((processedCount / totalGuilds) * 100);
-                                        const progressBar = createProgressBar(progressPercent);
-                                        const elapsedTime = Math.round((Date.now() - startTime) / 1000);
-
-                                        await interaction.editReply({
-                                            content: `📣 Broadcasting message to servers...\n${progressBar} ${progressPercent}% Complete\n\nProgress: ${processedCount}/${totalGuilds} servers\n✅ Success: ${successCount} | ❌ Failed: ${failCount} | 🔕 Opted Out: ${skippedOptOut}\n⏱️ Time elapsed: ${elapsedTime}s`,
-                                            embeds: [broadcastEmbed],
-                                            components: []
-                                        });
-                                    } catch (e) {
-                                        console.error('[BROADCAST] Failed to update progress:', e);
-                                    }
-                                }
-
-                            } catch (error) {
-                                console.error(`[BROADCAST] Error broadcasting to guild ${guild.name}:`, error);
-                                failCount++;
-                            }
-                        }
-
-                        // Calculate completion metrics
-                        const completionTime = Math.round((Date.now() - startTime) / 1000);
-                        const eligibleServers = totalGuilds - skippedOptOut;
-                        const successRate = eligibleServers > 0 ? Math.round((successCount / eligibleServers) * 100) : 0;
-
-                        // Update with final results - modern design
-                        const resultEmbed = new EmbedBuilder()
-                            .setColor(config.colors.success)
-                            .setTitle("📣 Broadcast Complete")
-                            .setDescription(`Your announcement has been broadcast to ${successCount} out of ${eligibleServers} eligible servers.\n${skippedOptOut} servers were skipped due to opt-out preferences.`)
-                            .addFields(
-                                { name: "✅ Success", value: `${successCount} servers`, inline: true },
-                                { name: "❌ Failed", value: `${failCount} servers`, inline: true },
-                                { name: "🔕 Opted Out", value: `${skippedOptOut} servers`, inline: true },
-                                { name: "📊 Success Rate", value: `${successRate}%`, inline: true },
-                                { name: "⏰ Time Taken", value: `${completionTime} seconds`, inline: true },
-                                { name: "💬 Potential Reach", value: `Message potentially reached all members across ${successCount} servers`, inline: false },
-                                { name: "📝 Opt-Out Note", value: "Servers can configure broadcast preferences with `/broadcastsettings toggle`", inline: false }
-                            )
-                            .setTimestamp()
-                            .setFooter({ text: `Broadcast ID: ${Date.now().toString(36)}` });
 
                         await interaction.editReply({
-                            content: "✅ Broadcast successfully completed!",
-                            embeds: [resultEmbed, broadcastEmbed],
-                            components: []
-                        });
+                            content: '',
+                            embeds: [buildBroadcastStartEmbed(started.result, {
+                                avatarUrl: client.user.displayAvatarURL(),
+                            })],
+                        }).catch(() => {});
+
+                        watchBroadcastJob({
+                            client,
+                            jobId: started.jobId,
+                            update: (embed) => interaction.editReply({ content: '', embeds: [embed] }).catch(() => {}),
+                            unref: true,
+                        }).catch(() => {});
                     } else if (interaction.customId === 'broadcast_cancel') {
                         // Handle cancellation with a more descriptive response
                         console.log('[BROADCAST] Broadcast cancelled by user');

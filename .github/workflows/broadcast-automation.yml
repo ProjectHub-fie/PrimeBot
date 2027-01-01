@@ -1,0 +1,197 @@
+# PrimeBot broadcast automation — GLOBAL broadcasts only.
+#
+# One workflow, three sequential jobs that mirror the pipeline:
+#
+#   control  (EDITOR → RECEIVER)  validates the inputs and registers the job
+#                                 through a node's signed control API. Nothing
+#                                 is delivered here, and this job never holds a
+#                                 Discord token.
+#   sender   (CONTROLLER → SENDER → DELIVERY TRACKING)
+#                                 waits for the nodes to report REAL delivery
+#                                 results. A job is not "done" because it was
+#                                 registered — this stage fails unless the
+#                                 ledger says every target has a result.
+#   report   (FINAL REPORT)       publishes the delivery report, per-node
+#                                 breakdown and failures to the run summary.
+#
+# Why the workflow does not connect to Discord or Postgres directly: the bot
+# runs on Wispbyte, which offers no process/network control to Actions. The
+# nodes hold the Discord clients and the database; the workflow only holds an
+# HMAC secret and talks to `BROADCAST_CONTROL_URL`. That is the "secure
+# coordination through an existing authenticated control API" path.
+#
+# Scope isolation is enforced on the node: a GitHub request can ONLY create a
+# GLOBAL broadcast, and a Discord command can ONLY create a CLUSTER one.
+name: Broadcast Automation
+
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: 'Announcement text (required, max 1800 characters)'
+        required: true
+        type: string
+      title:
+        description: 'Embed title (optional)'
+        required: false
+        type: string
+      image:
+        description: 'Image URL (optional, .jpg/.png/.gif/.webp)'
+        required: false
+        type: string
+      color:
+        description: 'Embed colour (optional, #RRGGBB or a colour name)'
+        required: false
+        type: string
+      timeout_minutes:
+        description: 'How long to wait for delivery results before reporting'
+        required: false
+        default: '30'
+        type: string
+
+# One broadcast at a time keeps the fleet's send rate predictable. A second
+# dispatch queues behind the first instead of doubling the delivery rate.
+concurrency:
+  group: broadcast-automation
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  control:
+    name: control — validate request and register global broadcast
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      job_id: ${{ steps.request.outputs.job_id }}
+      request_id: ${{ steps.request.outputs.request_id }}
+      total_targets: ${{ steps.request.outputs.total_targets }}
+    steps:
+      - name: Check out the workflow commit
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Validate the request before contacting a node
+        env:
+          MESSAGE: ${{ inputs.message }}
+          TITLE: ${{ inputs.title }}
+          IMAGE: ${{ inputs.image }}
+          COLOR: ${{ inputs.color }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const { normalizeDraft } = require('./utils/broadcast/editor');
+          const result = normalizeDraft({
+            body: process.env.MESSAGE,
+            title: process.env.TITLE,
+            color: process.env.COLOR,
+            imageUrl: process.env.IMAGE,
+          });
+          if (!result.ok) {
+            console.error(`::error::invalid broadcast request: ${result.problems.join(', ')}`);
+            process.exit(1);
+          }
+          console.log(`message ok (${result.draft.body.length} chars)`);
+          NODE
+
+      - name: Register the broadcast (RECEIVER)
+        id: request
+        env:
+          BROADCAST_CONTROL_URL: ${{ vars.BROADCAST_CONTROL_URL }}
+          BROADCAST_CONTROL_SECRET: ${{ secrets.BROADCAST_CONTROL_SECRET }}
+          MESSAGE: ${{ inputs.message }}
+          TITLE: ${{ inputs.title }}
+          IMAGE: ${{ inputs.image }}
+          COLOR: ${{ inputs.color }}
+          IDEMPOTENCY_KEY: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          args=(request --message "$MESSAGE")
+          [ -n "${TITLE:-}" ] && args+=(--title "$TITLE")
+          [ -n "${IMAGE:-}" ] && args+=(--image "$IMAGE")
+          [ -n "${COLOR:-}" ] && args+=(--color "$COLOR")
+          node scripts/broadcast-control.js "${args[@]}" --idempotency-key "$IDEMPOTENCY_KEY"
+
+  sender:
+    name: sender — wait for real delivery results
+    needs: control
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      status: ${{ steps.wait.outputs.status }}
+      delivered: ${{ steps.wait.outputs.delivered }}
+      failed: ${{ steps.wait.outputs.failed }}
+    steps:
+      - name: Check out the workflow commit
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Wait for the nodes to deliver (CONTROLLER → SENDER → TRACKING)
+        id: wait
+        continue-on-error: true
+        env:
+          BROADCAST_CONTROL_URL: ${{ vars.BROADCAST_CONTROL_URL }}
+          BROADCAST_CONTROL_SECRET: ${{ secrets.BROADCAST_CONTROL_SECRET }}
+          BROADCAST_JOB_ID: ${{ needs.control.outputs.job_id }}
+          BROADCAST_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        run: |
+          set -euo pipefail
+          node scripts/broadcast-control.js wait --job "$BROADCAST_JOB_ID" \
+            --timeout-minutes "$BROADCAST_TIMEOUT_MINUTES"
+
+      - name: Explain a failed wait
+        if: steps.wait.outcome == 'failure'
+        run: |
+          echo "::error::the broadcast did not reach a successful final state — see the report job"
+          exit 1
+
+  report:
+    name: report — final delivery report
+    needs: [control, sender]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the workflow commit
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Publish the delivery report (FINAL REPORT)
+        id: report
+        if: needs.control.outputs.job_id != ''
+        env:
+          BROADCAST_CONTROL_URL: ${{ vars.BROADCAST_CONTROL_URL }}
+          BROADCAST_CONTROL_SECRET: ${{ secrets.BROADCAST_CONTROL_SECRET }}
+          BROADCAST_JOB_ID: ${{ needs.control.outputs.job_id }}
+        run: |
+          set -euo pipefail
+          node scripts/broadcast-control.js summary --job "$BROADCAST_JOB_ID" --output "$GITHUB_STEP_SUMMARY"
+          node scripts/broadcast-control.js status --job "$BROADCAST_JOB_ID"
+
+      - name: Fail the run when delivery did not succeed
+        if: needs.control.outputs.job_id != ''
+        env:
+          BROADCAST_STATUS: ${{ needs.sender.outputs.status }}
+          DELIVERED: ${{ needs.sender.outputs.delivered }}
+          FAILED: ${{ needs.sender.outputs.failed }}
+        run: |
+          set -euo pipefail
+          case "${BROADCAST_STATUS:-}" in
+            COMPLETED) echo "delivered to ${DELIVERED} server(s)" ;;
+            PARTIAL)   echo "::warning::partial delivery — ${DELIVERED} delivered, ${FAILED} failed"; exit 2 ;;
+            FAILED|CANCELLED) echo "::error::broadcast ${BROADCAST_STATUS}"; exit 1 ;;
+            *) echo "::error::no final delivery status was reported (${BROADCAST_STATUS:-none})"; exit 1 ;;
+          esac

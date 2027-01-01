@@ -351,8 +351,15 @@ const METADATA = {
     },
     broadcast: {
         category: 'Configuration', permission: MANAGE_GUILD,
-        description: 'Opt the server in or out of developer broadcasts, or choose the broadcast channel. Bot developers use the bare command to send a bot-wide broadcast.',
-        usage: ['broadcast <enable|disable|channel #channel>'],
+        description: 'Opt the server in or out of developer broadcasts, or choose the broadcast channel. Bot developers use the bare command to queue an announcement for this cluster and track its delivery.',
+        usage: [
+            'broadcast <enable|disable|channel #channel>',
+            'broadcast <message>',
+            'broadcast status <job id>',
+            'broadcast progress <job id>',
+            'broadcast cancel <job id>',
+            'broadcast list',
+        ],
     },
     cstart: {
         category: 'Games', permission: MANAGE_GUILD,

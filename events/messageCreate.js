@@ -47,6 +47,15 @@ const { isBetaFeature } = require("../utils/betaFeatureMatcher");
 const resolveUserId = require("../utils/resolveUserId");
 const CountingManager = require("../utils/countingManager");
 const { toMessagePayload } = require("../shared/embedPayload");
+const {
+    startBroadcast: startAutomatedBroadcast,
+    buildStartEmbed: buildBroadcastStartEmbed,
+    rejectionText: broadcastRejectionText,
+    watchJob: watchBroadcastJob,
+    statusEmbed: broadcastStatusEmbed,
+    listEmbed: broadcastListEmbed,
+} = require('../utils/broadcast/commands');
+const { SOURCE: BROADCAST_SOURCE } = require('../utils/broadcast/constants');
 const { findSavedEmbed, listSavedEmbeds } = require("../utils/savedEmbedStore");
 
 /**
@@ -2763,6 +2772,32 @@ module.exports = {
                         return;
                     }
 
+                    // ── AUTOMATION: STATUS / PROGRESS / CANCEL / LIST ──────────────────
+                    // These read the same ledger the sender writes, so what an
+                    // operator sees is what was actually delivered.
+                    if (["status", "progress", "cancel", "list"].includes(broadcastSubCommand)) {
+                        const automation = client.broadcastAutomation;
+                        const broadcastAvatar = client.user.displayAvatarURL();
+
+                        if (broadcastSubCommand === "list") {
+                            const jobs = (await automation?.list?.(10)) || [];
+                            return message.reply({ embeds: [broadcastListEmbed(jobs, { avatarUrl: broadcastAvatar })] });
+                        }
+
+                        const broadcastJobId = (args[1] || "").trim();
+                        if (!broadcastJobId) {
+                            return message.reply(`Usage: \`${prefix}broadcast ${broadcastSubCommand} <job id>\``);
+                        }
+                        if (broadcastSubCommand === "cancel") {
+                            const cancelled = await automation?.cancel?.(broadcastJobId, { actorTag: message.author.tag });
+                            if (!cancelled || !cancelled.ok) {
+                                return message.reply(`Could not cancel that broadcast (\`${cancelled?.reason || "unknown"}\`).`);
+                            }
+                        }
+                        const broadcastReport = await automation?.report?.(broadcastJobId);
+                        return message.reply({ embeds: [broadcastStatusEmbed(broadcastReport, { avatarUrl: broadcastAvatar })] });
+                    }
+
                     // ── BROADCAST FORM WIZARD ──────────────────────────────────────────
                     // $broadcast with no extra args opens a step-by-step form.
                     // Any extra args are treated as a legacy inline message (kept for
@@ -2927,72 +2962,45 @@ module.exports = {
                         break;
                     }
 
-                    // ── SEND BROADCAST ─────────────────────────────────────────────────
+                    // ── QUEUE THE BROADCAST (automation pipeline) ───────────────────────
+                    // The wizard only edits content; delivery belongs to the
+                    // controller + senders, so this cluster's guilds are messaged by
+                    // the node that owns their shards and every result is recorded.
                     console.log(`[BROADCAST] Form-wizard broadcast by ${message.author.tag}`);
 
-                    const confirmationEmbed = new EmbedBuilder()
-                        .setColor(config.colors.success)
-                        .setDescription('📣 Broadcasting message to all servers...');
+                    const progressMsg = await message.channel.send({ embeds: [
+                        new EmbedBuilder()
+                            .setColor(config.colors.primary)
+                            .setDescription('📣 Queuing the broadcast...')
+                    ]});
 
-                    const progressMsg = await message.channel.send({ embeds: [confirmationEmbed] });
+                    const broadcastStart = await startAutomatedBroadcast({
+                        client,
+                        source: BROADCAST_SOURCE.DISCORD_PREFIX,
+                        actorId: message.author.id,
+                        actorTag: message.author.tag,
+                        draft: { body: bcMessage, title: bcTitle, color: bcColor, imageUrl: bcImage },
+                    });
 
-                    let successCount = 0;
-                    let failCount = 0;
-                    let skippedOptOut = 0;
-                    let processedCount = 0;
-                    const totalGuilds = getFleetGuildCount(client) || client.guilds.cache.size;
-
-                    for (const guild of client.guilds.cache.values()) {
-                        try {
-                            processedCount++;
-
-                            if (!client.serverSettingsManager.receivesBroadcasts(guild.id)) {
-                                skippedOptOut++;
-                                continue;
-                            }
-
-                            const channel = resolveBroadcastChannel(guild, client.serverSettingsManager);
-
-                            if (!channel) { failCount++; continue; }
-
-                            if (channel.permissionsFor(guild.members.me).has('SendMessages')) {
-                                await channel.send(deliveredPayload);
-                                successCount++;
-                            } else {
-                                failCount++;
-                            }
-
-                            // Update progress every 5 guilds
-                            if (processedCount % 5 === 0 || processedCount === totalGuilds) {
-                                const pct = Math.round((processedCount / totalGuilds) * 100);
-                                const bar = '█'.repeat(Math.round(pct / 5)) + '░'.repeat(20 - Math.round(pct / 5));
-                                await progressMsg.edit({ embeds: [
-                                    new EmbedBuilder()
-                                        .setColor(config.colors.primary)
-                                        .setDescription(`📣 Broadcasting...\n\`[${bar}]\` ${pct}%\n✅ ${successCount} · ❌ ${failCount} · 🔕 ${skippedOptOut}`)
-                                ]}).catch(() => {});
-                            }
-
-                        } catch (err) {
-                            console.error(`[BROADCAST] Error in guild ${guild.name}:`, err);
-                            failCount++;
-                        }
+                    if (!broadcastStart.ok) {
+                        await progressMsg.edit({ embeds: [
+                            new EmbedBuilder()
+                                .setColor(config.colors.error)
+                                .setDescription(`❌ ${broadcastRejectionText(broadcastStart.result)}`)
+                        ]}).catch(() => {});
+                        break;
                     }
 
-                    const reportEmbed = new EmbedBuilder()
-                        .setColor(config.colors.success)
-                        .setTitle('📣 Broadcast Complete')
-                        .setDescription(`Delivered to **${successCount}** servers.`)
-                        .addFields(
-                            { name: '✅ Success', value: `${successCount}`, inline: true },
-                            { name: '❌ Failed', value: `${failCount}`, inline: true },
-                            { name: '🔕 Opted Out', value: `${skippedOptOut}`, inline: true },
-                            { name: '📊 Total', value: `${totalGuilds}`, inline: true }
-                        )
-                        .setTimestamp()
-                        .setFooter({ text: `Broadcast ID: ${Date.now().toString(36)}` });
+                    await progressMsg.edit({ embeds: [
+                        buildBroadcastStartEmbed(broadcastStart.result, { avatarUrl: client.user.displayAvatarURL() })
+                    ]}).catch(() => {});
 
-                    await progressMsg.edit({ embeds: [reportEmbed] });
+                    watchBroadcastJob({
+                        client,
+                        jobId: broadcastStart.jobId,
+                        update: (embed) => progressMsg.edit({ embeds: [embed] }).catch(() => {}),
+                        unref: true,
+                    }).catch(() => {});
                     break;
                 }
                 

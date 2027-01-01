@@ -312,20 +312,24 @@ test('the handlers ignore unrelated component ids', async () => {
 });
 
 test('every broadcast delivery path sends the V2 card, and the routers dispatch the buttons', () => {
-    const slash = fs.readFileSync(path.join(ROOT, 'commands', 'broadcast.js'), 'utf8');
-    assert.match(slash, /channel\.send\(deliveredPayload\)/);
-    assert.match(slash, /buildBroadcastPayloadFromEmbed\(broadcastEmbed\)/);
+    // Delivery moved into the automation sender: every trigger queues a job and
+    // the sender renders the SAME Components-V2 card for all of them.
+    const sender = fs.readFileSync(path.join(ROOT, 'utils', 'broadcast', 'sender.js'), 'utf8');
+    assert.match(sender, /buildDraftCard/);
+    assert.match(sender, /resolveBroadcastChannel\(guild, settingsManager\)/);
+    assert.match(sender, /channel\.send\(payloadFor\(job\)\)/);
 
-    assert.match(slash, /resolveBroadcastChannel\(guild, interaction\.client\.serverSettingsManager\)/);
-
-    const prefix = fs.readFileSync(path.join(ROOT, 'events', 'messageCreate.js'), 'utf8');
-    assert.match(prefix, /channel\.send\(deliveredPayload\)/);
-    assert.match(prefix, /resolveBroadcastChannel\(guild, client\.serverSettingsManager\)/);
+    const editorModule = fs.readFileSync(path.join(ROOT, 'utils', 'broadcast', 'editor.js'), 'utf8');
+    assert.match(editorModule, /buildBroadcastPayloadFromEmbed/, 'the card is the shared Components V2 payload');
 
     const interactions = fs.readFileSync(path.join(ROOT, 'events', 'interactionCreate.js'), 'utf8');
-    assert.match(interactions, /buildBroadcastPayloadFromEmbed\(broadcastEmbed\)/);
+    assert.match(interactions, /draftFromBroadcastEmbed\(shown\)/, 'the confirm button rebuilds the draft from the shown card');
     assert.match(interactions, /isBroadcastButton\(customId\)/);
     assert.match(interactions, /isBroadcastChannelSelect\(interaction\.customId\)/);
-    assert.match(interactions, /resolveBroadcastChannel\(guild, client\.serverSettingsManager\)/);
+    assert.match(interactions, /handleBroadcastChannelSelect/);
     assert.match(interactions, /isChannelSelectMenu/);
+
+    // The channel picker (not the delivery path) is what validates a channel.
+    const handlersSrc = fs.readFileSync(path.join(ROOT, 'utils', 'broadcastInteractions.js'), 'utf8');
+    assert.match(handlersSrc, /isBroadcastChannel/, 'the picker refuses channels a broadcast cannot use');
 });

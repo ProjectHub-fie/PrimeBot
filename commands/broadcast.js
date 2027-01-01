@@ -1,49 +1,66 @@
-const { SlashCommandBuilder, EmbedBuilder, ButtonBuilder, ButtonStyle, ActionRowBuilder } = require('discord.js');
+const {
+    SlashCommandBuilder,
+    EmbedBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    ActionRowBuilder,
+    MessageFlags,
+} = require('discord.js');
 const config = require('../config');
 const { getFleetGuildCount } = require('../utils/fleetStats');
-const ms = require('ms');
+const { buildBroadcastEmbed } = require('../utils/broadcastPayload');
+const { SOURCE } = require('../utils/broadcast/constants');
 const {
-    buildBroadcastEmbed,
-    buildBroadcastPayloadFromEmbed,
-    resolveBroadcastChannel,
-} = require('../utils/broadcastPayload');
+    startBroadcast,
+    buildStartEmbed,
+    rejectionText,
+    watchJob,
+    statusEmbed,
+    listEmbed,
+} = require('../utils/broadcast/commands');
 
 /**
- * Creates a visual progress bar for the broadcast progress
- * @param {number} percentage - The percentage complete (0-100)
- * @returns {string} A text-based progress bar
+ * `/broadcast` — one command, every broadcast operation.
+ *
+ * `send` runs the automation pipeline (EDITOR → RECEIVER → CONTROLLER → SENDER
+ * → TRACKING → REPORT) instead of looping over guilds inside the interaction, so
+ * a cluster broadcast is delivered by the cluster that owns those guilds and
+ * every delivery is recorded. `status`/`progress`/`cancel`/`list` read the same
+ * ledger.
  */
-function createProgressBar(percentage) {
-    const barLength = 20;
-    const filledLength = Math.round((percentage / 100) * barLength);
-    const emptyLength = barLength - filledLength;
-    
-    const filled = '█'.repeat(filledLength);
-    const empty = '░'.repeat(emptyLength);
-    
-    return `[${filled}${empty}]`;
+function isDeveloper(userId) {
+    return Array.isArray(config.developerIds) && config.developerIds.includes(userId);
+}
+
+async function reply(interaction, payload) {
+    if (interaction.deferred || interaction.replied) return interaction.editReply(payload);
+    return interaction.reply({ flags: MessageFlags.Ephemeral, ...payload });
 }
 
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('broadcast')
-        .setDescription('Send an announcement to all servers (Developer only)')
+        .setDescription('Broadcast an announcement and track its delivery (Developer only)')
         .setDefaultMemberPermissions('0')
-        .addStringOption(option =>
-            option.setName('message')
-                .setDescription('The message to broadcast to all servers')
+        .setDMPermission(false)
+        .addSubcommand(sub => sub
+            .setName('send')
+            .setDescription('Send an announcement to every eligible server in this cluster')
+            .addStringOption(option => option
+                .setName('message')
+                .setDescription('The message to broadcast')
                 .setRequired(true))
-        .addStringOption(option =>
-            option.setName('title')
+            .addStringOption(option => option
+                .setName('title')
                 .setDescription('The title for the announcement (optional)')
                 .setRequired(false))
-        .addStringOption(option =>
-            option.setName('image')
-                .setDescription('Optional image URL to include in the announcement')
+            .addStringOption(option => option
+                .setName('image')
+                .setDescription('Optional image URL (.jpg, .png, .gif, .webp)')
                 .setRequired(false))
-        .addStringOption(option =>
-            option.setName('color')
-                .setDescription('Color of the embed (hex code or color name)')
+            .addStringOption(option => option
+                .setName('color')
+                .setDescription('Colour of the embed (hex code or colour name)')
                 .setRequired(false)
                 .addChoices(
                     { name: '🔴 Red', value: '#FF0000' },
@@ -53,235 +70,135 @@ module.exports = {
                     { name: '🟣 Purple', value: '#800080' },
                     { name: '🟠 Orange', value: '#FFA500' },
                     { name: '⚫ Black', value: '#000000' },
-                    { name: '⚪ White', value: '#FFFFFF' }
+                    { name: '⚪ White', value: '#FFFFFF' },
                 ))
-        .addBooleanOption(option =>
-            option.setName('preview')
-                .setDescription('Preview the announcement before sending it')
-                .setRequired(false))
-        .setDMPermission(false),
-    
+            .addBooleanOption(option => option
+                .setName('preview')
+                .setDescription('Show the announcement before it is queued')
+                .setRequired(false)))
+        .addSubcommand(sub => sub
+            .setName('status')
+            .setDescription('Delivery report for one broadcast')
+            .addStringOption(option => option.setName('job').setDescription('Broadcast job id').setRequired(true)))
+        .addSubcommand(sub => sub
+            .setName('progress')
+            .setDescription('Live progress for one broadcast')
+            .addStringOption(option => option.setName('job').setDescription('Broadcast job id').setRequired(true)))
+        .addSubcommand(sub => sub
+            .setName('cancel')
+            .setDescription('Stop a broadcast that has not finished')
+            .addStringOption(option => option.setName('job').setDescription('Broadcast job id').setRequired(true)))
+        .addSubcommand(sub => sub
+            .setName('list')
+            .setDescription('Recent broadcasts and their status')),
+
     async execute(interaction) {
         try {
-            // Check if user is a developer
-            if (!config.developerIds.includes(interaction.user.id)) {
+            if (!isDeveloper(interaction.user.id)) {
                 return interaction.reply({
-                    content: "You do not have permission to use this command.",
-                    ephemeral: true
+                    content: 'You do not have permission to use this command.',
+                    flags: MessageFlags.Ephemeral,
                 });
             }
-            
-            // Get command options
-            const broadcastMessage = interaction.options.getString('message');
-            const customTitle = interaction.options.getString('title') || "📣 Announcement from Developers";
-            const imageUrl = interaction.options.getString('image');
-            const embedColor = interaction.options.getString('color') || config.colors.primary;
-            const preview = interaction.options.getBoolean('preview') || false;
-            
-            console.log(`[BROADCAST] Command triggered by ${interaction.user.tag} with message: ${broadcastMessage}`);
-            console.log(`[BROADCAST] Developer IDs in config: ${config.developerIds.join(', ')}`);
-            console.log(`[BROADCAST] User ID: ${interaction.user.id}, In developer list: ${config.developerIds.includes(interaction.user.id)}`);
-            
-            // Announced content. The card delivered to servers is the Components V2
-            // payload built from this embed, so its management buttons render inside
-            // the announcement instead of a detached action row.
-            const broadcastEmbed = buildBroadcastEmbed({
-                title: customTitle,
-                message: broadcastMessage,
-                color: embedColor,
-                imageUrl: imageUrl && imageUrl.match(/\.(jpeg|jpg|gif|png)$/) ? imageUrl : null,
-                footer: `Sent by ${interaction.user.tag} • ${interaction.client.user.username} • Version ${config.version}`,
-                footerIcon: interaction.client.user.displayAvatarURL()
-            });
 
-            if (imageUrl && !imageUrl.match(/\.(jpeg|jpg|gif|png)$/)) {
-                console.log(`[BROADCAST] Invalid image URL format: ${imageUrl}`);
+            const subcommand = interaction.options.getSubcommand(true);
+            const manager = interaction.client.broadcastAutomation;
+            const avatarUrl = interaction.client.user.displayAvatarURL();
+
+            if (subcommand === 'status' || subcommand === 'progress') {
+                await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+                const jobId = interaction.options.getString('job', true).trim();
+                const report = await manager?.report?.(jobId);
+                return interaction.editReply({ embeds: [statusEmbed(report, { avatarUrl })] });
             }
 
-            // Get count of servers that will receive broadcasts
-            const totalServers = getFleetGuildCount(interaction.client) || interaction.client.guilds.cache.size;
-            const receptiveServers = interaction.client.serverSettingsManager.getBroadcastReceptionCount();
-            const optedOutCount = totalServers - receptiveServers;
+            if (subcommand === 'cancel') {
+                await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+                const jobId = interaction.options.getString('job', true).trim();
+                const result = await manager?.cancel?.(jobId, { actorTag: interaction.user.tag });
+                if (!result || !result.ok) {
+                    return interaction.editReply({
+                        content: `Could not cancel that broadcast (\`${result?.reason || 'unknown'}\`).`,
+                    });
+                }
+                const report = await manager.report(jobId);
+                return interaction.editReply({ embeds: [statusEmbed(report, { avatarUrl })] });
+            }
 
-            // The reach line is developer-facing only; the delivered card carries the
-            // announcement plus the per-server management controls.
-            broadcastEmbed.addFields({
-                name: '📊 Servers',
-                value: `This announcement is being sent to ${receptiveServers} servers that have enabled broadcasts. ${optedOutCount} servers have opted out.`,
-                inline: false
-            });
+            if (subcommand === 'list') {
+                await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+                const jobs = (await manager?.list?.(10)) || [];
+                return interaction.editReply({ embeds: [listEmbed(jobs, { avatarUrl })] });
+            }
 
-            const deliveredPayload = buildBroadcastPayloadFromEmbed(broadcastEmbed);
+            // ── send ────────────────────────────────────────────────────────────
+            const draft = {
+                body: interaction.options.getString('message', true),
+                title: interaction.options.getString('title'),
+                imageUrl: interaction.options.getString('image'),
+                color: interaction.options.getString('color') || config.colors.primary,
+            };
+            const preview = interaction.options.getBoolean('preview') || false;
 
-            // If preview is enabled, show a preview with confirm/cancel buttons
             if (preview) {
-                console.log(`[BROADCAST] Showing preview to ${interaction.user.tag}`);
-                
-                const confirmButton = new ButtonBuilder()
-                    .setCustomId('broadcast_confirm')
-                    .setLabel('Send Broadcast')
-                    .setStyle(ButtonStyle.Success);
-                
-                const cancelButton = new ButtonBuilder()
-                    .setCustomId('broadcast_cancel')
-                    .setLabel('Cancel')
-                    .setStyle(ButtonStyle.Danger);
-                
-                const row = new ActionRowBuilder().addComponents(confirmButton, cancelButton);
-                
+                const card = buildBroadcastEmbed({
+                    title: draft.title || '📣 Announcement from Developers',
+                    message: draft.body,
+                    color: draft.color,
+                    imageUrl: draft.imageUrl && /\.(jpe?g|png|gif|webp)$/i.test(draft.imageUrl) ? draft.imageUrl : null,
+                    footer: `Sent by ${interaction.user.tag} • ${interaction.client.user.username} • Version ${config.version}`,
+                    footerIcon: avatarUrl,
+                });
+                const receptive = interaction.client.serverSettingsManager?.getBroadcastReceptionCount?.()
+                    ?? getFleetGuildCount(interaction.client)
+                    ?? interaction.client.guilds.cache.size;
                 const previewEmbed = new EmbedBuilder()
                     .setColor(config.colors.warning)
                     .setTitle('📣 Broadcast Preview')
-                    .setDescription('Here is a preview of your broadcast message. Review it and click "Send Broadcast" to send it to servers that have enabled broadcasts, or "Cancel" to cancel.')
+                    .setDescription('Review the announcement, then choose **Send Broadcast** to queue it for this cluster.')
                     .addFields(
-                        { name: 'Server Stats', value: `Total: ${totalServers} | Receiving: ${receptiveServers} | Opted Out: ${optedOutCount}`, inline: false },
-                        { name: '💬 Visibility', value: 'This broadcast will be sent to the first available text channel in each server that has not opted out.', inline: false },
-                        { name: '⏰ Timing', value: `Estimated time to complete: ${Math.ceil(receptiveServers * 0.5)} seconds`, inline: false },
-                        { name: 'Opt-Out Compliance', value: 'Servers can opt out using `/broadcastsettings disable` or `$broadcast disable` to comply with Discord ToS.', inline: false }
+                        { name: '📊 Reach', value: `${receptive} server(s) receive broadcasts`, inline: true },
+                        { name: '🎯 Scope', value: 'This cluster only', inline: true },
                     )
-                    .setFooter({ text: `Version ${config.version}`, iconURL: interaction.client.user.displayAvatarURL() }).setTimestamp();
-                
-                // Send the preview with buttons
-                await interaction.reply({
-                    embeds: [previewEmbed, broadcastEmbed],
+                    .setTimestamp();
+                const row = new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId('broadcast_confirm').setLabel('Send Broadcast').setStyle(ButtonStyle.Success),
+                    new ButtonBuilder().setCustomId('broadcast_cancel').setLabel('Cancel').setStyle(ButtonStyle.Danger),
+                );
+                return interaction.reply({
+                    embeds: [previewEmbed, card],
                     components: [row],
-                    ephemeral: true
-                });
-                
-                // Add a note explaining how it works
-                await interaction.followUp({
-                    content: '**Note:** Click "Send Broadcast" to confirm and send this message only to servers that have not opted out of broadcasts. The buttons will be handled automatically.',
-                    ephemeral: true
-                });
-                
-                // The buttons will be handled by interactionCreate.js
-                
-            } else {
-                // No preview requested, proceed directly with broadcast
-                console.log(`[BROADCAST] No preview requested, proceeding with broadcast`);
-                
-                await interaction.reply({
-                    content: "📣 Starting broadcast to all servers...",
-                    embeds: [broadcastEmbed],
-                    ephemeral: true
-                });
-                
-                // Track statistics
-                let successCount = 0;
-                let failCount = 0;
-                let skippedOptOut = 0;
-                let totalGuilds = getFleetGuildCount(interaction.client) || interaction.client.guilds.cache.size;
-                
-                // Broadcast to guilds that haven't opted out
-                console.log(`[BROADCAST] Starting broadcast to ${receptiveServers} guilds that haven't opted out (total: ${totalGuilds})`);
-                
-                // Process each guild
-                let processedCount = 0;
-                for (const guild of interaction.client.guilds.cache.values()) {
-                    try {
-                        console.log(`[BROADCAST] Processing guild: ${guild.name} (${guild.id})`);
-                        processedCount++;
-                        
-                        // Check if the guild has opted out of broadcasts
-                        if (!interaction.client.serverSettingsManager.receivesBroadcasts(guild.id)) {
-                            console.log(`[BROADCAST] Guild ${guild.name} has opted out of broadcasts, skipping`);
-                            skippedOptOut++;
-                            continue;
-                        }
-                        
-                        // The server's chosen broadcast channel, else the first text channel.
-                        const channel = resolveBroadcastChannel(guild, interaction.client.serverSettingsManager);
-                        
-                        if (!channel) {
-                            console.log(`[BROADCAST] No suitable text channel found in guild: ${guild.name}`);
-                            failCount++;
-                            continue;
-                        }
-                        
-                        console.log(`[BROADCAST] Selected channel: ${channel.name} (${channel.id})`);
-                        
-                        // Check if bot has SendMessages permission
-                        const hasPermission = channel.permissionsFor(guild.members.me).has("SendMessages");
-                        console.log(`[BROADCAST] Bot has SendMessages permission: ${hasPermission}`);
-                        
-                        if (hasPermission) {
-                            await channel.send(deliveredPayload);
-                            console.log(`[BROADCAST] Successfully sent broadcast to guild: ${guild.name}`);
-                            successCount++;
-                        } else {
-                            console.log(`[BROADCAST] Missing SendMessages permission in channel: ${channel.name}`);
-                            failCount++;
-                        }
-                        
-                        // Update progress every 5 guilds or when done
-                        if (processedCount % 5 === 0 || processedCount === totalGuilds) {
-                            try {
-                                // Calculate progress percentage
-                                const progressPercent = Math.round((processedCount / totalGuilds) * 100);
-                                const progressBar = createProgressBar(progressPercent);
-                                const elapsedTime = Math.round((Date.now() - interaction.createdTimestamp) / 1000);
-                                
-                                await interaction.editReply({
-                                    content: `📣 Broadcasting message to servers...
-${progressBar} ${progressPercent}% Complete
-
-Progress: ${processedCount}/${totalGuilds} servers
-✅ Success: ${successCount} | ❌ Failed: ${failCount} | 🔕 Opted Out: ${skippedOptOut}
-⏱️ Time elapsed: ${elapsedTime}s`,
-                                    embeds: [broadcastEmbed]
-                                });
-                            } catch (e) {
-                                console.error('[BROADCAST] Failed to update progress:', e);
-                            }
-                        }
-                        
-                    } catch (error) {
-                        console.error(`[BROADCAST] Error broadcasting to guild ${guild.name}:`, error);
-                        failCount++;
-                    }
-                }
-                
-                // Calculate completion metrics
-                const completionTime = Math.round((Date.now() - interaction.createdTimestamp) / 1000);
-                const eligibleServers = totalGuilds - skippedOptOut;
-                const successRate = eligibleServers > 0 ? Math.round((successCount / eligibleServers) * 100) : 0;
-                
-                // Update with final results - modern design
-                const resultEmbed = new EmbedBuilder()
-                    .setColor(config.colors.success)
-                    .setTitle("📣 Broadcast Complete")
-                    .setDescription(`Your announcement has been broadcast to ${successCount} out of ${eligibleServers} eligible servers.\n${skippedOptOut} servers were skipped due to opt-out preferences.`)
-                    .addFields(
-                        { name: "✅ Success", value: `${successCount} servers`, inline: true },
-                        { name: "❌ Failed", value: `${failCount} servers`, inline: true },
-                        { name: "🔕 Opted Out", value: `${skippedOptOut} servers`, inline: true },
-                        { name: "📊 Success Rate", value: `${successRate}%`, inline: true },
-                        { name: "⏰ Time Taken", value: `${completionTime} seconds`, inline: true },
-                        { name: "📝 Opt-Out Note", value: "Servers can configure broadcast preferences with `/broadcastsettings` or `$broadcast enable/disable/channel`", inline: false },
-                        { name: "💬 Potential Reach", value: `Message potentially reached all members across ${successCount} servers`, inline: false }
-                    )
-                    .setTimestamp()
-                    .setFooter({ text: `Broadcast ID: ${Date.now().toString(36)} • Version ${config.version}` });
-                    
-                await interaction.editReply({
-                    content: "✅ Broadcast successfully completed!",
-                    embeds: [resultEmbed, broadcastEmbed]
+                    flags: MessageFlags.Ephemeral,
                 });
             }
-            
+
+            await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+            const started = await startBroadcast({
+                client: interaction.client,
+                source: SOURCE.DISCORD_SLASH,
+                actorId: interaction.user.id,
+                actorTag: interaction.user.tag,
+                draft,
+            });
+            if (!started.ok) {
+                return interaction.editReply({ content: `📣 ${rejectionText(started.result)}` });
+            }
+            await interaction.editReply({ embeds: [buildStartEmbed(started.result, { avatarUrl })] });
+
+            // Follow the job in the BACKGROUND so the operator sees live progress
+            // without the interaction waiting on the fleet. The job itself is
+            // already queued; `/broadcast status <id>` is always authoritative.
+            watchJob({
+                client: interaction.client,
+                jobId: started.jobId,
+                update: (embed) => interaction.editReply({ embeds: [embed] }),
+                timeoutMs: 60_000,
+                unref: true,
+            }).catch(() => {});
+            return undefined;
         } catch (error) {
             console.error('[BROADCAST] Error executing broadcast command:', error);
-            if (!interaction.replied) {
-                await interaction.reply({
-                    content: 'There was an error executing the broadcast command.',
-                    ephemeral: true
-                });
-            } else {
-                await interaction.followUp({
-                    content: 'There was an error completing the broadcast.',
-                    ephemeral: true
-                });
-            }
+            return reply(interaction, { content: 'There was an error executing the broadcast command.' });
         }
     },
 };

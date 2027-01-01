@@ -546,7 +546,11 @@ const CATALOG = {
             { names: ['level-multiplier', 'levelmultiplier'], args: '[number]', desc: 'Set the XP multiplier' },
             { names: ['dev'], args: '[@user]', desc: 'PrimeBot staff-role service (owner assigns/modifies/removes roles)' },
             { names: ['broadcastsettings', 'bsettings'], desc: 'View broadcast settings' },
-            { names: ['broadcast'], args: '[send|settings]', desc: 'Broadcast an announcement to every server' },
+            { names: ['broadcast'], args: '[message]', desc: 'Broadcast an announcement to this cluster' },
+            { names: ['broadcast'], display: 'broadcast status', args: '<job id>', desc: 'Delivery report for one broadcast' },
+            { names: ['broadcast'], display: 'broadcast progress', args: '<job id>', desc: 'Live progress for one broadcast' },
+            { names: ['broadcast'], display: 'broadcast cancel', args: '<job id>', desc: 'Stop a broadcast that has not finished' },
+            { names: ['broadcast'], display: 'broadcast list', desc: 'Recent broadcasts and their status' },
         ],
     },
 

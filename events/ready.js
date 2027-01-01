@@ -36,6 +36,19 @@ module.exports = {
             console.warn('[UTILITY] Startup restore failed:', err.message);
         }
 
+        // Broadcast automation: open the sender for THIS cluster and, when the
+        // node is configured for it, the signed control API GitHub Actions uses
+        // for global broadcasts. Both are inert without AUTOMATION_DATABASE_URL /
+        // BROADCAST_CONTROL_SECRET, so a plain deployment is unchanged.
+        if (client.broadcastAutomation && typeof client.broadcastAutomation.start === 'function') {
+            client.broadcastAutomation.start()
+                .then(() => {
+                    const { startBroadcastControlApi } = require('../utils/broadcast/controlApi');
+                    return startBroadcastControlApi({ manager: client.broadcastAutomation });
+                })
+                .catch((err) => console.warn('[BROADCAST] Startup failed:', err.message));
+        }
+
         // Giveaway application emojis: resolve the animated `gift` + `giveaway`
         // emojis at boot (verifies animated=true) so the first giveaway is not
         // delayed and a missing/static emoji is visible in the logs.

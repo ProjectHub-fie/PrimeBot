@@ -280,6 +280,17 @@ client.betaManager = betaManager;
     client.pollManager      = { polls: new Map() };
     client.livePollManager  = { polls: new Map() };
     client.liveGiveawayManager = { giveaways: new Map() };
+    client.broadcastAutomation = {
+        configured: false,
+        nodeRole: 'sn1',
+        submit: async () => ({ ok: false, problems: ['automation_database_unconfigured'] }),
+        report: async () => null,
+        cancel: async () => ({ ok: false, reason: 'unconfigured' }),
+        list: async () => [],
+        poke: () => {},
+        start: async () => {},
+        stop: () => {},
+    };
     client.birthdayManager  = { getBirthday: noop, setBirthday: noop, removeBirthday: noop,
                                  getAllBirthdays: () => new Map(), getUpcomingBirthdays: async () => [],
                                  getGuildBirthdays: async () => ({ channel: null, role: null, imageUrl: null, users: new Map() }),
@@ -400,6 +411,17 @@ async function initializeManagers() {
     client.pollManager      = new PollManager(client);
     client.livePollManager  = new LivePollManager(client);
     client.liveGiveawayManager = new LiveGiveawayManager(client);
+    // Broadcast automation: the job ledger lives on AUTOMATION_DATABASE_URL and
+    // the sender runs per shard node. Created here (not at module scope) so a
+    // manager-construction failure can never stop the bot from booting.
+    try {
+        const { BroadcastAutomation } = require('./utils/broadcast/manager');
+        client.broadcastAutomation = new BroadcastAutomation(client, {
+            settingsManager: client.serverSettingsManager,
+        });
+    } catch (err) {
+        console.error('[MANAGERS] BroadcastAutomation unavailable:', err.message);
+    }
     client.emojiManager     = new EmojiManager();
     // Apply the validated catalog to every outgoing message payload at the
     // REST boundary (content + embed text + component emoji fields).

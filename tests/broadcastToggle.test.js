@@ -16,6 +16,8 @@ const ServerSettingsManager = require('../utils/serverSettingsManager');
 const { handleBroadcastButton } = require('../utils/broadcastInteractions');
 const { TOGGLE_BUTTON_ID, SETTING_BUTTON_ID } = require('../utils/broadcastPayload');
 const broadcastCommand = require('../commands/broadcast');
+const { BroadcastAutomation } = require('../utils/broadcast/manager');
+const { createMemoryRepo } = require('./helpers/broadcastFakes');
 
 // ── fake `server_settings` table (no Postgres in CI) ──────────────────────
 function installFakeDb() {
@@ -133,10 +135,12 @@ function fakeBroadcastInteraction(client, { preview = false } = {}) {
             replied: false,
             deferred: false,
             options: {
+                getSubcommand: () => 'send',
                 getString: (name) => values[name] ?? null,
                 getBoolean: () => preview,
             },
             async reply(p) { this.replied = true; replies.push(p); return { edit: async () => {} }; },
+            async deferReply(p) { this.deferred = true; replies.push(p); },
             async editReply(p) { edits.push(p); },
             async followUp(p) { replies.push(p); },
         },
@@ -191,7 +195,7 @@ test('"Broadcast setting" only displays; the toggle is what changes it', async (
     }
 });
 
-test('a real /broadcast skips servers that toggled broadcasts off', async () => {
+test('a real /broadcast delivers only to servers that kept broadcasts on', async () => {
     const db = installFakeDb();
     const devIds = config.developerIds;
     config.developerIds = [...devIds, 'dev-user'];
@@ -203,33 +207,49 @@ test('a real /broadcast skips servers that toggled broadcasts off', async () => 
             guilds: { cache: new Collection([['g1', g1], ['g2', g2]]) },
             user: { id: 'bot', username: 'PrimeBot', displayAvatarURL: () => 'https://cdn.discordapp.com/embed/avatars/0.png' },
         };
-        const manager = await makeManager(client);
-        client.serverSettingsManager = manager;
+        const settings = await makeManager(client);
+        client.serverSettingsManager = settings;
 
-        // Both servers receive by default.
+        // The real automation manager over an in-memory ledger: `/broadcast`
+        // queues a job, the sender delivers it, and the ledger records it.
+        const automation = new BroadcastAutomation(client, {
+            repository: createMemoryRepo(),
+            settingsManager: settings,
+            nodeRole: 'sn1',
+            configuredOverride: true,
+            sendDelayMs: 0,
+            log: () => {},
+            shardStore: {
+                listAssignments: async () => [],
+                listNodes: async () => [{ role: 'sn1', ageMs: 0 }],
+            },
+        });
+        client.broadcastAutomation = automation;
+
         await broadcastCommand.execute(fakeBroadcastInteraction(client).interaction);
-        assert.deepEqual(sends.map((s) => s.guildId), ['g1', 'g2'], 'both servers got the card');
+        await automation.senderInstance().tick();
+        assert.deepEqual(sends.map((s) => s.guildId).sort(), ['g1', 'g2'], 'both servers got the card');
         assert.ok(sends.every((s) => s.payload.flags & MessageFlags.IsComponentsV2), 'delivered as Components V2');
 
         // g2 turns broadcasts off from the announcement card.
-        await handleBroadcastButton(fakeToggleInteraction(manager, 'g2').interaction);
-        assert.equal(manager.receivesBroadcasts('g2'), false);
-
-        sends.length = 0;
-        const second = fakeBroadcastInteraction(client);
-        await broadcastCommand.execute(second.interaction);
-        assert.deepEqual(sends.map((s) => s.guildId), ['g1'], 'opted-out server is skipped');
-        assert.match(JSON.stringify(second.edits.at(-1)), /skipped due to opt-out preferences|Opted Out/);
-
-        // Turning it back on restores delivery.
-        await handleBroadcastButton(fakeToggleInteraction(manager, 'g2').interaction);
-        assert.equal(manager.receivesBroadcasts('g2'), true);
+        await handleBroadcastButton(fakeToggleInteraction(settings, 'g2').interaction);
+        assert.equal(settings.receivesBroadcasts('g2'), false);
 
         sends.length = 0;
         await broadcastCommand.execute(fakeBroadcastInteraction(client).interaction);
+        await automation.senderInstance().tick();
+        assert.deepEqual(sends.map((s) => s.guildId), ['g1'], 'opted-out server is never messaged');
+
+        // Turning it back on restores delivery.
+        await handleBroadcastButton(fakeToggleInteraction(settings, 'g2').interaction);
+        assert.equal(settings.receivesBroadcasts('g2'), true);
+
+        sends.length = 0;
+        await broadcastCommand.execute(fakeBroadcastInteraction(client).interaction);
+        await automation.senderInstance().tick();
         assert.deepEqual(sends.map((s) => s.guildId).sort(), ['g1', 'g2'], 'delivery resumed');
 
-        manager._reloadTimer?.stop?.();
+        settings._reloadTimer?.stop?.();
     } finally {
         config.developerIds = devIds;
         db.restore();
@@ -286,13 +306,18 @@ test('the reception count reported to the developer follows the toggle', async (
 });
 
 test('every delivery path gates on the per-guild reception flag', () => {
-    const sites = {
-        'commands/broadcast.js': /!interaction\.client\.serverSettingsManager\.receivesBroadcasts\(guild\.id\)/,
-        'events/messageCreate.js': /!client\.serverSettingsManager\.receivesBroadcasts\(guild\.id\)/,
-        'events/interactionCreate.js': /!client\.serverSettingsManager\.receivesBroadcasts\(guild\.id\)/,
-    };
-    for (const [file, pattern] of Object.entries(sites)) {
+    // The gate moved into the automation pipeline: the planner filters eligible
+    // guilds and the sender re-checks at delivery time, so no trigger needs its
+    // own loop (and none of the old inline loops may come back).
+    const sender = fs.readFileSync(path.join(ROOT, 'utils/broadcast/sender.js'), 'utf8');
+    assert.match(sender, /receivesBroadcasts/, 'the sender re-checks the opt-out at delivery time');
+
+    const manager = fs.readFileSync(path.join(ROOT, 'utils/broadcast/manager.js'), 'utf8');
+    assert.match(manager, /receivesBroadcasts/, 'the planner excludes opted-out guilds');
+
+    for (const file of ['commands/broadcast.js', 'events/messageCreate.js', 'events/interactionCreate.js']) {
         const src = fs.readFileSync(path.join(ROOT, file), 'utf8');
-        assert.match(src, pattern, `${file} must skip opted-out guilds`);
+        assert.ok(!/for \(const guild of client\.guilds\.cache\.values\(\)\)/.test(src),
+            `${file} must not deliver inline any more`);
     }
 });
