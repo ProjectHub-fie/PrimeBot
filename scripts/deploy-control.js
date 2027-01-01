@@ -20,6 +20,15 @@
  *   node scripts/deploy-control.js fingerprint [--expect-control]
  *   node scripts/deploy-control.js audit [--cwd <dir>]
  *   node scripts/deploy-control.js compare --url <control>
+ *   node scripts/deploy-control.js repo [--url <control> | --cwd <dir>] \
+ *       [--sha <40-hex>] [--release-id <id>]
+ *
+ * `repo` is READ-ONLY on both sides and deploys nothing: with `--cwd` it
+ * inspects this machine's checkout, with `--url` it asks a node for
+ * `GET /deploy/repo`. It answers "is this node's repository in a valid state?"
+ * (HEAD, origin, lock files, tracked drift, requested commit, release tag)
+ * without touching the working tree — the check a failed `git_command_failed`
+ * rollout used to require.
  */
 
 const fs = require('fs');
@@ -383,6 +392,53 @@ async function get(path, secret, { soft = false } = {}) {
     return { status: res.status, ok: res.ok, body: parsed, text: redact(text, secret) };
 }
 
+/**
+ * Render a repository report (local or from `GET /deploy/repo`) as plain lines.
+ *
+ * Pure, so the shape is pinned by tests: an operator reads HEAD, remote, lock
+ * files, drift and whether the requested commit/tag exist, without deploying.
+ */
+function renderRepoReport(report = {}, { base = null, nodeId = null } = {}) {
+    const lines = [];
+    const where = [base, nodeId ? `node ${nodeId}` : null].filter(Boolean).join(' ');
+    lines.push(`${where ? `${where} — ` : ''}repository ${report.repoDir || '(unknown)'}`);
+    const problems = Array.isArray(report.problems) && report.problems.length
+        ? ` — ${report.problems.join('; ')}`
+        : '';
+    lines.push(`  verdict       : ${report.verdict || 'unknown'}${problems}`);
+    lines.push(`  git           : ${report.gitVersion || 'not runnable'}`
+        + `${report.isRepository === false ? ' · NOT a git checkout' : ''}`);
+    lines.push(`  HEAD          : ${report.head ? String(report.head).slice(0, 12) : '(none)'}`
+        + ` · branch ${report.branch || '(unknown)'}`
+        + `${report.shallow ? ' · shallow' : ''}`);
+    lines.push(`  origin        : ${report.remoteUrl || 'MISSING'}`);
+    if (Array.isArray(report.locks) && report.locks.length) {
+        for (const lock of report.locks) {
+            lines.push(`  lock          : ${lock.file} (${Math.round((lock.ageMs || 0) / 1000)}s old`
+                + `${lock.stale ? ', stale' : ', recent'})`);
+        }
+        if (report.lockReason) lines.push(`  lock reason   : ${report.lockReason}`);
+    } else {
+        lines.push('  locks         : none');
+    }
+    lines.push(`  working tree  : ${report.dirty === true
+        ? `${report.dirtyCount} modified tracked file(s)`
+        : (report.dirty === false ? 'clean' : 'unknown')}`
+        + ` · ${report.untrackedCount == null ? '?' : report.untrackedCount} untracked`);
+    if (report.requestedCommit) {
+        lines.push(`  requested     : ${String(report.requestedCommit).slice(0, 12)}`
+            + ` · ${report.commitPresent ? 'present locally' : 'not present locally (the deploy fetches it)'}`);
+    }
+    if (report.releaseTag) {
+        lines.push(`  release tag   : ${report.releaseTag}`
+            + `${report.tagPresent
+                ? ` · present${report.tagPointsAt ? ` at ${String(report.tagPointsAt).slice(0, 12)}` : ''}`
+                : ' · not present locally'}`);
+    }
+    for (const hint of report.hints || []) lines.push(`  hint          : ${hint}`);
+    return lines.join('\n');
+}
+
 async function main() {
     const [command, ...rest] = process.argv.slice(2);
     const args = parseArgs(rest);
@@ -402,7 +458,7 @@ async function main() {
     // /deploy — and fall back to the deploy secret so a two-secret deployment
     // keeps working.
     const isControlOnly = command === 'prepare' || command === 'status' || command === 'check-secret'
-        || command === 'fleet-state';
+        || command === 'fleet-state' || command === 'repo';
     const isRollout = command === 'approve' || command === 'deploy' || command === 'abort';
     const chosen = isControlOnly
         ? controlResolved
@@ -837,6 +893,58 @@ async function main() {
         return;
     }
 
+    if (command === 'repo') {
+        // Read-only on BOTH sides: with `--cwd` it inspects this machine's
+        // checkout, with `--url` it asks a node (signed, control secret) for
+        // `GET /deploy/repo`. Nothing is fetched, checked out or restarted, so
+        // this is safe to run while investigating a failed deployment.
+        const tagReleaseId = args['release-id'] ? String(args['release-id']) : null;
+        if (args.cwd && !args.url) {
+            const { inspectRepository } = require('../utils/deployment/git');
+            const report = await inspectRepository({
+                repoDir: String(args.cwd),
+                commitSha: args.sha ? String(args.sha) : null,
+                releaseTag: tagReleaseId ? `release-${tagReleaseId}` : null,
+            });
+            console.log(renderRepoReport(report));
+            if (report.verdict === 'broken') process.exitCode = 1;
+            return;
+        }
+        if (!controlResolved.usable) {
+            fail('DEPLOYMENT_CONTROL_SECRET is missing or shorter than 16 characters');
+        }
+        const bases = controlUrls(args.url || process.env.DEPLOY_CONTROL_URL);
+        const failures = [];
+        let result = null;
+        let usedBase = null;
+        for (const base of bases) {
+            const attempt = await get(`${base}/deploy/repo`, controlResolved.value, { soft: true });
+            if (attempt.networkError) {
+                failures.push(`${base}: ${attempt.networkError}`);
+                continue;
+            }
+            if (attempt.status === 404) {
+                failures.push(`${base}: no /deploy/repo on this node (its build predates the repository diagnostics)`);
+                continue;
+            }
+            result = attempt;
+            usedBase = base;
+            break;
+        }
+        if (!result) fail(`repository diagnostics unavailable on every control host:\n  ${failures.join('\n  ')}`);
+        if (!result.ok) {
+            fail(`repository diagnostics rejected (${result.status}): ${explainRejection(result, {
+                secretName: 'DEPLOYMENT_CONTROL_SECRET', secret: controlResolved.value,
+            })}`);
+        }
+        const body = result.body || {};
+        console.log(renderRepoReport(body.repo || {}, { base: usedBase, nodeId: body.nodeId }));
+        console.log(`  running build : ${body.runningSha ? String(body.runningSha).slice(0, 12) : '(unknown)'}`
+            + ` · expected ${body.expectedSha ? String(body.expectedSha).slice(0, 12) : '(none)'}`);
+        if (body.repo && body.repo.verdict === 'broken') process.exitCode = 1;
+        return;
+    }
+
     const releaseId = requireArg(args, 'release-id');
     const sha = requireArg(args, 'sha').toLowerCase();
 
@@ -1221,11 +1329,11 @@ async function main() {
     }
 
     fail(`unknown command "${command || ''}" — use "prepare", "approve", "abort", "fleet-state", "status", "probe",`
-        + ' "identity", "fingerprint", "compare" or "audit"');
+        + ' "identity", "fingerprint", "compare", "repo" or "audit"');
 }
 
 if (require.main === module) {
     main().catch((err) => fail(err.message));
 }
 
-module.exports = { parseArgs, explainRejection, post };
+module.exports = { parseArgs, explainRejection, post, renderRepoReport };

@@ -27,6 +27,7 @@ const { describeGithubVerification } = require('./config');
 const { normalizeSha, getBuildInfo } = require('../../shared/buildInfo');
 const { NODE_STATUS, ACTIVE_STATUSES } = require('./coordinator');
 const { createRestartController, detectSupervisor } = require('./restart');
+const { gitFailurePayload } = require('./gitDiagnostics');
 
 const MAX_BODY_BYTES = 16 * 1024;
 
@@ -157,6 +158,28 @@ function createDeploymentReceiver({
             body,
             windowMs: config.replayWindowMs,
         });
+    }
+
+    /**
+     * Authenticate a READ-ONLY control request with either credential.
+     *
+     * `deploy-control.js` signs its control-scoped commands (`status`, `repo`,
+     * `check-secret`) with `DEPLOYMENT_CONTROL_SECRET`, but these endpoints used
+     * to verify against `config.secret` alone — so a node running with two
+     * different secrets answered `401 bad_signature` to its own operator. Both
+     * credentials are already accepted on the rollout path (which is strictly
+     * more powerful), so accepting either here widens nothing. Nothing is
+     * consumed: a GET has no nonce to burn.
+     */
+    function authenticateRead(req, body) {
+        let first = null;
+        for (const candidate of rolloutCredentials()) {
+            if (!candidate.value) continue;
+            const attempt = authenticate(req, body, candidate.value);
+            if (attempt.ok) return { ...attempt, variable: candidate.variable };
+            first = first || attempt;
+        }
+        return first || { ok: false, reason: 'missing_auth_headers' };
     }
 
     function triggerRestart() {
@@ -612,10 +635,33 @@ function createDeploymentReceiver({
         try {
             const checkout = await git.checkoutRevision({
                 repoDir: config.repoDir, commitSha, allowDirty: config.allowDirtyCheckout,
+                // The checkout's own `origin` is preferred; when it is missing or
+                // unreachable the receiver fetches from the verified repository
+                // URL instead of rewriting the remote.
+                remoteUrl: config.repoUrl || null,
+                staleLockMs: config.gitStaleLockMs,
+                log: (message) => log('log', message),
             });
             await git.writeReleaseMarker({ repoDir: config.repoDir, releaseId, commitSha });
-            log('log', `checked out ${commitSha.slice(0, 12)} (was ${String(checkout.previousSha).slice(0, 12)})`);
+            log('log', `checked out ${commitSha.slice(0, 12)} (was ${String(checkout.previousSha).slice(0, 12)})`
+                + `${checkout.recovery ? ` · recovered: ${checkout.recovery.join(',')}` : ''}`);
+            if (checkout.recovery) {
+                logStructured({
+                    type: 'checkout_recovered',
+                    stage: 'rollout',
+                    releaseId,
+                    nodeId,
+                    commitSha,
+                    previousCommit: checkout.previousSha,
+                    recovery: checkout.recovery,
+                    attempts: checkout.attempts || [],
+                }, 'log');
+            }
         } catch (err) {
+            // The EXACT failing git command, its exit code and its sanitized
+            // stderr go to the node log, the audit trail and the response — an
+            // operator must never have to guess which command failed.
+            const gitDiagnostics = gitFailurePayload(err);
             if (['dirty_checkout', 'checkout_recovery_required'].includes(err.reason)
                 && typeof git.inspectWorkingTree === 'function') {
                 try {
@@ -642,10 +688,28 @@ function createDeploymentReceiver({
                     }, 'warn');
                 }
             }
+            logStructured({
+                type: 'checkout_failed',
+                stage: 'rollout',
+                releaseId,
+                nodeId,
+                requestedCommit: commitSha,
+                reason: err.reason || 'checkout_failed',
+                git: gitDiagnostics,
+            }, 'error');
             await coordinator.nodeResult({
-                releaseId, nodeId, status: NODE_STATUS.FAILED, error: err.reason || 'checkout_failed',
+                releaseId, nodeId, status: NODE_STATUS.FAILED,
+                error: err.reason || 'checkout_failed',
+                detail: gitDiagnostics ? { git: gitDiagnostics } : null,
             });
-            return json(res, 500, { ok: false, error: err.reason || 'checkout_failed' });
+            return json(res, 500, {
+                ok: false,
+                error: err.reason || 'checkout_failed',
+                // Sanitized, structured and non-secret: the workflow log shows
+                // the category, exit code and stderr of the failing command.
+                message: err.describe ? err.describe() : String(err.message || ''),
+                git: gitDiagnostics,
+            });
         }
 
         const strategy = restart ? 'injected'
@@ -828,7 +892,7 @@ function createDeploymentReceiver({
 
     async function handleStatus(req, res) {
         const body = await readBody(req).catch(() => '');
-        const auth = authenticate(req, body);
+        const auth = authenticateRead(req, body);
         if (!auth.ok) return json(res, 401, { ok: false, error: auth.reason });
         const build = buildInfo();
         const state = await store.getState();
@@ -935,6 +999,43 @@ function createDeploymentReceiver({
         });
     }
 
+    /**
+     * Read-only repository diagnostics, authenticated with the control secret.
+     *
+     * Answers "is this node's checkout in a valid state?" and "does it already
+     * have the release being deployed?" WITHOUT touching the working tree or
+     * starting a rollout: remote (sanitized), HEAD, detached/shallow state,
+     * lock files, tracked drift, whether the requested commit and release tag
+     * exist locally. This is the check that used to require a failed deployment
+     * to learn anything.
+     */
+    async function handleRepo(req, res) {
+        const body = await readBody(req).catch(() => '');
+        const auth = authenticateRead(req, body);
+        if (!auth.ok) return json(res, 401, { ok: false, error: auth.reason });
+        const state = await store.getState().catch(() => ({}));
+        const releaseId = state && state.releaseId ? state.releaseId : null;
+        const report = typeof git.inspectRepository === 'function'
+            ? await git.inspectRepository({
+                repoDir: config.repoDir,
+                commitSha: state && state.commitSha ? state.commitSha : null,
+                releaseTag: releaseId ? `release-${releaseId}` : null,
+                staleLockMs: config.gitStaleLockMs,
+            })
+            : { verdict: 'unavailable' };
+        return json(res, 200, {
+            ok: true,
+            nodeId,
+            role: config.role,
+            runningSha: (() => {
+                try { return buildInfo().commitSha || null; } catch { return null; }
+            })(),
+            releaseId,
+            expectedSha: state && state.commitSha ? state.commitSha : null,
+            repo: report,
+        });
+    }
+
     const server = http.createServer((req, res) => {
         const parsed = new URL(String(req.url || '/'), 'http://receiver');
         const url = parsed.pathname;
@@ -952,6 +1053,8 @@ function createDeploymentReceiver({
                 ? handleStatus
             : req.method === 'GET' && url === '/deploy/identity'
                 ? handleIdentity
+                : req.method === 'GET' && url === '/deploy/repo'
+                    ? handleRepo
                 : req.method === 'GET' && url === '/health'
                     ? handleHealth
                     : null;
