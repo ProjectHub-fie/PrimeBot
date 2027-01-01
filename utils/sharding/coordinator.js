@@ -114,9 +114,14 @@ class ShardCoordinator {
      *
      * @param {{ snapshot?: { assignments: Array, nodes: Array } }} [opts]
      */
-    async claim({ snapshot = null } = {}) {
+    async claim({ snapshot = null, exclude = [] } = {}) {
         const plan = this.plan();
-        const desired = shardsFor(plan.plan, this.role);
+        // Shards this process recently gave up on are skipped: re-claiming them
+        // immediately is a release -> claim -> fail loop. The exclusion is local
+        // (and time-bounded), so the registry still shows them unowned for the
+        // rest of the fleet.
+        const skip = new Set((exclude || []).map(Number).filter(Number.isInteger));
+        const desired = shardsFor(plan.plan, this.role).filter(id => !skip.has(id));
         if (!desired.length && !this._owned.length) {
             return {
                 shardIds: [], plan, owned: [], takenOver: [], released: [],
@@ -245,12 +250,16 @@ class ShardCoordinator {
             }
             targets.push(shardId);
         }
-        targets.sort((a, b) => a - b);
+        // A shard this process just gave up on is not a target for it, even
+        // though the fleet plan still names it (the plan is derived from node
+        // health, not from "this host failed to serve it").
+        const allowedTargets = targets.filter(id => !skip.has(id));
+        allowedTargets.sort((a, b) => a - b);
 
         const capacityLeft = Math.max(0, (myState.maxShards || this.config.maxPerNode) - ownedNow.size);
         let recoveryClaimsLeft = this.config.recoveryBatch;
         const claimTargets = [];
-        for (const shardId of targets) {
+        for (const shardId of allowedTargets) {
             if (claimTargets.length >= capacityLeft) break;
             // Both a recovery handover and a degraded takeover squeeze extra load
             // onto a node, so both are rate-limited by SHARD_RECOVERY_BATCH. That

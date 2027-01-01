@@ -4635,6 +4635,40 @@ async function getNodeStats() {
             idleReason: lifecycle && lifecycle.ownership ? lifecycle.ownership.idleReason : null,
             adoption: lifecycle && lifecycle.gateway ? lifecycle.gateway.adoption : null,
             restart: lifecycle ? lifecycle.restart || null : null,
+            // ── Shard transfer + gateway + guild availability facts ──────────
+            // A transferred shard is only "recovered" once Discord confirmed
+            // READY; `pendingTransfers` is the honest in-between state.
+            transfers: lifecycle ? (lifecycle.transfers || null) : null,
+            // Shards this node gave up on (cooldown) — the honest reason a shard
+            // is unowned instead of a silent release/claim loop.
+            releasedShards: lifecycle && Array.isArray(lifecycle.releasedShards)
+                ? lifecycle.releasedShards
+                : null,
+            gateway: lifecycle && lifecycle.gateway
+                ? {
+                    connectedCount: lifecycle.gateway.connectedCount == null ? null : Number(lifecycle.gateway.connectedCount),
+                    readyCount: lifecycle.gateway.readyCount == null ? null : Number(lifecycle.gateway.readyCount),
+                    resumedCount: lifecycle.gateway.resumedCount == null ? null : Number(lifecycle.gateway.resumedCount),
+                    attachedShardIds: Array.isArray(lifecycle.gateway.attachedShardIds)
+                        ? lifecycle.gateway.attachedShardIds.map(Number).filter(Number.isInteger)
+                        : null,
+                    lastReadyAt: lifecycle.gateway.lastReadyAt == null ? null : Number(lifecycle.gateway.lastReadyAt),
+                    lastAckAt: lifecycle.gateway.lastAckAt == null ? null : Number(lifecycle.gateway.lastAckAt),
+                    shards: Array.isArray(lifecycle.gateway.shards) ? lifecycle.gateway.shards : [],
+                }
+                : null,
+            attachedShardIds: lifecycle && lifecycle.gateway && Array.isArray(lifecycle.gateway.attachedShardIds)
+                ? lifecycle.gateway.attachedShardIds.map(Number).filter(Number.isInteger)
+                : null,
+            // This node's own guild cache: authoritative for its slice. The
+            // per-shard counts let a missing guild be attributed to a shard.
+            guildsAvailable: lifecycle && lifecycle.guilds ? lifecycle.guilds.available : null,
+            guildsUnavailable: lifecycle && lifecycle.guilds ? lifecycle.guilds.unavailableCount : null,
+            unavailableGuildIds: lifecycle && lifecycle.guilds && Array.isArray(lifecycle.guilds.unavailableIds)
+                ? lifecycle.guilds.unavailableIds.map(String)
+                : null,
+            guildCountsByShard: lifecycle && lifecycle.guilds ? (lifecycle.guilds.byShard || null) : null,
+            guildSyncAt: lifecycle && lifecycle.guilds ? lifecycle.guilds.syncedAt : null,
             processHealth: (row.age_ms != null && Number(row.age_ms) <= staleAfterMs) ? 'running' : 'dead',
             guildCount: row.guild_count == null ? null : Number(row.guild_count),
             memberCount: row.member_count == null ? null : Number(row.member_count),

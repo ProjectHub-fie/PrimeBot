@@ -59,12 +59,39 @@
      * One short, honest explanation of the node's state. Never invents a reason:
      * an older build that publishes nothing shows a dash.
      */
+    /**
+     * Shard transfers: a pending transfer is a shard the database gave this node
+     * that Discord has not confirmed READY yet. It is NOT a completed failover,
+     * and its guilds stay offline until it is.
+     */
+    function transfersLabel(node) {
+        const pending = Array.isArray(node.pendingTransferShards) ? node.pendingTransferShards : [];
+        const failed = Array.isArray(node.failedTransfers) ? node.failedTransfers : [];
+        const parts = [];
+        if (pending.length) parts.push(`pending ${pending.join(',')}`);
+        if (failed.length) {
+            parts.push(`failed ${failed.map(f => `${f.shardId}${f.reason ? ` (${String(f.reason).replace(/_/g, ' ')})` : ''}`).join(',')}`);
+        }
+        const released = Array.isArray(node.releasedShards) ? node.releasedShards : [];
+        if (released.length) {
+            const secs = Math.round(Math.max(...released.map(r => Number(r.retryAfterMs) || 0)) / 1000);
+            parts.push(`released ${released.map(r => r.shardId).join(',')}${secs ? ` (retry in ${secs}s)` : ''}`);
+        }
+        return parts.join(' · ') || '—';
+    }
+
     function whyLabel(node) {
+        if (Array.isArray(node.pendingTransferShards) && node.pendingTransferShards.length) {
+            return `Transferring shard(s) ${node.pendingTransferShards.join(',')} — awaiting READY`;
+        }
         if (node.restart && node.restart.accepted === false && node.restart.reason) {
             return `Restart refused (${node.restart.reason})`;
         }
         if (node.adoption && node.adoption.supported === false) {
             return node.adoption.pending ? 'Gateway connecting' : 'Runtime adoption unavailable';
+        }
+        if (Array.isArray(node.releasedShards) && node.releasedShards.length && node.serving === false) {
+            return `Gave up shard(s) ${node.releasedShards.map(r => r.shardId).join(',')} (${node.releasedShards[0].reason || 'released'})`;
         }
         if (node.serving === false) return `Not serving (${node.idleReason || 'no shards'})`;
         if (node.healthReason && node.healthReason !== 'heartbeat_fresh' && node.healthReason !== 'never_reported') {
@@ -88,7 +115,7 @@
         if (!Array.isArray(nodes) || nodes.length === 0) {
             const tr = document.createElement('tr');
             const td = document.createElement('td');
-            td.colSpan = 12;
+            td.colSpan = 13;
             td.className = 'fleet-guilds-empty';
             td.textContent = 'No cluster data yet.';
             tr.appendChild(td);
@@ -110,6 +137,7 @@
             tr.appendChild(cell(fmt(node.incorrectClassifications), 'fg-incorrect'));
             tr.appendChild(cell(ageLabel(node.lastHeartbeatAgeMs)));
             tr.appendChild(cell(FAILOVER_LABEL[node.failoverStatus] || node.failoverStatus || '—'));
+            tr.appendChild(cell(transfersLabel(node), 'fg-transfers'));
             tr.appendChild(cell(whyLabel(node), 'fg-why'));
             body.appendChild(tr);
         }
@@ -150,7 +178,10 @@
                 const inferredNote = inferred > 0
                     ? ` · ${fmt(inferred)} online inferred from the owner's complete guild cache`
                     : '';
-                sub.textContent = `${fmt(totals.guilds)} guilds · ${fmt(totals.online)} online · ${fmt(totals.offline)} offline · ${fmt(totals.unknown)} unknown${inferredNote}`;
+                const pending = (payload.nodes || []).reduce((sum, n) => sum
+                    + (Array.isArray(n.pendingTransferShards) ? n.pendingTransferShards.length : 0), 0);
+                const pendingNote = pending > 0 ? ` · ${pending} shard transfer(s) awaiting READY` : '';
+                sub.textContent = `${fmt(totals.guilds)} guilds · ${fmt(totals.online)} online · ${fmt(totals.offline)} offline · ${fmt(totals.unknown)} unknown${inferredNote}${pendingNote}`;
             }
         }
     }

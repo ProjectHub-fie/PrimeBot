@@ -269,11 +269,11 @@ function statsPage({ user } = {}) {
             <tr>
               <th>Node</th><th>Health</th><th>Owned shards</th><th>Healthy</th><th>Unhealthy</th>
               <th>Guilds</th><th>Online</th><th>Offline</th><th>Incorrect</th>
-              <th>Last heartbeat</th><th>Failover</th><th>Why</th>
+              <th>Last heartbeat</th><th>Failover</th><th>Transfers</th><th>Why</th>
             </tr>
           </thead>
           <tbody id="fleet-guilds-body">
-            <tr><td colspan="12" class="fleet-guilds-empty">Loading…</td></tr>
+            <tr><td colspan="13" class="fleet-guilds-empty">Loading…</td></tr>
           </tbody>
         </table>
       </div>

@@ -23,6 +23,25 @@ const path = require('path');
 
 const CLOSE_CODE_NORMAL = 1000;
 
+// discord.js `Status` (the wrapper's enum): only Ready = 0 counts as serving.
+const DJS_STATUS = ['ready', 'connecting', 'reconnecting', 'idle', 'nearly', 'disconnected', 'waiting_for_guilds', 'identifying', 'resuming'];
+// @discordjs/ws `WebSocketShardStatus` (the underlying socket): Ready = 3.
+const WS_STATUS = ['idle', 'connecting', 'resuming', 'ready'];
+
+const DJS_READY = 0;
+const WS_READY = 3;
+const WS_CLOSED = new Set([4, 5]);
+
+function djsStatusName(code) {
+    const n = Number(code);
+    return Object.prototype.hasOwnProperty.call(DJS_STATUS, n) ? DJS_STATUS[n] : (Number.isFinite(n) ? `status_${n}` : 'unknown');
+}
+
+function wsStatusName(code) {
+    const n = Number(code);
+    return Object.prototype.hasOwnProperty.call(WS_STATUS, n) ? WS_STATUS[n] : (Number.isFinite(n) ? `status_${n}` : 'unknown');
+}
+
 /**
  * discord.js v14 declares an `exports` map that exposes only the package root,
  * so `require('discord.js/src/client/websocket/WebSocketShard')` throws
@@ -74,7 +93,7 @@ function loadShardClass() {
 }
 
 class ShardGatewayController {
-    constructor({ client = null, logger = console, delayMs = 500, sleep = null, adoptTimeoutMs = 30000 } = {}) {
+    constructor({ client = null, logger = console, delayMs = 500, sleep = null, adoptTimeoutMs = 30000, readyTimeoutMs = 60000 } = {}) {
         this.client = client;
         this.logger = logger;
         this.delayMs = Math.max(0, Number(delayMs) || 0);
@@ -84,7 +103,16 @@ class ShardGatewayController {
         // AND stopped renewing its leases, and peers began stealing shards from a
         // healthy node. Every adoption is therefore bounded.
         this.adoptTimeoutMs = Math.max(1000, Number(adoptTimeoutMs) || 30000);
+        // How long an adopted shard may stay connected-but-not-READY before the
+        // adoption counts as failed. discord.js marks a wrapper Ready once every
+        // guild it expects has arrived (or after `waitGuildTimeout`, 15s), so a
+        // shard still "waiting for guilds" well past that is not going to serve.
+        this.readyTimeoutMs = Math.max(this.adoptTimeoutMs, Number(readyTimeoutMs) || 60000);
         this.sleep = sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+        // Discord's confirmations, per shard: READY and RESUMED are the only two
+        // events that prove a shard is operational.
+        this.readyAt = new Map();
+        this.resumedAt = new Map();
         const loaded = loadShardClass();
         this.ShardClass = loaded.Class;
         this.shardClassPath = loaded.path;
@@ -153,17 +181,136 @@ class ShardGatewayController {
         };
     }
 
-    /** Shard ids this process currently has a gateway session for. */
+    /** Shard ids this process currently has a live socket for. */
     currentIds() {
-        const { ws, strategy } = this._layers();
-        const ids = new Set();
+        const { ids, source } = this._liveSocketIds();
+        if (source !== 'none') return ids;
+        // No @discordjs/ws strategy (an older build, or before login): fall back
+        // to the discord.js wrappers, skipping any tombstone left by a release.
+        const { ws } = this._layers();
+        const out = [];
         if (ws && ws.shards && typeof ws.shards.keys === 'function') {
-            for (const id of ws.shards.keys()) ids.add(Number(id));
+            for (const [id, shard] of ws.shards) {
+                if (!shard) continue;
+                const status = Number(shard.status);
+                if (status === 5 || status === 3) continue; // Disconnected / Idle
+                out.push(Number(id));
+            }
         }
-        if (strategy && strategy.shards && typeof strategy.shards.keys === 'function') {
-            for (const id of strategy.shards.keys()) ids.add(Number(id));
+        return out.filter(Number.isInteger).sort((a, b) => a - b);
+    }
+
+    /**
+     * Live sockets, from the layer that actually owns them.
+     *
+     * `client.ws.shards` is the discord.js WRAPPER collection, and since this
+     * controller keeps released shards in it as tombstones (deleting one makes
+     * discord.js's unguarded `this.shards.get(shardId).status` throw on the next
+     * packet and kill the process), the wrapper collection is not the truth
+     * about which sockets exist. `strategy.shards` is.
+     */
+    _liveSocketIds() {
+        const { strategy } = this._layers();
+        if (!strategy || !strategy.shards || typeof strategy.shards.keys !== 'function') {
+            return { ids: [], source: 'none' };
         }
-        return [...ids].filter(Number.isInteger).sort((a, b) => a - b);
+        const ids = [];
+        for (const [id, shard] of strategy.shards) {
+            if (!shard) continue;
+            if (WS_CLOSED.has(Number(shard.status))) continue;
+            const n = Number(id);
+            if (Number.isInteger(n)) ids.push(n);
+        }
+        return { ids: ids.sort((a, b) => a - b), source: 'strategy' };
+    }
+
+    /**
+     * Is one shard attached AND READY right now?
+     *
+     * `ready` is Discord's own answer: the discord.js wrapper is `Ready` (it only
+     * gets there after READY/RESUMED and after every guild it expects has
+     * arrived), or — when no wrapper exists — the underlying socket is Ready.
+     * `connected` means a socket exists but Discord has not (yet) confirmed
+     * READY, which is exactly the "transferred but not serving" state.
+     */
+    verify(shardId) {
+        const id = Number(shardId);
+        const { ws, strategy } = this._layers();
+        const socket = strategy && strategy.shards ? strategy.shards.get(id) : null;
+        const wrapper = ws && ws.shards ? ws.shards.get(id) : null;
+        const socketStatus = socket ? Number(socket.status) : null;
+        const wrapperStatus = wrapper ? Number(wrapper.status) : null;
+        const attached = Boolean(socket) && !WS_CLOSED.has(socketStatus);
+        const ready = attached && (wrapper ? wrapperStatus === DJS_READY : socketStatus === WS_READY);
+        return {
+            shardId: id,
+            attached,
+            connected: attached,
+            ready: Boolean(ready),
+            socketStatus,
+            socketStatusName: socket ? wsStatusName(socketStatus) : 'absent',
+            wrapperStatus,
+            wrapperStatusName: wrapper ? djsStatusName(wrapperStatus) : 'absent',
+            ping: wrapper && Number.isFinite(Number(wrapper.ping)) && Number(wrapper.ping) >= 0 ? Number(wrapper.ping) : null,
+            lastAckAt: wrapper && Number(wrapper.lastPingTimestamp) > 0 ? Number(wrapper.lastPingTimestamp) : null,
+            resumedAt: this.resumedAt.get(id) || null,
+            readyAt: this.readyAt.get(id) || null,
+        };
+    }
+
+    /** Remember that Discord confirmed READY / RESUMED for a shard. */
+    noteReady(shardId, { resumed = false } = {}) {
+        const id = Number(shardId);
+        if (!Number.isInteger(id)) return;
+        const at = Date.now();
+        this.readyAt.set(id, at);
+        if (resumed) this.resumedAt.set(id, at);
+    }
+
+    /**
+     * Wait until Discord confirms the shard is READY (bounded).
+     *
+     * `connect()` resolving is not enough: it resolves on the underlying
+     * @discordjs/ws Ready, while discord.js only marks the wrapper Ready once the
+     * guilds it expects have arrived. A transfer is complete only in the second
+     * state, so this is the verification the runtime requires before it may
+     * report a shard as recovered.
+     */
+    async waitForReady(shardId, timeoutMs = this.readyTimeoutMs) {
+        const id = Number(shardId);
+        const startedAt = Date.now();
+        const deadline = startedAt + Math.max(1000, Number(timeoutMs) || 0);
+        let last = this.verify(id);
+        while (!last.ready) {
+            if (!last.attached && Date.now() > startedAt + 500) {
+                // The socket never appeared (or closed): waiting cannot help.
+                return { ...last, waitedMs: Date.now() - startedAt, reason: 'not_attached' };
+            }
+            if (Date.now() >= deadline) {
+                return { ...last, waitedMs: Date.now() - startedAt, reason: 'ready_timeout' };
+            }
+            // 100ms is short enough to be prompt and long enough to be free:
+            // verification is in-memory and the loop is bounded by `deadline`.
+            await this.sleep(Math.min(100, Math.max(1, deadline - Date.now())));
+            last = this.verify(id);
+        }
+        return { ...last, waitedMs: Date.now() - startedAt, reason: null };
+    }
+
+    /** Per-shard diagnostics for the heartbeat/status surfaces. */
+    shardDiagnostics() {
+        const { strategy, ws } = this._layers();
+        const ids = new Set([...this.currentIds(), ...this.readyAt.keys()]);
+        const shards = [...ids].sort((a, b) => a - b).map(id => this.verify(id));
+        return {
+            supported: this.supports(),
+            connected: shards.filter(s => s.attached).length,
+            ready: shards.filter(s => s.ready).length,
+            resumed: shards.filter(s => s.resumedAt != null && s.ready).length,
+            shards,
+            strategyShards: strategy && strategy.shards ? strategy.shards.size : null,
+            wrappers: ws && ws.shards ? ws.shards.size : null,
+        };
     }
 
     /** Resolve with `promise`, or reject after `ms` — never hang a reconcile. */
@@ -182,6 +329,60 @@ class ShardGatewayController {
         });
     }
 
+    /**
+     * The discord.js wrapper for `shardId`, created on demand.
+     *
+     * It MUST exist before the underlying socket can emit Ready/Dispatch:
+     * discord.js's `attachEvents()` does `this.shards.get(shardId).onReadyPacket(...)`
+     * and reads `.status` unguarded, so a missing wrapper throws inside the
+     * gateway event handler and takes the process down. For the same reason a
+     * released shard's wrapper is kept as a tombstone instead of being deleted.
+     */
+    _ensureWrapper(shardId) {
+        const { client, ws } = this._layers();
+        if (!ws || !ws.shards) return null;
+        let wrapper = ws.shards.get(shardId);
+        if (wrapper) return wrapper;
+        const shard = new this.ShardClass(ws, shardId);
+        shard.status = 1; // Status.Connecting
+        ws.shards.set(shardId, shard);
+        // Mirror discord.js WebSocketManager#connect(): the wrapper's allReady
+        // event is what emits Client#shardReady.
+        shard.on('allReady', (unavailableGuilds) => {
+            this.noteReady(shardId);
+            try { client.emit('shardReady', shardId, unavailableGuilds); } catch (_) { /* never throw into the gateway */ }
+        });
+        return shard;
+    }
+
+    /**
+     * Drop a shard's socket without deleting its wrapper.
+     *
+     * A wrapper left behind with status Disconnected is inert for every reader
+     * (it can never be counted READY) and it keeps discord.js's packet handlers
+     * safe while the socket's last events drain.
+     */
+    async _teardownSocket(shardId, reason = 'shard released') {
+        const { strategy, ws } = this._layers();
+        const socket = strategy && strategy.shards ? strategy.shards.get(shardId) : null;
+        if (socket && typeof socket.destroy === 'function') {
+            try {
+                await this._withTimeout(socket.destroy({ code: CLOSE_CODE_NORMAL, reason }), 5000, `destroy(${shardId})`);
+            } catch (_) { /* already gone */ }
+        }
+        if (strategy && strategy.shards && typeof strategy.shards.delete === 'function') {
+            strategy.shards.delete(shardId);
+        }
+        const wrapper = ws && ws.shards ? ws.shards.get(shardId) : null;
+        if (wrapper) {
+            // 5 = Status.Disconnected
+            wrapper.status = 5;
+            try { wrapper.sessionInfo = null; } catch (_) { /* optional */ }
+        }
+        this.readyAt.delete(Number(shardId));
+        this.resumedAt.delete(Number(shardId));
+    }
+
     async add(shardId) {
         const { client, ws, strategy } = this._layers();
         const diagnosis = this.diagnose();
@@ -191,20 +392,7 @@ class ShardGatewayController {
         if (!Number.isInteger(shardId)) return { ok: false, reason: 'invalid_shard' };
         const startedAt = Date.now();
         try {
-            // The discord.js wrapper MUST exist before the underlying shard can
-            // emit Ready/Dispatch: `attachEvents()` calls
-            // `this.shards.get(shardId).onReadyPacket(...)`, which would throw
-            // for a shard spawned without a wrapper.
-            if (!ws.shards.has(shardId)) {
-                const shard = new this.ShardClass(ws, shardId);
-                shard.status = 1; // Status.Connecting
-                ws.shards.set(shardId, shard);
-                // Mirror discord.js WebSocketManager#connect(): the wrapper's
-                // allReady event is what emits Client#shardReady.
-                shard.on('allReady', (unavailableGuilds) => {
-                    try { client.emit('shardReady', shardId, unavailableGuilds); } catch (_) { /* never throw into the gateway */ }
-                });
-            }
+            this._ensureWrapper(shardId);
             if (!strategy.shards.has(shardId)) {
                 await this._withTimeout(strategy.spawn([shardId]), this.adoptTimeoutMs, `spawn(${shardId})`);
             }
@@ -212,56 +400,36 @@ class ShardGatewayController {
             if (underlyingShard && typeof underlyingShard.connect === 'function') {
                 await this._withTimeout(underlyingShard.connect(), this.adoptTimeoutMs, `connect(${shardId})`);
             }
-            // Do not report success on connect() alone: confirm the underlying
-            // shard actually exists and is READY in @discordjs/ws before the
-            // runtime treats the shard as attached. `connect()` resolves on the
-            // gateway READY, so a false positive here would make the DB
-            // ownership look served while nothing is connected.
-            const confirmed = strategy.shards.get(shardId);
-            const confirmedStatus = confirmed ? Number(confirmed.status) : null;
+            // `connect()` resolving proves the SOCKET is up. READY is a separate
+            // fact (discord.js only marks the wrapper Ready once every guild it
+            // expects has arrived), so it is reported separately: `ok` = the
+            // socket is attached, `ready` = Discord confirmed it is serving. The
+            // runtime must not treat a transfer as complete on `ok` alone, and
+            // it must not block this reconcile loop waiting for READY either
+            // (`apply()` would stall lease renewal and lose ownership).
+            const verification = this.verify(shardId);
             const durationMs = Date.now() - startedAt;
-            this.logger.log(`[SHARD] Adopted shard ${shardId} at runtime in ${durationMs}ms (no reconnect of existing shards).`);
-            return {
-                ok: true,
-                shardId,
-                durationMs,
-                // @discordjs/ws status 3 = Ready.
-                ready: confirmedStatus === 3,
-                underlyingStatus: confirmedStatus,
-            };
+            if (verification.ready) this.noteReady(shardId);
+            this.logger.log(`[SHARD] Adopted shard ${shardId} at runtime in ${durationMs}ms `
+                + `(socket=${verification.socketStatusName}${verification.ready ? ', READY confirmed' : ', awaiting READY'}; existing shards untouched).`);
+            return { ok: true, shardId, durationMs, ready: Boolean(verification.ready), ...verification };
         } catch (err) {
             const reason = err && err.code === 'ADOPT_TIMEOUT' ? 'connect_timeout' : 'connect_failed';
             this.logger.error(`[SHARD] Failed to adopt shard ${shardId} (${reason}) after ${Date.now() - startedAt}ms: ${err.message}`);
-            // Do not leave a half-created shard in the collections: the runtime
-            // would count it as connected and keep renewing ownership for a
-            // shard this process cannot serve.
-            try {
-                const underlying = strategy && strategy.shards ? strategy.shards.get(shardId) : null;
-                if (underlying && typeof underlying.destroy === 'function') {
-                    await underlying.destroy({ code: CLOSE_CODE_NORMAL, reason: 'adopt failed' });
-                }
-                if (strategy && strategy.shards) strategy.shards.delete(shardId);
-                if (ws && ws.shards) ws.shards.delete(shardId);
-            } catch (_) { /* best effort */ }
+            // Do not leave a live socket behind: the runtime would renew
+            // ownership for a shard this process cannot serve. The WRAPPER stays
+            // (tombstone) so discord.js can never dereference a deleted one.
+            await this._teardownSocket(shardId, `adopt failed (${reason})`).catch(() => {});
             return { ok: false, shardId, reason, error: err.message };
         }
     }
 
     async remove(shardId) {
-        const { client, ws, strategy } = this._layers();
-        if (!ws) return { ok: false, reason: 'unsupported' };
+        const { client } = this._layers();
+        if (!this._layers().ws) return { ok: false, reason: 'unsupported' };
         if (!Number.isInteger(shardId)) return { ok: false, reason: 'invalid_shard' };
         try {
-            const underlyingShard = strategy && strategy.shards ? strategy.shards.get(shardId) : null;
-            if (underlyingShard && typeof underlyingShard.destroy === 'function') {
-                await underlyingShard.destroy({ code: CLOSE_CODE_NORMAL, reason: 'shard reassigned' });
-            }
-            if (strategy && strategy.shards && typeof strategy.shards.delete === 'function') {
-                strategy.shards.delete(shardId);
-            }
-            if (ws.shards && typeof ws.shards.delete === 'function') {
-                ws.shards.delete(shardId);
-            }
+            await this._teardownSocket(shardId, 'shard reassigned');
             // The guild cache for a shard we no longer serve is stale. Leaving
             // it would let background jobs act on guilds this node does not own.
             if (client && client.guilds && client.guilds.cache) {
@@ -307,6 +475,7 @@ class ShardGatewayController {
         const addIds = want.filter(id => !current.includes(id));
         const removed = [];
         const added = [];
+        const pending = [];
         const errors = [];
         for (const shardId of removeIds) {
             const result = await this.remove(shardId);
@@ -315,11 +484,20 @@ class ShardGatewayController {
         }
         for (const shardId of addIds) {
             const result = await this.add(shardId);
-            if (result.ok) added.push(shardId);
-            else errors.push(result);
+            if (result.ok) {
+                added.push(shardId);
+                // Attached but Discord has not confirmed READY yet: the shard is
+                // NOT recovered, and its guilds stay offline until it is.
+                if (!result.ready) pending.push(shardId);
+            } else {
+                errors.push(result);
+            }
             if (this.delayMs && addIds.length > 1) await this.sleep(this.delayMs);
         }
-        return { supported: true, added, removed, current: this.currentIds(), desired: want, errors };
+        return {
+            supported: true, added, pending, removed,
+            current: this.currentIds(), desired: want, errors,
+        };
     }
 }
 

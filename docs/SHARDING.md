@@ -137,10 +137,12 @@ shardId = (guildId >> 22) % SHARD_COUNT
 
 | reason | meaning |
 |---|---|
-| `shard_unowned` | nobody holds the shard — failover did not run |
+| `shard_unowned` | nobody holds the shard (failover did not run, or the owner **gave up** on it — see the release cooldown) |
 | `owner_node_offline` | the owner's heartbeat expired |
 | `gateway_not_connected` | the owner has no session for that shard |
+| `shard_transfer_pending` | ownership moved to this node, Discord has not confirmed READY yet |
 | `shard_not_ready` | connected, but Discord never sent READY |
+| `guild_unavailable` | the shard is READY but the owner reports this guild as unavailable |
 
 An empty local guild cache proves nothing: a guild lives on one shard, and a
 node only sees the guilds of the shards it serves.
@@ -164,9 +166,53 @@ and the API:
   reason `guild_cache_complete` and `confidence: inferred`; otherwise they are
   **unknown**. This is the pre-upgrade fallback: a deployed node older than the
   telemetry columns must not turn every guild red.
-- anything the telemetry cannot answer (unowned shard, no `SHARD_COUNT`, a
-  legacy row with only a ready COUNT) is **unknown**, never offline and never
-  online.
+- an unowned shard is **offline** (`shard_unowned`) **when the caller loaded the
+  full assignment table** — nobody serves those guilds, and saying "unknown"
+  hides a real outage. With an empty/partial registry it stays **unknown**:
+  missing data is not an outage.
+- anything else the telemetry cannot answer (no `SHARD_COUNT`, a legacy row with
+  only a ready COUNT) is **unknown**, never offline and never online.
+
+### A transfer is complete only when Discord says READY
+
+Claiming a shard in `bot_shard_assignment` is **not** recovery. The runtime
+verifies the gateway, and a shard publishes as READY only when discord.js
+reports the wrapper `Status.Ready` (guild list delivered) — RESUMED counts too.
+
+- `gateway.verify(shardId)` reports `{attached, connected, ready, wrapperStatus,
+  socketStatus}` per shard; `apply()` returns the shards it attached that are
+  **pending** READY, and `waitForReady(id, ms)` is bounded.
+- `runtime` keeps every claimed-then-attached shard in `transfers.pending` until
+  it is verified READY (`completed[].via = 'ready' | 'resumed' | 'verify'`). The
+  **verify pass runs on every reconcile**, so a dropped `shardReady` event cannot
+  strand a serving shard — the next tick completes it from the wrapper status.
+- A shard that is attached but never becomes READY for
+  `SHARD_READY_TIMEOUT_MS` (60 s) is **re-adopted from scratch** (socket
+  destroyed, re-created, attempt counted) and after `SHARD_ADOPT_MAX_FAILURES`
+  is **released** to a peer. Its guilds stay offline (`shard_transfer_pending` →
+  `shard_unowned`) the whole time — never reported as recovered before READY.
+- Releasing also **detaches** the shard: the socket is destroyed and the id drops
+  out of `shard_ids`, so the node stops publishing (and renewing) a shard it
+  cannot serve. Wrapper **tombstones** (`Status.Disconnected`) are filtered out of
+  `shardState()` for the same reason, while staying in the collection because
+  discord.js dereferences `this.shards.get(id).status` unguarded.
+- **Release cooldown** (`SHARD_RELEASED_COOLDOWN_MS`, default 10 min): the node
+  that gave up a shard will not claim that same shard again inside the window
+  (published as `releasedShards` with `retryAfterMs`). Without it the loop is
+  release → claim → fail → release, one registry write per pass, with no peer ever
+  getting a chance. The registry row stays **unowned**, so the guild report says
+  `shard_unowned` and the cluster table shows `released 2 (retry in 540s)`.
+
+### Per-guild diagnostics
+
+`GET /api/status/fleet/guilds` returns, per guild: `ownerRole`, `nodeName`,
+`shardId`, `status`, `online`, `reason`, `confidence` (`observed` | `inferred`),
+`nodeHealth`, `shardStatus`, `shardReadyAt`, `nodeLastHeartbeatAgeMs`, and the
+owner's `unavailable` flag. `report.shards[]` carries the registry row per shard
+(owner, preferred owner, epoch, lease validity, gateway/READY, last disconnect
+reason, reconnect attempts) and `report.transfers[]` the in-flight / failed /
+released shards per node — so "this guild is offline" always resolves to one
+node, one shard and one reason.
 
 `GET /api/status/fleet` returns the per-node table (owned / healthy / unhealthy
 shards, assigned / online / offline / inferred guilds, last heartbeat, failover
